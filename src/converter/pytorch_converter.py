@@ -46,6 +46,16 @@ class PyTorchConverter:
 
         protobuf_node_map = {}
         self.convert_json_to_protobuf_nodes(json_node_map, protobuf_node_map)
+
+        # Storage POC: promote storage_op|batch|checkpoint record_function
+        # regions to typed STORAGE/BATCH/CHECKPOINT nodes (StorageInfo); lift any
+        # chakra_global_metadata|... regions into the ET's GlobalMetadata so
+        # backend_type / target appear once per trace, not per-node.
+        from chakra.src.converter.storage_pass import apply_storage_pass
+        lifted_global = apply_storage_pass(protobuf_node_map)
+        if lifted_global:
+            json_metadata = {**json_metadata, **lifted_global}
+
         root_node_list = [node for node in protobuf_node_map.values() if self.is_root_node(node.name)]
         for root_node in root_node_list:
             self.convert_ctrl_dep_to_data_dep(json_node_map, protobuf_node_map, root_node)
@@ -298,6 +308,12 @@ class PyTorchConverter:
         if json_node.parent in protobuf_node_map:
             protobuf_node.ctrl_deps.append(json_node.parent)
         protobuf_node.duration_micros = int(json_node.exclusive_dur)
+        # Some ETObserver builds (e.g. schema 1.1.1-chakra.0.0.4) don't
+        # write a per-node ``ts``; storage_overlay/trace_merge backfills
+        # it from the kineto chrome trace. Propagate it when present so
+        # downstream simulators see wall-clock start times.
+        if json_node.ts is not None:
+            protobuf_node.start_time_micros = int(json_node.ts)
 
         # Handle nodes covering more than 90% of the runtime
         if "Optimizer.step" in json_node.name:
@@ -323,6 +339,12 @@ class PyTorchConverter:
         )
         if json_node.stream is not None:
             protobuf_node.attr.append(ChakraAttr(name="stream", int64_val=json_node.stream))
+
+        # Storage POC: pass through the typed storage attr contract (spec
+        # §4.1) that the eBPF inject writes on BPF_* supernodes, so
+        # apply_storage_pass can populate Node.storage from node attrs.
+        from chakra.src.converter.storage_pass import contract_attr_protos
+        protobuf_node.attr.extend(contract_attr_protos(json_node))
 
         return protobuf_node
 
@@ -635,16 +657,22 @@ class PyTorchConverter:
             metadata (Dict): The metadata dictionary containing schema, pid, time, start_ts, and finish_ts.
         """
         logging.debug("Encoding global metadata for Chakra execution trace.")
-        global_metadata = GlobalMetadata(
-            attr=[
-                ChakraAttr(name="schema", string_val=metadata["schema"]),
-                ChakraAttr(name="pid", uint64_val=metadata["pid"]),
-                ChakraAttr(name="time", string_val=metadata["time"]),
-                ChakraAttr(name="start_ts", uint64_val=metadata["start_ts"]),
-                ChakraAttr(name="finish_ts", uint64_val=metadata["finish_ts"]),
-            ]
-        )
-        encode_message(protobuf_et, global_metadata)
+        attrs = [
+            ChakraAttr(name="schema", string_val=metadata["schema"]),
+            ChakraAttr(name="pid", uint64_val=metadata["pid"]),
+            ChakraAttr(name="time", string_val=metadata["time"]),
+            ChakraAttr(name="start_ts", uint64_val=metadata["start_ts"]),
+            ChakraAttr(name="finish_ts", uint64_val=metadata["finish_ts"]),
+        ]
+        # Storage POC: any extra metadata fields lifted by apply_storage_pass
+        # (typically backend_type, target) are appended as string-valued attrs.
+        # Skip the canonical fields above to avoid double-writing.
+        _CANONICAL = {"schema", "pid", "time", "start_ts", "finish_ts"}
+        for k, v in metadata.items():
+            if k in _CANONICAL:
+                continue
+            attrs.append(ChakraAttr(name=k, string_val=str(v)))
+        encode_message(protobuf_et, GlobalMetadata(attr=attrs))
 
     def encode_and_write_nodes(self, protobuf_et: IO[bytes], protobuf_node_map: Dict[int, ChakraNode]) -> None:
         """
