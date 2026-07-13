@@ -15,10 +15,13 @@ Promotes nodes produced by the storage_overlay capture pipeline:
 
 The contract fields, mapped mechanically (capture owns semantics):
   storage_level: fs|page|block|device
+  common: idx + worker_id (the sample index and owning worker; carried on
+          every level so a consumer can group I/O by sample)
   fs:    fs_op + pathname/fd/offset/size_bytes/flags
   page:  page_op + inode/page_index/nr_pages
   block: block_op + block_event + device/lba/nr_sectors/req_op_flags
-  device: no typed detail (PR #216) — attrs only
+  device: no typed detail (PR #216) — the read rides on attrs
+          disk/opcode/slba/nlb
 
 Also provides ``bridge_thread_roots`` and ``cleanup_worker_proc_artifacts``
 (defensive post-conversion passes; see their docstrings).
@@ -195,9 +198,11 @@ def _populate_storage_info(node: Node, fields: dict[str, str]) -> bool:
 # apply_storage_pass's attr-driven path to see them.
 _CONTRACT_KEYS = (
     "storage_level",
+    "idx", "worker_id",
     "fs_op", "pathname", "fd", "offset", "size_bytes", "flags",
     "page_op", "inode", "page_index", "nr_pages",
     "block_op", "block_event", "device", "lba", "nr_sectors", "req_op_flags",
+    "disk", "opcode", "slba", "nlb",
 )
 
 # Block-lifecycle timestamps (spec §5: one node per bio, emitted at
