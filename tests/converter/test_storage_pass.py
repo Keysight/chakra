@@ -210,6 +210,28 @@ def test_nvme_supernode_device_level_no_detail():
     assert n.storage.WhichOneof("detail") is None
 
 
+def test_contract_attrs_promote_common_and_device_fields():
+    """idx/worker_id (universal) and the device read (disk/opcode/slba/nlb)
+    survive JSON->protobuf via the attr contract. get_protobuf_node copies only
+    a fixed attr set, so these must be in the contract or they are silently
+    dropped -- matching the canonical DEVICE representation (attrs, no
+    submessage) and carrying sample attribution on every storage level."""
+    from types import SimpleNamespace
+    from chakra.src.converter.storage_pass import contract_attr_protos
+
+    json_node = SimpleNamespace(
+        storage_level="device", idx=42, worker_id=3,
+        disk="nvme0n1", opcode=2, slba=345139872, nlb=31)
+    promoted = {a.name: getattr(a, a.WhichOneof("value"))
+                for a in contract_attr_protos(json_node)}
+    assert promoted["idx"] == 42
+    assert promoted["worker_id"] == 3
+    assert promoted["disk"] == "nvme0n1"
+    assert promoted["opcode"] == 2
+    assert promoted["slba"] == 345139872
+    assert promoted["nlb"] == 31
+
+
 def test_plain_node_with_attrs_but_no_storage_level_untouched():
     n = _node(9, "aten::conv2d", tid=7, scope=0)
     apply_storage_pass({9: n})
