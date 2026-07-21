@@ -1,7 +1,7 @@
 """Tests for the storage_pass converter pass (typed storage schema, PR #216).
 
 Verifies that overlay-emitted record_function name patterns are promoted to
-typed STORAGE/BATCH/CHECKPOINT nodes with ``Node.storage`` (StorageInfo)
+typed STORAGE_NODE / DATA_OP_NODE nodes with ``Node.storage`` (StorageInfo)
 populated from the §4.1 attr contract, that eBPF inject supernodes are typed
 from their node attrs, and that ``chakra_global_metadata|...`` regions are
 lifted out of the graph into the trace's GlobalMetadata.
@@ -11,8 +11,9 @@ from chakra.schema.protobuf.et_def_pb2 import (
     COMP_NODE,
     METADATA_NODE,
     STORAGE_NODE,
-    DATALOADER_NODE,
-    CHECKPOINT_NODE,
+    DATA_OP_NODE,
+    DATA_OP_DATALOADER,
+    DATA_OP_CHECKPOINT,
 )
 from chakra.schema.protobuf.storage_pb2 import (
     BlockOp,
@@ -102,7 +103,8 @@ def test_fs_op_strings_map_to_enum():
 def test_batch_kind_becomes_batch_node():
     m = _map(_node(1, "batch|func=ImageFolder.__getitem__|dataset_idx=42|worker_id=0"))
     apply_storage_pass(m)
-    assert m[1].type == DATALOADER_NODE
+    assert m[1].type == DATA_OP_NODE
+    assert m[1].data_op == DATA_OP_DATALOADER
     assert not m[1].HasField("storage")
     assert _attrs(m[1])["dataset_idx"] == 42
 
@@ -110,14 +112,16 @@ def test_batch_kind_becomes_batch_node():
 def test_dataloader_sync_head_becomes_batch_node():
     m = _map(_node(1, "dataloader_sync|batch_id=3"))
     apply_storage_pass(m)
-    assert m[1].type == DATALOADER_NODE
+    assert m[1].type == DATA_OP_NODE
+    assert m[1].data_op == DATA_OP_DATALOADER
 
 
 def test_checkpoint_kind_unchanged_meaning():
     m = _map(_node(1, "checkpoint|uri=file:///tmp/ckpt.pt|func=torch.save|"
                       "total_bytes=1048576|checkpoint_id=torch_save:5"))
     apply_storage_pass(m)
-    assert m[1].type == CHECKPOINT_NODE
+    assert m[1].type == DATA_OP_NODE
+    assert m[1].data_op == DATA_OP_CHECKPOINT
     assert not m[1].HasField("storage")
     assert _attrs(m[1])["checkpoint_id"] == "torch_save:5"
 
