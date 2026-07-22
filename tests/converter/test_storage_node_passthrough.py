@@ -1,4 +1,4 @@
-"""Confirm the typed STORAGE/BATCH/CHECKPOINT node types coexist with the
+"""Confirm the typed STORAGE_NODE / DATA_OP_NODE node types coexist with the
 existing chakra schema and don't break PyTorchConverter / PyTorchNode imports.
 
 This is a sanity check that the PR #216 schema adoption is transparent to
@@ -12,8 +12,9 @@ from chakra.schema.protobuf.et_def_pb2 import (
     COMM_RECV_NODE,
     COMM_COLL_NODE,
     STORAGE_NODE,
-    DATALOADER_NODE,
-    CHECKPOINT_NODE,
+    DATA_OP_NODE,
+    DATA_OP_DATALOADER,
+    DATA_OP_CHECKPOINT,
 )
 
 
@@ -34,8 +35,10 @@ def test_node_with_new_type_serializes_alongside_legacy():
     n_stor = Node(id=2, name="storage_op|storage_level=fs|fs_op=read|pathname=file:///x",
                   type=STORAGE_NODE)
     n_batch = Node(id=3, name="batch|func=D.__getitem__|dataset_idx=0|worker_id=0",
-                   type=DATALOADER_NODE)
-    n_ckpt = Node(id=4, name="checkpoint|step=42", type=CHECKPOINT_NODE)
+                   type=DATA_OP_NODE)
+    n_batch.data_op = DATA_OP_DATALOADER
+    n_ckpt = Node(id=4, name="checkpoint|step=42", type=DATA_OP_NODE)
+    n_ckpt.data_op = DATA_OP_CHECKPOINT
 
     for n in (n_comp, n_stor, n_batch, n_ckpt):
         buf = n.SerializeToString()
@@ -44,9 +47,10 @@ def test_node_with_new_type_serializes_alongside_legacy():
         assert restored.id == n.id
         assert restored.name == n.name
         assert restored.type == n.type
+        assert restored.WhichOneof("op_info") == n.WhichOneof("op_info")
 
 
 def test_new_types_distinct_from_existing():
-    new = {STORAGE_NODE, DATALOADER_NODE, CHECKPOINT_NODE}
+    new = {STORAGE_NODE, DATA_OP_NODE}
     existing = {COMP_NODE, COMM_SEND_NODE, COMM_RECV_NODE, COMM_COLL_NODE}
     assert new.isdisjoint(existing)

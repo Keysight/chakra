@@ -5,9 +5,11 @@ Promotes nodes produced by the storage_overlay capture pipeline:
 - ``storage_op|...`` name kv (Python overlay FS markers) → ``STORAGE_NODE``
   with ``Node.storage`` (``StorageInfo``) populated from the typed attr
   contract (spec §4.1) when ``storage_level`` is present.
-- ``batch|...`` and legacy ``dataloader_sync|...`` → ``DATALOADER_NODE``
-  (DataLoader work: __getitem__ regions, per-batch sync).
-- ``checkpoint|...`` → ``CHECKPOINT_NODE`` (attrs only, no StorageInfo).
+- ``batch|...`` and legacy ``dataloader_sync|...`` → ``DATA_OP_NODE`` with
+  ``Node.data_op = DATA_OP_DATALOADER`` (DataLoader work: __getitem__
+  regions, per-batch sync).
+- ``checkpoint|...`` → ``DATA_OP_NODE`` with ``Node.data_op =
+  DATA_OP_CHECKPOINT`` (attrs only, no StorageInfo).
 - ``chakra_global_metadata|...`` → lifted into GlobalMetadata; the lift
   always stamps ``storage_schema`` so the .et self-identifies its format.
 - Nodes with a ``storage_level`` *attr* but a non-overlay name (the eBPF
@@ -34,8 +36,9 @@ from typing import Dict
 from chakra.schema.protobuf.et_def_pb2 import (
     AttributeProto,
     Node,
-    DATALOADER_NODE,
-    CHECKPOINT_NODE,
+    DATA_OP_NODE,
+    DATA_OP_DATALOADER,
+    DATA_OP_CHECKPOINT,
     STORAGE_NODE,
 )
 from chakra.schema.protobuf.storage_pb2 import (
@@ -248,8 +251,10 @@ def apply_storage_pass(node_map: Dict[int, Node]) -> dict[str, str]:
     Mutates ``node_map``:
       - ``storage_op|...`` → STORAGE_NODE (+ StorageInfo when the typed
         contract fields are present); parsed kv appended as attrs.
-      - ``batch|...`` / ``dataloader_sync|...`` → DATALOADER_NODE (kv as attrs).
-      - ``checkpoint|...`` → CHECKPOINT_NODE (kv as attrs).
+      - ``batch|...`` / ``dataloader_sync|...`` → DATA_OP_NODE +
+        data_op=DATA_OP_DATALOADER (kv as attrs).
+      - ``checkpoint|...`` → DATA_OP_NODE + data_op=DATA_OP_CHECKPOINT
+        (kv as attrs).
       - ``chakra_global_metadata|...`` → removed; fields returned.
       - Non-overlay-named nodes with a ``storage_level`` attr (BPF_*
         supernodes) → STORAGE_NODE + StorageInfo from those attrs.
@@ -270,9 +275,11 @@ def apply_storage_pass(node_map: Dict[int, Node]) -> dict[str, str]:
                 to_drop.append(nid)
                 continue
             if kind in (_KIND_BATCH, _KIND_DATALOADER_SYNC):
-                n.type = DATALOADER_NODE
+                n.type = DATA_OP_NODE
+                n.data_op = DATA_OP_DATALOADER
             elif kind == _KIND_CHECKPOINT:
-                n.type = CHECKPOINT_NODE
+                n.type = DATA_OP_NODE
+                n.data_op = DATA_OP_CHECKPOINT
             else:  # _KIND_STORAGE
                 n.type = STORAGE_NODE
                 _populate_storage_info(n, fields)

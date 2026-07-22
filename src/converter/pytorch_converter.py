@@ -48,7 +48,8 @@ class PyTorchConverter:
         self.convert_json_to_protobuf_nodes(json_node_map, protobuf_node_map)
 
         # Storage POC: promote storage_op|batch|checkpoint record_function
-        # regions to typed STORAGE/BATCH/CHECKPOINT nodes (StorageInfo); lift any
+        # regions to typed STORAGE_NODE / DATA_OP_NODE (data_op discriminator,
+        # StorageInfo on storage nodes); lift any
         # chakra_global_metadata|... regions into the ET's GlobalMetadata so
         # backend_type / target appear once per trace, not per-node.
         from chakra.src.converter.storage_pass import apply_storage_pass
