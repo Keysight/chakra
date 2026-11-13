@@ -6,9 +6,9 @@ Promotes nodes produced by the storage_overlay capture pipeline:
   with ``Node.storage`` (``StorageInfo``) populated from the typed attr
   contract (spec §4.1) when ``storage_level`` is present.
 - ``batch|...`` and legacy ``dataloader_sync|...`` → ``DATA_OP_NODE`` with
-  ``Node.data_op = DATA_OP_DATALOADER`` (DataLoader work: __getitem__
+  ``Node.data_op.type = DATA_OP_DATALOADER`` (DataLoader work: __getitem__
   regions, per-batch sync).
-- ``checkpoint|...`` → ``DATA_OP_NODE`` with ``Node.data_op =
+- ``checkpoint|...`` → ``DATA_OP_NODE`` with ``Node.data_op.type =
   DATA_OP_CHECKPOINT`` (attrs only, no StorageInfo).
 - ``chakra_global_metadata|...`` → lifted into GlobalMetadata; the lift
   always stamps ``storage_schema`` so the .et self-identifies its format.
@@ -252,8 +252,8 @@ def apply_storage_pass(node_map: Dict[int, Node]) -> dict[str, str]:
       - ``storage_op|...`` → STORAGE_NODE (+ StorageInfo when the typed
         contract fields are present); parsed kv appended as attrs.
       - ``batch|...`` / ``dataloader_sync|...`` → DATA_OP_NODE +
-        data_op=DATA_OP_DATALOADER (kv as attrs).
-      - ``checkpoint|...`` → DATA_OP_NODE + data_op=DATA_OP_CHECKPOINT
+        data_op.type=DATA_OP_DATALOADER (kv as attrs).
+      - ``checkpoint|...`` → DATA_OP_NODE + data_op.type=DATA_OP_CHECKPOINT
         (kv as attrs).
       - ``chakra_global_metadata|...`` → removed; fields returned.
       - Non-overlay-named nodes with a ``storage_level`` attr (BPF_*
@@ -276,10 +276,10 @@ def apply_storage_pass(node_map: Dict[int, Node]) -> dict[str, str]:
                 continue
             if kind in (_KIND_BATCH, _KIND_DATALOADER_SYNC):
                 n.type = DATA_OP_NODE
-                n.data_op = DATA_OP_DATALOADER
+                n.data_op.type = DATA_OP_DATALOADER
             elif kind == _KIND_CHECKPOINT:
                 n.type = DATA_OP_NODE
-                n.data_op = DATA_OP_CHECKPOINT
+                n.data_op.type = DATA_OP_CHECKPOINT
             else:  # _KIND_STORAGE
                 n.type = STORAGE_NODE
                 _populate_storage_info(n, fields)

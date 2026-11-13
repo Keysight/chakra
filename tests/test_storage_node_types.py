@@ -29,12 +29,12 @@ def test_enum_slots_match_data_op_consolidation():
 
 def test_data_op_node_roundtrip():
     n = Node(id=6, name="batch|epoch=0", type=DATA_OP_NODE)
-    n.data_op = DATA_OP_DATALOADER
+    n.data_op.type = DATA_OP_DATALOADER
     m = Node()
     m.ParseFromString(n.SerializeToString())
     assert m.type == DATA_OP_NODE
     assert m.WhichOneof("op_info") == "data_op"
-    assert m.data_op == DATA_OP_DATALOADER
+    assert m.data_op.type == DATA_OP_DATALOADER
 
 
 def test_op_info_oneof_is_mutually_exclusive():
@@ -42,7 +42,7 @@ def test_op_info_oneof_is_mutually_exclusive():
     n.storage.level = STORAGE_LEVEL_FS
     assert n.WhichOneof("op_info") == "storage"
     # Setting data_op clears the storage member (oneof semantics).
-    n.data_op = DATA_OP_CHECKPOINT
+    n.data_op.type = DATA_OP_CHECKPOINT
     assert n.WhichOneof("op_info") == "data_op"
     assert not n.HasField("storage")
 

@@ -104,7 +104,7 @@ def test_batch_kind_becomes_batch_node():
     m = _map(_node(1, "batch|func=ImageFolder.__getitem__|dataset_idx=42|worker_id=0"))
     apply_storage_pass(m)
     assert m[1].type == DATA_OP_NODE
-    assert m[1].data_op == DATA_OP_DATALOADER
+    assert m[1].data_op.type == DATA_OP_DATALOADER
     assert not m[1].HasField("storage")
     assert _attrs(m[1])["dataset_idx"] == 42
 
@@ -113,7 +113,7 @@ def test_dataloader_sync_head_becomes_batch_node():
     m = _map(_node(1, "dataloader_sync|batch_id=3"))
     apply_storage_pass(m)
     assert m[1].type == DATA_OP_NODE
-    assert m[1].data_op == DATA_OP_DATALOADER
+    assert m[1].data_op.type == DATA_OP_DATALOADER
 
 
 def test_checkpoint_kind_unchanged_meaning():
@@ -121,7 +121,7 @@ def test_checkpoint_kind_unchanged_meaning():
                       "total_bytes=1048576|checkpoint_id=torch_save:5"))
     apply_storage_pass(m)
     assert m[1].type == DATA_OP_NODE
-    assert m[1].data_op == DATA_OP_CHECKPOINT
+    assert m[1].data_op.type == DATA_OP_CHECKPOINT
     assert not m[1].HasField("storage")
     assert _attrs(m[1])["checkpoint_id"] == "torch_save:5"
 

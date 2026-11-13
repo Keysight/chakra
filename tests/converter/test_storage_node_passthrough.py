@@ -36,9 +36,9 @@ def test_node_with_new_type_serializes_alongside_legacy():
                   type=STORAGE_NODE)
     n_batch = Node(id=3, name="batch|func=D.__getitem__|dataset_idx=0|worker_id=0",
                    type=DATA_OP_NODE)
-    n_batch.data_op = DATA_OP_DATALOADER
+    n_batch.data_op.type = DATA_OP_DATALOADER
     n_ckpt = Node(id=4, name="checkpoint|step=42", type=DATA_OP_NODE)
-    n_ckpt.data_op = DATA_OP_CHECKPOINT
+    n_ckpt.data_op.type = DATA_OP_CHECKPOINT
 
     for n in (n_comp, n_stor, n_batch, n_ckpt):
         buf = n.SerializeToString()

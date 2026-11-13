@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package ChakraProtoMsg;
+
+// Blocks get sharded across ranks
+
+// tokens per block, KV bytes per token
+// Can we confirm if it can apply across whole run? No
+
+message KVInfo {
+  oneof detail {
+    KVRetrieveGlobal kvr_global = 1;
+    KVRetrieve kvr = 2;
+  }
+}
+
+message KVRetrieveGlobal {
+  uint64 block_count = 1;
+  repeated int64 block_hashes = 2;
+}
+
+message KVRetrieve { // retrieve shards?
+  uint64 kvr_global_id = 1; // ID of the corresponding KVRetrieveGlobal node
+  uint64 rank_id = 2;
+  uint64 thread_id = 3;
+  // Will retrieve block_count shards.
+}

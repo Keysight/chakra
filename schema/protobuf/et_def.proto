@@ -3,6 +3,7 @@ syntax = "proto3";
 package ChakraProtoMsg;
 
 import "storage.proto";
+import "kv.proto";
 
 message AttributeProto {
   string name = 1;
@@ -118,6 +119,7 @@ enum NodeType {
   COMM_COLL_NODE = 7;
   STORAGE_NODE = 8;
   DATA_OP_NODE = 9;
+  SUBGRAPH_END_NODE = 10;
 }
 
 enum DataOpType {
@@ -125,6 +127,15 @@ enum DataOpType {
   DATA_OP_DATALOADER  = 1;
   DATA_OP_CHECKPOINT  = 2;
   DATA_OP_KV_TRANSFER = 3;
+}
+
+message DataOpInfo {
+  DataOpType type = 1;
+
+  oneof detail {
+    KVInfo kv = 10;  // type == DATA_OP_KV_TRANSFER
+    // DATALOADER / CHECKPOINT: no typed detail — use Node.attr.
+  }
 }
 
 enum CollectiveCommType {
@@ -159,8 +170,9 @@ message Node {
 
   // Type-specific info.
   oneof op_info {
-    StorageInfo storage = 11;  // type == STORAGE_NODE
-    DataOpType  data_op = 12;  // type == DATA_OP_NODE
+    StorageInfo storage = 11;      // type == STORAGE_NODE
+    DataOpInfo  data_op = 12;      // type == DATA_OP_NODE
+    uint64 subgraph_start_id = 13; // type == SUBGRAPH_END_NODE
   }
 }
 
