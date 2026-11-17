@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package ChakraProtoMsg;
+
+// Inference lifecycle stages; the set member says which stage the node is.
+message InferenceLifecycleInfo {
+  oneof detail {
+    InferenceRequestInfo request = 1;
+    InferencePrefillStartInfo prefill_start = 2;
+    InferenceDecodeStartInfo decode_start = 3;
+  }
+}
+
+// An inference request is represented as a semantic subgraph.
+//
+// conversation_id is used to correlate requests within a conversation.
+//
+// This is done instead of using conversation subgraphs because those could obscure
+// scheduling, concurrency, interleaving, etc across conversatiions, even when using
+// timestamp heuristics.
+message InferenceRequestInfo {
+  string conversation_id = 1;
+  uint64 turn_index = 2;
+}
+
+message InferencePrefillStartInfo {}
+
+// Start of the decode phase. TTFT is this node's start minus the request's start.
+message InferenceDecodeStartInfo {}

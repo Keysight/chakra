@@ -4,6 +4,7 @@ package ChakraProtoMsg;
 
 import "storage.proto";
 import "kv.proto";
+import "inference.proto";
 
 message AttributeProto {
   string name = 1;
@@ -119,23 +120,32 @@ enum NodeType {
   COMM_COLL_NODE = 7;
   STORAGE_NODE = 8;
   DATA_OP_NODE = 9;
-  SUBGRAPH_END_NODE = 10;
+  EVENT_NODE = 10;
+  INFERENCE_LIFECYCLE_NODE = 11;
 }
 
 enum DataOpType {
-  DATA_OP_UNKNOWN     = 0;
-  DATA_OP_DATALOADER  = 1;
-  DATA_OP_CHECKPOINT  = 2;
-  DATA_OP_KV_TRANSFER = 3;
+  DATA_OP_UNKNOWN    = 0;
+  DATA_OP_DATALOADER = 1;
+  DATA_OP_CHECKPOINT = 2;
+  DATA_OP_KV_MGMT    = 3;
 }
 
 message DataOpInfo {
   DataOpType type = 1;
 
   oneof detail {
-    KVInfo kv = 10;  // type == DATA_OP_KV_TRANSFER
+    KVInfo kv = 10;  // type == DATA_OP_KV_MGMT
     // DATALOADER / CHECKPOINT: no typed detail — use Node.attr.
   }
+}
+
+// EVENT_NODE: a zero-duration point in the graph, either an instant event or the end of a span.
+//   start_id unset: instant event at start_time_micros.
+//   start_id set:   closes the span opened by node start_id. The span is
+//                   [start.start_time_micros, end.start_time_micros].
+message EventInfo {
+  optional uint64 start_id = 1;
 }
 
 enum CollectiveCommType {
@@ -170,9 +180,10 @@ message Node {
 
   // Type-specific info.
   oneof op_info {
-    StorageInfo storage = 11;      // type == STORAGE_NODE
-    DataOpInfo  data_op = 12;      // type == DATA_OP_NODE
-    uint64 subgraph_start_id = 13; // type == SUBGRAPH_END_NODE
+    StorageInfo storage = 11;                        // type == STORAGE_NODE
+    DataOpInfo  data_op = 12;                        // type == DATA_OP_NODE
+    EventInfo event = 13;                            // type == EVENT_NODE
+    InferenceLifecycleInfo inference_lifecycle = 14; // type == INFERENCE_LIFECYCLE_NODE
   }
 }
 

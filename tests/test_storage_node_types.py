@@ -6,8 +6,13 @@ from chakra.schema.protobuf.et_def_pb2 import (
     DATA_OP_NODE,
     DATA_OP_DATALOADER,
     DATA_OP_CHECKPOINT,
-    DATA_OP_KV_TRANSFER,
+    DATA_OP_KV_MGMT,
+    EVENT_NODE,
+    EventInfo,
+    INFERENCE_LIFECYCLE_NODE,
 )
+from chakra.schema.protobuf.kv_pb2 import KVInfo
+from chakra.schema.protobuf.inference_pb2 import InferenceLifecycleInfo
 from chakra.schema.protobuf.storage_pb2 import (
     FsOp,
     PageOp,
@@ -24,7 +29,107 @@ def test_enum_slots_match_data_op_consolidation():
     assert DATA_OP_NODE == 9
     assert DATA_OP_DATALOADER == 1
     assert DATA_OP_CHECKPOINT == 2
-    assert DATA_OP_KV_TRANSFER == 3
+    assert DATA_OP_KV_MGMT == 3
+    assert EVENT_NODE == 10
+    assert INFERENCE_LIFECYCLE_NODE == 11
+    assert InferenceLifecycleInfo.DESCRIPTOR.fields_by_name["request"].number == 1
+
+
+def _roundtrip(n):
+    m = Node()
+    m.ParseFromString(n.SerializeToString())
+    return m
+
+
+def test_inference_request_node_roundtrip():
+    n = Node(id=20, name="request", type=INFERENCE_LIFECYCLE_NODE)
+    n.inference_lifecycle.request.conversation_id = "conv-a"
+    n.inference_lifecycle.request.turn_index = 0
+    m = _roundtrip(n)
+    assert m.type == INFERENCE_LIFECYCLE_NODE
+    assert m.WhichOneof("op_info") == "inference_lifecycle"
+    assert m.inference_lifecycle.WhichOneof("detail") == "request"
+    assert m.inference_lifecycle.request.conversation_id == "conv-a"
+    assert m.inference_lifecycle.request.turn_index == 0
+
+
+def _kv_node(node_id, variant):
+    n = Node(id=node_id, type=DATA_OP_NODE)
+    n.data_op.type = DATA_OP_KV_MGMT
+    getattr(n.data_op.kv, variant).SetInParent()
+    return n
+
+
+def test_kv_variants_roundtrip_with_discriminators():
+    for variant in ("kvr_global", "kvr", "kvs_global", "kvs"):
+        m = _roundtrip(_kv_node(30, variant))
+        assert m.data_op.type == DATA_OP_KV_MGMT
+        assert m.data_op.WhichOneof("detail") == "kv"
+        assert m.data_op.kv.WhichOneof("detail") == variant
+
+
+def test_kv_retrieval_tags_preserved():
+    f = KVInfo.DESCRIPTOR.fields_by_name
+    assert (f["kvr_global"].number, f["kvr"].number) == (1, 2)
+    assert (f["kvs_global"].number, f["kvs"].number) == (3, 4)
+
+
+def test_kv_global_block_metadata_ordered_and_aligned():
+    # 3 logically ordered blocks, last one partial: 256 + 256 + 93 = 605 tokens.
+    hashes, counts = [101, 205, 309], [256, 256, 93]
+    for variant in ("kvr_global", "kvs_global"):
+        n = _kv_node(31, variant)
+        g = getattr(n.data_op.kv, variant)
+        g.block_count = len(hashes)
+        g.block_hashes.extend(hashes)
+        g.block_token_counts.extend(counts)
+        g = getattr(_roundtrip(n).data_op.kv, variant)
+        assert list(g.block_hashes) == hashes
+        assert list(g.block_token_counts) == counts
+        assert g.block_count == len(g.block_hashes) == len(g.block_token_counts)
+        assert sum(g.block_token_counts) == 605
+
+
+def test_kv_rank_variants_reference_global():
+    for variant, ref in (("kvr", "kvr_global_id"), ("kvs", "kvs_global_id")):
+        n = _kv_node(32, variant)
+        r = getattr(n.data_op.kv, variant)
+        setattr(r, ref, 31)
+        r.rank_id = 1
+        r.thread_id = 7
+        r = getattr(_roundtrip(n).data_op.kv, variant)
+        assert (getattr(r, ref), r.rank_id, r.thread_id) == (31, 1, 7)
+
+
+def test_inference_request_clears_other_op_info():
+    n = Node(id=33, type=INFERENCE_LIFECYCLE_NODE)
+    n.data_op.type = DATA_OP_KV_MGMT
+    n.inference_lifecycle.request.conversation_id = "conv-a"
+    assert n.WhichOneof("op_info") == "inference_lifecycle"
+    assert not n.HasField("data_op")
+
+
+def test_subgraph_end_points_at_request_and_kv_starts():
+    starts = [
+        Node(id=40, type=INFERENCE_LIFECYCLE_NODE),
+        _kv_node(41, "kvr_global"),
+        _kv_node(42, "kvr"),
+        _kv_node(43, "kvs_global"),
+        _kv_node(44, "kvs"),
+    ]
+    starts[0].inference_lifecycle.request.conversation_id = "conv-a"
+    for i, start in enumerate(starts):
+        end = _roundtrip(Node(id=50 + i, type=EVENT_NODE, event=EventInfo(start_id=start.id)))
+        assert end.WhichOneof("op_info") == "event"
+        assert end.event.start_id == start.id
+
+
+def test_event_node_instant_vs_span_from_node_0():
+    instant = _roundtrip(Node(id=1, type=EVENT_NODE, event=EventInfo()))
+    span = _roundtrip(Node(id=2, type=EVENT_NODE, event=EventInfo(start_id=0)))
+    assert instant.WhichOneof("op_info") == span.WhichOneof("op_info") == "event"
+    assert not instant.event.HasField("start_id")
+    assert span.event.HasField("start_id") and span.event.start_id == 0
 
 
 def test_data_op_node_roundtrip():
