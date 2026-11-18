@@ -25,5 +25,5 @@ message InferenceRequestInfo {
 
 message InferencePrefillStartInfo {}
 
-// Start of the decode phase. TTFT is this node's start minus the request's start.
+// Start of the decode phase.
 message InferenceDecodeStartInfo {}
