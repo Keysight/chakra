@@ -21,9 +21,12 @@ message InferenceLifecycleInfo {
 message InferenceRequestInfo {
   string conversation_id = 1;
   uint64 turn_index = 2;
+  uint64 input_token_count = 3;
 }
 
 message InferencePrefillStartInfo {}
 
 // Start of the decode phase.
-message InferenceDecodeStartInfo {}
+message InferenceDecodeStartInfo {
+  uint64 token_count = 1;
+}

@@ -45,12 +45,22 @@ def test_inference_request_node_roundtrip():
     n = Node(id=20, name="request", type=INFERENCE_LIFECYCLE_NODE)
     n.inference_lifecycle.request.conversation_id = "conv-a"
     n.inference_lifecycle.request.turn_index = 0
+    n.inference_lifecycle.request.input_token_count = 1117
     m = _roundtrip(n)
     assert m.type == INFERENCE_LIFECYCLE_NODE
     assert m.WhichOneof("op_info") == "inference_lifecycle"
     assert m.inference_lifecycle.WhichOneof("detail") == "request"
     assert m.inference_lifecycle.request.conversation_id == "conv-a"
     assert m.inference_lifecycle.request.turn_index == 0
+    assert m.inference_lifecycle.request.input_token_count == 1117
+
+
+def test_inference_decode_start_roundtrip():
+    n = Node(id=21, name="response.first_chunk", type=INFERENCE_LIFECYCLE_NODE)
+    n.inference_lifecycle.decode_start.token_count = 32
+    m = _roundtrip(n)
+    assert m.inference_lifecycle.WhichOneof("detail") == "decode_start"
+    assert m.inference_lifecycle.decode_start.token_count == 32
 
 
 def _kv_node(node_id, variant):
