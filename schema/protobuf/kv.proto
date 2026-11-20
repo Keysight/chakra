@@ -8,6 +8,7 @@ message KVInfo {
     KVRetrieve kvr = 2;
     KVStoreGlobal kvs_global = 3;
     KVStore kvs = 4;
+    KVTransfer kvt = 5;
   }
 }
 
@@ -38,4 +39,8 @@ message KVStore {
   uint64 kvs_global_id = 1; // ID of the corresponding KVStoreGlobal node
   uint64 rank_id = 2;
   uint64 thread_id = 3;
+}
+
+message KVTransfer {
+  uint64 bytes = 1; // size of transfer
 }

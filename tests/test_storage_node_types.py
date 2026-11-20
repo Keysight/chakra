@@ -71,7 +71,7 @@ def _kv_node(node_id, variant):
 
 
 def test_kv_variants_roundtrip_with_discriminators():
-    for variant in ("kvr_global", "kvr", "kvs_global", "kvs"):
+    for variant in ("kvr_global", "kvr", "kvs_global", "kvs", "kvt"):
         m = _roundtrip(_kv_node(30, variant))
         assert m.data_op.type == DATA_OP_KV_MGMT
         assert m.data_op.WhichOneof("detail") == "kv"
@@ -82,6 +82,13 @@ def test_kv_retrieval_tags_preserved():
     f = KVInfo.DESCRIPTOR.fields_by_name
     assert (f["kvr_global"].number, f["kvr"].number) == (1, 2)
     assert (f["kvs_global"].number, f["kvs"].number) == (3, 4)
+    assert f["kvt"].number == 5
+
+
+def test_kv_transfer_bytes_roundtrip():
+    n = _kv_node(34, "kvt")
+    n.data_op.kv.kvt.bytes = 1 << 33  # above 32 bits, so a uint32 field would fail
+    assert _roundtrip(n).data_op.kv.kvt.bytes == 1 << 33
 
 
 def test_kv_global_block_metadata_ordered_and_aligned():
@@ -126,6 +133,7 @@ def test_subgraph_end_points_at_request_and_kv_starts():
         _kv_node(42, "kvr"),
         _kv_node(43, "kvs_global"),
         _kv_node(44, "kvs"),
+        _kv_node(45, "kvt"),
     ]
     starts[0].inference_lifecycle.request.conversation_id = "conv-a"
     for i, start in enumerate(starts):
