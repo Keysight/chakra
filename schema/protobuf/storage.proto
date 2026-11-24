@@ -29,9 +29,10 @@ message StorageInfo {
 // Filesystem-level operation, modeled on POSIX syscalls and the Linux VFS.
 //
 // Scope: limited to operations that directly read or write file bytes to
-// storage, plus open/close for span context. Metadata-only ops (stat, lseek,
-// truncate, fallocate) and ops whose byte traffic surfaces at a lower layer
-// (mmap/munmap — see PageOp faults) are intentionally excluded.
+// storage, plus open/close for span context, plus unlink. Metadata-only
+// ops (stat, lseek, truncate, fallocate) and ops whose byte traffic
+// surfaces at a lower layer (mmap/munmap — see PageOp faults) are
+// intentionally excluded.
 //
 // References:
 // - https://linasm.sourceforge.net/docs/syscalls/filesystem.php
@@ -46,6 +47,7 @@ message StorageInfo {
 // int     fsync(int fd);
 // int     fdatasync(int fd);
 // int     sync_file_range(int fd, off_t offset, off_t nbytes, unsigned int flags);
+// int     unlink(const char *pathname);
 
 message FsOp {
   enum OpType {
@@ -59,6 +61,7 @@ message FsOp {
     FS_OP_FSYNC           = 7;  // flush file's dirty data + metadata to device
     FS_OP_FDATASYNC       = 8;  // flush dirty data (+ metadata only if needed for retrieval)
     FS_OP_SYNC_FILE_RANGE = 9;  // flush a specified byte range of dirty data to device
+    FS_OP_UNLINK          = 10;
   }
   OpType op         = 1;
   string pathname   = 2;
