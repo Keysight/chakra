@@ -4,15 +4,15 @@ package ChakraProtoMsg;
 
 message KVInfo {
   oneof detail {
-    KVRetrieveGlobal kvr_global = 1;
-    KVRetrieve kvr = 2;
-    KVStoreGlobal kvs_global = 3;
-    KVStore kvs = 4;
+    KVBatchRetrieveGlobal batch_retrieve_global = 1;
+    KVBatchRetrieveRank batch_retrieve_rank = 2;
+    KVBatchStoreGlobal batch_store_global = 3;
+    KVBatchStoreRank batch_store_rank = 4;
     KVTransfer kvt = 5;
   }
 }
 
-message KVRetrieveGlobal {
+message KVBatchRetrieveGlobal {
   uint64 chunk_count = 1;
 
   // Chunk identifiers in logical token-sequence order.
@@ -23,22 +23,20 @@ message KVRetrieveGlobal {
   repeated uint32 chunk_token_counts = 3;
 }
 
-message KVRetrieve {
-  uint64 kvr_global_id = 1; // ID of the corresponding KVRetrieveGlobal node
+message KVBatchRetrieveRank {
+  uint64 batch_retrieve_global_id = 1; // ID of the corresponding KVBatchRetrieveGlobal node
   uint64 rank_id = 2;
-  uint64 thread_id = 3;
 }
 
-message KVStoreGlobal {
+message KVBatchStoreGlobal {
   uint64 chunk_count = 1;
   repeated int64 chunk_hashes = 2;
   repeated uint32 chunk_token_counts = 3;
 }
 
-message KVStore {
-  uint64 kvs_global_id = 1; // ID of the corresponding KVStoreGlobal node
+message KVBatchStoreRank {
+  uint64 batch_store_global_id = 1; // ID of the corresponding KVBatchStoreGlobal node
   uint64 rank_id = 2;
-  uint64 thread_id = 3;
 }
 
 message KVTransfer {
