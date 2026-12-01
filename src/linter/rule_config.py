@@ -37,7 +37,7 @@ PLACEHOLDERS = {
     "count": "Number of items the finding covers, such as nodes, dependencies or attributes.",
     "total": "Population size that count is drawn from, such as all nodes or replayable operators.",
     "error": "Text of the exception that the protobuf decoder raised.",
-    "type": "Numeric node type that the installed Chakra schema does not define.",
+    "type": "Node type: schema name, or the number of a type that the installed schema does not define.",
     "version": "Version of the installed mlc-chakra package.",
     "field": "Dependency field that holds the cycle: ctrl_deps or data_deps.",
     "stream": "Default stream ID (0) that all collectives use.",

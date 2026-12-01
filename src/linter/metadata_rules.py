@@ -4,9 +4,10 @@ Metadata rules fed by the single pass over a trace.
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
+from collections import Counter
 from collections.abc import Iterable
 
-from chakra.schema.protobuf.et_def_pb2 import Node, NodeType
+from chakra.schema.protobuf.et_def_pb2 import COMM_COLL_NODE, CollectiveCommType, Node, NodeType
 from chakra.src.host_trace.errors import HostTraceError
 from chakra.src.host_trace.versions import MIN_SUPPORTED, parse_schema
 
@@ -37,6 +38,8 @@ class MetadataRules(RuleFamily):
     MET010 = "MET010"  # trace holds no nodes
     MET011 = "MET011"  # node type unknown to the schema
     MET012 = "MET012"  # node count of a readable trace
+    MET013 = "MET013"  # node count per node type
+    MET014 = "MET014"  # collective count per comm_type
 
     def __init__(self, disabled: Iterable[str] = ()) -> None:
         """Start with no unknown types."""
@@ -287,3 +290,65 @@ class MetadataRules(RuleFamily):
     def node_count(self, index: TraceIndex) -> list[Hit]:
         """Report the node total of a trace that holds nodes."""
         return [Hit(self.MET012, [], {"count": index.total})] if not index.error and index.total else []
+
+    @rule(
+        MET013,
+        name="node-type-count",
+        severity=INFO,
+        message="{type} nodes: {count}",
+        description=(
+            "The trace decoded and holds nodes. One row per node type reports how many nodes carry that "
+            "type, from the most to the least frequent. Types that the schema does not define appear by "
+            "number; MET011 flags them. It informs only and lowers no consumer."
+        ),
+    )
+    def node_type_counts(self, index: TraceIndex) -> list[Hit]:
+        """Report the node count of each type present in the trace."""
+        if index.error:
+            return []
+        return [
+            Hit(self.MET013, [], {"type": self.type_name(t), "count": count})
+            for t, count in index.type_counts.most_common()
+        ]
+
+    @staticmethod
+    def type_name(node_type: int) -> str:
+        """Return the schema name of a node type, or its number if unknown."""
+        value = NodeType.DESCRIPTOR.values_by_number.get(node_type)
+        return value.name if value else str(node_type)
+
+    @rule(
+        MET014,
+        name="collective-type-count",
+        severity=INFO,
+        message="{type} collectives: {count}",
+        description=(
+            "The trace holds collective communication nodes. One row per comm_type reports how many "
+            "collectives carry it, from the most to the least frequent, so the rows sum to the COMM_COLL_NODE "
+            "count of MET013. Values that the schema does not define appear by number; COM008 flags them. "
+            "Collectives without comm_type appear as unspecified; COM002 flags them. It informs only and "
+            "lowers no consumer."
+        ),
+        noun=("collective", "collectives"),
+    )
+    def collective_type_counts(self, index: TraceIndex) -> list[Hit]:
+        """Report the collective count of each comm_type present in the trace."""
+        if index.error:
+            return []
+        comm_types = index.int_attrs.get("comm_type", {})
+        # A collective without comm_type counts under None
+        counts = Counter(comm_types.get(node_id) for node_id, t in index.node_type.items() if t == COMM_COLL_NODE)
+        return [
+            Hit(self.MET014, [], {"type": self.comm_type_name(value), "count": count})
+            for value, count in counts.most_common()
+        ]
+
+    @staticmethod
+    def comm_type_name(value: int | None) -> str:
+        """Return the schema name of a collective type, its number if unknown, or unspecified."""
+        if value is None:
+            return "unspecified"
+        try:
+            return CollectiveCommType.Name(value)
+        except ValueError:
+            return str(value)

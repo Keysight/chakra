@@ -15,7 +15,7 @@ def gap(rule: str) -> consumer.Gap:
 def test_every_family_gap_rule_is_a_gap_in_the_catalog() -> None:
     from chakra.src.linter import rule_family
 
-    notes = {"OPS002", "MET012"}  # notes, not gaps
+    notes = {"OPS002", "MET012", "MET013", "MET014"}  # notes, not gaps
     needed = {rule for family in rule_family.FAMILIES for rule in family.checks} - notes
     # Fatal findings stop the scan before grading
     needed -= {"MET009", "MET010"}

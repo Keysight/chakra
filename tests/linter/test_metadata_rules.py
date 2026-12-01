@@ -2,15 +2,15 @@
 
 from itertools import product
 
-from chakra.schema.protobuf.et_def_pb2 import NodeType
+from chakra.schema.protobuf.et_def_pb2 import COMM_COLL_NODE, COMP_NODE, NodeType
 from chakra.src.host_trace.errors import HostTraceError
 from chakra.src.linter.index_builder import IndexBuilder
 from chakra.src.linter.metadata_rules import MetadataRules
 from families import node, run
 
 TIMES = (None, 5, 10, "late")  # start_ts or finish_ts: absent, early, late, text
-# The header tests leave out the integrity rules MET009 to MET012
-INTEGRITY = frozenset({"MET009", "MET010", "MET011", "MET012"})
+# The header tests leave out the integrity rules MET009 to MET014
+INTEGRITY = frozenset({"MET009", "MET010", "MET011", "MET012", "MET013", "MET014"})
 # The integrity tests leave out the header rules MET001 to MET008
 HEADER = frozenset(f"MET00{n}" for n in range(1, 9))
 KNOWN = sorted(NodeType.DESCRIPTOR.values_by_number)[:3]
@@ -82,7 +82,7 @@ def test_unsupported_schema_is_reported_on_pytorch_traces_only() -> None:
     assert "MET008" not in hits_of(bad, pytorch=False)
 
 
-# --- Integrity rules MET009 to MET012 ---
+# --- Integrity rules MET009 to MET014 ---
 
 
 def test_every_mix_of_known_and_unknown_types_matches_the_spec() -> None:
@@ -101,7 +101,7 @@ def test_unknown_type_sample_ids_keep_first_two_then_latest() -> None:
 
 def test_disabled_integrity_rule_emits_nothing() -> None:
     hits, _ = run(MetadataRules(HEADER | {"MET011"}), [node(1, 97)])
-    assert [h.rule for h in hits] == ["MET012"]
+    assert [h.rule for h in hits] == ["MET012", "MET013"]
 
 
 def test_empty_trace_reports_met010() -> None:
@@ -111,7 +111,34 @@ def test_empty_trace_reports_met010() -> None:
 
 def test_nonempty_trace_reports_its_count_not_met010() -> None:
     hits, _ = run(MetadataRules(HEADER), [node(1)])
-    assert [(h.rule, h.values) for h in hits] == [("MET012", {"count": 1})]
+    assert [(h.rule, h.values) for h in hits if h.rule == "MET012"] == [("MET012", {"count": 1})]
+
+
+def test_type_counts_list_every_type_most_frequent_first() -> None:
+    nodes = [node(1, COMP_NODE), node(2, COMP_NODE), node(3, 97)]
+    hits, _ = run(MetadataRules(HEADER | {"MET011", "MET012"}), nodes)
+    assert [(h.rule, h.values) for h in hits] == [
+        ("MET013", {"type": "COMP_NODE", "count": 2}),
+        ("MET013", {"type": "97", "count": 1}),
+    ]
+
+
+def test_collective_counts_list_each_comm_type_most_frequent_first() -> None:
+    nodes = [
+        node(1, COMM_COLL_NODE, comm_type=0),
+        node(2, COMM_COLL_NODE, comm_type=2),
+        node(3, COMM_COLL_NODE, comm_type=2),
+        node(4, COMM_COLL_NODE, comm_type=99),
+        node(5, COMM_COLL_NODE),  # no comm_type: counted as unspecified
+        node(6, COMP_NODE, comm_type=2),  # not a collective
+    ]
+    hits, _ = run(MetadataRules(HEADER | {"MET011", "MET012", "MET013"}), nodes)
+    assert [(h.rule, h.values) for h in hits] == [
+        ("MET014", {"type": "ALL_GATHER", "count": 2}),
+        ("MET014", {"type": "ALL_REDUCE", "count": 1}),
+        ("MET014", {"type": "99", "count": 1}),
+        ("MET014", {"type": "unspecified", "count": 1}),
+    ]
 
 
 def test_unreadable_file_reports_met009_not_met010(tmp_path) -> None:

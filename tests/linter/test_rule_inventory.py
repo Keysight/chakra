@@ -143,4 +143,6 @@ def test_noun_is_declared_by_the_rule(shipped_rules) -> None:
     """A rule that counts something other than nodes names it in `@rule`."""
     rules = shipped_rules
     assert rules["DAG002"].noun == ("dependency", "dependencies")
-    assert {r.noun for r in rules.values() if r.id != "DAG002"} == {("node", "nodes")}
+    assert rules["MET014"].noun == ("collective", "collectives")
+    others = {r.noun for r in rules.values() if r.id not in ("DAG002", "MET014")}
+    assert others == {("node", "nodes")}
