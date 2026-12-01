@@ -16,7 +16,7 @@ from chakra.schema.protobuf.et_def_pb2 import (
 from chakra.schema.protobuf.storage_pb2 import BlockOp, FsOp, PageOp, StorageLevel
 
 from .index_builder import TraceIndex
-from .rule_config import ERROR, NOT_SUITABLE, REVIEW, WARNING
+from .rule_config import ERROR, WARNING
 from .rule_family import Hit, RuleFamily, register, rule
 from .sampling import add_sample
 
@@ -157,9 +157,6 @@ class StorageRules(RuleFamily):
             "A storage node carries no StorageInfo. The storage level and operation are unknown, so replay "
             "and simulation cannot tell which storage operation to run."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=REVIEW,
     )
     def missing_info(self, index: TraceIndex) -> list[Hit]:
         """Report storage nodes without StorageInfo."""
@@ -175,9 +172,6 @@ class StorageRules(RuleFamily):
             "node that is not a storage node. Consumers read the type and the payload differently, so the "
             "node is ambiguous."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=REVIEW,
     )
     def payload_mismatch(self, index: TraceIndex) -> list[Hit]:
         """Report nodes whose op_info does not belong to their type."""
@@ -192,9 +186,6 @@ class StorageRules(RuleFamily):
             "A storage node has an unknown or undefined storage level. Consumers cannot tell the layer of the "
             "storage stack that the operation targets."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=REVIEW,
     )
     def unknown_level(self, index: TraceIndex) -> list[Hit]:
         """Report storage nodes whose level is unknown or undefined."""
@@ -210,9 +201,6 @@ class StorageRules(RuleFamily):
             "detail message, carries another one, or a device level carries a typed detail. Consumers cannot "
             "read the operation fields."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=REVIEW,
     )
     def detail_mismatch(self, index: TraceIndex) -> list[Hit]:
         """Report storage nodes whose detail does not match the level."""
@@ -227,9 +215,6 @@ class StorageRules(RuleFamily):
             "A file, page or block operation has an unknown or undefined operation type. Replay and "
             "simulation cannot tell which operation to run."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=REVIEW,
     )
     def unknown_op(self, index: TraceIndex) -> list[Hit]:
         """Report storage operations whose type is unknown or undefined."""
@@ -244,9 +229,6 @@ class StorageRules(RuleFamily):
             "A file open operation has no pathname. Replay cannot open the file, and analysis cannot "
             "attribute later operations to it."
         ),
-        replay=REVIEW,
-        simulator=REVIEW,
-        analysis=REVIEW,
     )
     def open_without_path(self, index: TraceIndex) -> list[Hit]:
         """Report file opens without a pathname."""
@@ -261,9 +243,6 @@ class StorageRules(RuleFamily):
             "A file read, write, pread or pwrite operation transfers zero bytes. The operation adds no "
             "storage traffic to replay or simulation, and the size may be missing."
         ),
-        replay=REVIEW,
-        simulator=REVIEW,
-        analysis=REVIEW,
     )
     def zero_size(self, index: TraceIndex) -> list[Hit]:
         """Report file reads and writes of zero bytes."""
@@ -278,9 +257,6 @@ class StorageRules(RuleFamily):
             "A block-layer operation names no device. Analysis cannot attribute the traffic to a device, and "
             "replay cannot target one."
         ),
-        replay=REVIEW,
-        simulator=REVIEW,
-        analysis=REVIEW,
     )
     def block_no_device(self, index: TraceIndex) -> list[Hit]:
         """Report block operations without a device."""
@@ -295,9 +271,6 @@ class StorageRules(RuleFamily):
             "A block read or write operation covers zero sectors. A flush carries no payload and does not "
             "count. The operation adds no storage traffic, and the size may be missing."
         ),
-        replay=REVIEW,
-        simulator=REVIEW,
-        analysis=REVIEW,
     )
     def block_zero_sectors(self, index: TraceIndex) -> list[Hit]:
         """Report block reads and writes of zero sectors."""
@@ -312,7 +285,6 @@ class StorageRules(RuleFamily):
             "A block-layer operation has an unknown or undefined queue event. Analysis cannot place the "
             "operation in the request lifecycle (queue, get, insert, dispatch, complete)."
         ),
-        analysis=REVIEW,
     )
     def block_unknown_event(self, index: TraceIndex) -> list[Hit]:
         """Report block operations without a defined queue event."""
@@ -326,8 +298,6 @@ class StorageRules(RuleFamily):
         description=(
             "A page-cache operation covers zero pages. The operation adds no page traffic, and nr_pages may be missing."
         ),
-        simulator=REVIEW,
-        analysis=REVIEW,
     )
     def page_zero_pages(self, index: TraceIndex) -> list[Hit]:
         """Report page-cache operations that cover zero pages."""
@@ -342,9 +312,6 @@ class StorageRules(RuleFamily):
             "A data operation node (dataloader, checkpoint or key-value transfer) lacks its data_op or sets "
             "DATA_OP_UNKNOWN. Consumers cannot tell what the node does to storage."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=REVIEW,
     )
     def data_op_undefined(self, index: TraceIndex) -> list[Hit]:
         """Report data operation nodes without a defined data_op."""

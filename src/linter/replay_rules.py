@@ -16,7 +16,7 @@ from functools import lru_cache
 from chakra.schema.protobuf.et_def_pb2 import COMP_NODE, Node
 
 from .index_builder import TraceIndex
-from .rule_config import ERROR, NOT_SUITABLE, PASSED, REVIEW, WARNING
+from .rule_config import ERROR, PASSED, WARNING
 from .rule_family import Hit, RuleFamily, register, rule
 from .sampling import add_sample, keep_sample
 
@@ -366,7 +366,6 @@ class ReplayRules(RuleFamily):
             "group derived from the node name (namespace, else leading words), so new operators appear "
             "without a rule change. OPS005 covers a trace where no operator has an op_schema."
         ),
-        replay=REVIEW,
         exempt=EXEMPT_ANNOTATIONS,
     )
     def missing_schema(self, index: TraceIndex) -> list[Hit]:
@@ -384,7 +383,6 @@ class ReplayRules(RuleFamily):
             "A captured trace has no replayable CPU operator: no CPU node with an op_schema, and no childless "
             "node outside the exempt wrappers. Replay has nothing to run. OPS006 covers a synthetic trace."
         ),
-        replay=NOT_SUITABLE,
     )
     def no_cpu_ops(self, index: TraceIndex) -> list[Hit]:
         """Report a captured trace with no CPU operator to replay."""
@@ -416,7 +414,6 @@ class ReplayRules(RuleFamily):
             "A replay unit carries input or output fields that do not parse, or whose values, shapes and "
             "types lists differ in length. Replay cannot build the operator arguments."
         ),
-        replay=NOT_SUITABLE,
     )
     def malformed_io(self, index: TraceIndex) -> list[Hit]:
         """Report I/O fields that do not parse or disagree in length."""
@@ -432,7 +429,6 @@ class ReplayRules(RuleFamily):
             "argument count of its op_schema. Replay may pass the wrong arguments, so a reviewer compares the "
             "recorded inputs with the schema."
         ),
-        replay=REVIEW,
     )
     def arity_mismatch(self, index: TraceIndex) -> list[Hit]:
         """Report recorded inputs that do not fit the op_schema."""
@@ -447,7 +443,6 @@ class ReplayRules(RuleFamily):
             "A replay unit has an op_schema that expects arguments, but records no inputs and no outputs. "
             "Replay has no tensors to pass, so a reviewer confirms whether the operator needs tensors."
         ),
-        replay=REVIEW,
     )
     def missing_io(self, index: TraceIndex) -> list[Hit]:
         """Report operators that need arguments but recorded none."""
@@ -462,7 +457,6 @@ class ReplayRules(RuleFamily):
             "A compute node in a captured trace has no tensor input or output and zero duration. The "
             "simulator has no cost to model for it."
         ),
-        simulator=NOT_SUITABLE,
     )
     def idle_compute(self, index: TraceIndex) -> list[Hit]:
         """Report compute nodes with no I/O and no duration; captured traces only."""
@@ -481,7 +475,6 @@ class ReplayRules(RuleFamily):
             "replay cannot map any operator to a PyTorch call. OPS001 covers a trace where some operators "
             "have one. The report holds one finding per operator family."
         ),
-        replay=NOT_SUITABLE,
     )
     def missing_schema_everywhere(self, index: TraceIndex) -> list[Hit]:
         """Report CPU leaves without op_schema when none has one."""
@@ -499,7 +492,6 @@ class ReplayRules(RuleFamily):
             "Replay has nothing to run, and the origin of the trace is unknown, so a reader reviews it. "
             "OPS003 covers a captured trace."
         ),
-        replay=REVIEW,
     )
     def no_cpu_ops_synthetic(self, index: TraceIndex) -> list[Hit]:
         """Report a synthetic trace with no CPU operator to replay."""

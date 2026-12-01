@@ -163,7 +163,8 @@ def test_host_calls_that_move_no_data_are_not_counted() -> None:
 
 
 def test_replay_grade_of_missing_device_data_is_review_and_the_simulator_is_not_suitable() -> None:
-    from chakra.src.linter.catalog import shipped_rules
+    from chakra.src.linter.consumer_config import shipped_consumers
 
-    impact = shipped_rules()["COM001"].consumer_impact
-    assert (impact["replay"], impact["simulator"]) == ("REVIEW", "NOT SUITABLE")
+    consumers = shipped_consumers()
+    assert consumers["replay"].impact("COM001", "error") == "REVIEW"
+    assert consumers["simulator"].impact("COM001", "error") == "NOT SUITABLE"

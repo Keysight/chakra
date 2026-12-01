@@ -10,7 +10,7 @@ from itertools import chain
 from chakra.schema.protobuf.et_def_pb2 import Node
 
 from .index_builder import TraceIndex
-from .rule_config import ERROR, NOT_SUITABLE
+from .rule_config import ERROR
 from .rule_family import Hit, RuleFamily, register, rule
 from .sampling import keep_sample, tally
 
@@ -79,9 +79,6 @@ class DagRules(RuleFamily):
         severity=ERROR,
         message="node ID reuses an earlier node ID",
         description="Two or more nodes share one ID. Dependencies become ambiguous, so the graph cannot be trusted.",
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=NOT_SUITABLE,
     )
     def duplicate_nodes(self, index: TraceIndex) -> list[Hit]:
         """Report node IDs that appear more than once."""
@@ -101,9 +98,6 @@ class DagRules(RuleFamily):
             "data_deps. Dependency 0 is excluded because it marks a root node. The report shows the number of "
             "dangling dependencies. The missing parent breaks execution order."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=NOT_SUITABLE,
     )
     def dangling_deps(self, index: TraceIndex) -> list[Hit]:
         """Report dependencies on IDs that no node carries."""
@@ -122,9 +116,6 @@ class DagRules(RuleFamily):
         description=(
             "A node lists its own ID as a dependency. The node can never become ready, so replay and simulation stall."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=NOT_SUITABLE,
     )
     def self_deps(self, index: TraceIndex) -> list[Hit]:
         """Report nodes that list their own ID as a dependency."""
@@ -140,9 +131,6 @@ class DagRules(RuleFamily):
             "each field is valid. The cycle check (DAG005) accepts a repeat, so the defect would pass "
             "unnoticed. A repeat signals a generator defect."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=NOT_SUITABLE,
     )
     def repeated_deps(self, index: TraceIndex) -> list[Hit]:
         """Report nodes that repeat a parent within one field."""
@@ -157,9 +145,6 @@ class DagRules(RuleFamily):
             "Nodes form a dependency loop within ctrl_deps or within data_deps. The count includes nodes "
             "blocked behind the loop. A cyclic graph has no valid execution order."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=NOT_SUITABLE,
     )
     def cycles(self, index: TraceIndex) -> list[Hit]:
         """Report nodes in or behind a cycle; each field is its own graph."""

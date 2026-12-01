@@ -18,13 +18,9 @@ LOG = logging.getLogger("chakra_linter")
 FATAL, ERROR, WARNING, INFO, PASSED = "fatal", "error", "warning", "info", "pass"
 SEVERITIES = (FATAL, ERROR, WARNING, INFO, PASSED)
 
-# Consumers a trace may serve; each reports its own impact
-REPLAY, SIMULATOR, ANALYSIS = "replay", "simulator", "analysis"
-CONSUMERS = (REPLAY, SIMULATOR, ANALYSIS)
-
-# Consumer impact values; LIMITED: known gap, REVIEW: linter cannot decide
-READY, LIMITED, REVIEW, NOT_SUITABLE = "READY", "LIMITED", "REVIEW", "NOT SUITABLE"
-IMPACTS = (READY, LIMITED, REVIEW, NOT_SUITABLE)
+# Consumer impact values; REVIEW: the linter cannot decide
+READY, REVIEW, NOT_SUITABLE = "READY", "REVIEW", "NOT SUITABLE"
+IMPACTS = (READY, REVIEW, NOT_SUITABLE)
 
 # Rule ID: two or three capital letters and three digits, such as DAG001
 RULE_ID = re.compile(r"[A-Z]{2,3}[0-9]{3}")
@@ -64,8 +60,6 @@ class Rule:
     enabled: bool
     severity: str  # fatal, error, warning, info or pass
     message: str
-    # Impact per consumer: replay, simulator, analysis; READY means no effect
-    consumer_impact: dict[str, str]
     exempt: list[str] = field(default_factory=list)  # name patterns, if any
     required: bool = False  # always runs, always at its severity
     noun: tuple[str, str] = ("node", "nodes")  # what the finding counts
@@ -110,11 +104,6 @@ def check_rule(rule: Rule) -> None:
         raise RuleConfigError(f"{where}: description must end with a period")
     if rule.severity not in SEVERITIES:
         raise RuleConfigError(f"{where}: severity {rule.severity!r} not in {', '.join(SEVERITIES)}")
-    if list(rule.consumer_impact) != list(CONSUMERS):
-        raise RuleConfigError(f"{where}: consumer_impact must name {', '.join(CONSUMERS)}")
-    bad = [v for v in rule.consumer_impact.values() if v not in IMPACTS]
-    if bad:
-        raise RuleConfigError(f"{where}: impact {bad[0]!r} not in {', '.join(IMPACTS)}")
     check_template(rule.id, rule.message)
 
 
@@ -148,7 +137,7 @@ def expand_selectors(rules: Mapping[str, Rule], selectors: list[str]) -> list[st
 
 
 # Fields that a setting may change, for the error message
-SETTABLE = ("enabled", "severity", "message", "exempt", *(f"consumer_impact.{c}" for c in CONSUMERS))
+SETTABLE = ("enabled", "severity", "message", "exempt")
 
 
 def parse_flag(rule: Rule, value: str) -> bool:
@@ -174,11 +163,6 @@ def set_field(rule: Rule, key: str, value: str) -> Rule:
         if not rule.exempt:
             raise RuleConfigError(f"{where}: rule has no exempt list")
         return replace(rule, exempt=[p.strip() for p in value.split(",") if p.strip()])
-    consumer = key.removeprefix("consumer_impact.")
-    if key.startswith("consumer_impact.") and consumer in CONSUMERS:
-        if value not in IMPACTS:
-            raise RuleConfigError(f"{where}: {value!r} not in {', '.join(IMPACTS)}")
-        return replace(rule, consumer_impact={**rule.consumer_impact, consumer: value})
     raise RuleConfigError(f"{where}: unknown field; settable: {', '.join(SETTABLE)}")
 
 
@@ -234,6 +218,4 @@ def read_settings(path: Path) -> list[str]:
 def changed_fields(rule: Rule, default: Rule) -> list[str]:
     """Name the fields where a rule differs from its shipped default."""
     names = ("enabled", "severity", "message", "exempt")
-    changed = [n for n in names if getattr(rule, n) != getattr(default, n)]
-    changed += [f"consumer_impact.{c}" for c in CONSUMERS if rule.consumer_impact[c] != default.consumer_impact[c]]
-    return changed
+    return [n for n in names if getattr(rule, n) != getattr(default, n)]

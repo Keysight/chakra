@@ -14,15 +14,13 @@ from pathlib import Path
 
 from .catalog import shipped_rules
 from .consumer import (
-    CONSUMER_LABELS,
-    CONSUMERS,
-    LIMITED,
     NOT_SUITABLE,
     READY,
     REVIEW,
     Finding,
     TraceResult,
 )
+from .consumer_config import Consumer, shipped_consumers
 from .messages import (
     Messages,
     chakra_version,
@@ -67,11 +65,16 @@ def trace_anchors(results: list[tuple[Path, TraceResult]]) -> list[str]:
     return anchors
 
 
+def consumers_of(results: list[tuple[Path, TraceResult]]) -> dict[str, Consumer]:
+    """Return the consumers of the run; every trace shares one set."""
+    return results[0][1].consumers if results else shipped_consumers()
+
+
 def summary_lines(results: list[tuple[Path, TraceResult]]) -> list[str]:
     """Render one overview row per trace with an impact per consumer."""
     body = []
     for (trace, result), anchor in zip(results, trace_anchors(results), strict=False):
-        impacts = [result.status(c)[0] for c in CONSUMERS]
+        impacts = [result.status(c)[0] for c in result.consumers]
         body.append(
             [
                 f"[`{trace.name}`](#{anchor})",
@@ -79,7 +82,7 @@ def summary_lines(results: list[tuple[Path, TraceResult]]) -> list[str]:
             ]
             + [status_cell(impact) for impact in impacts]
         )
-    headers = ["Trace", "Nodes", *CONSUMER_LABELS]
+    headers = ["Trace", "Nodes", *(c.name for c in consumers_of(results).values())]
     return [
         "## Summary",
         "",
@@ -120,37 +123,36 @@ IMPACT_LEGEND = (
     "",
     "- **Consumer impact** (the worst applicable gap sets the impact)",
     "  - `READY`: fully usable; no gap affects the use.",
-    "  - `LIMITED`: a known gap lowers fidelity; the use still works.",
     "  - `REVIEW`: the linter cannot decide; a reviewer decides.",
     "  - `NOT SUITABLE`: a finding rules out the use.",
     "- **Severity** (trace rows)",
-    "  - `error`: a finding that makes any use `NOT SUITABLE`.",
-    "  - `warning`: any other finding.",
+    "  - `error`: a finding that makes a use `NOT SUITABLE` when its consumer requires the rule.",
+    "  - `warning`: any other finding; a required rule gives `REVIEW`.",
     "  - `pass`: no gap affects the use.",
     f"- **Sample IDs:** up to {SAMPLE_LIMIT} affected node IDs to inspect.",
     "",
 )
 
 
-def rule_descriptions(rules: dict[str, Rule], disabled: frozenset[str]) -> list[str]:
+def rule_descriptions(rules: dict[str, Rule], disabled: frozenset[str], consumers: dict[str, Consumer]) -> list[str]:
     """Render one heading per rule; each ID link in a trace block lands here."""
     lines = ["## Rules", ""]
     for rule in rules.values():
         state = "disabled" if rule.id in disabled else "enabled"
         lines += [f"#### {rule.id}", "", f"- **State:** {state}"]
         lines += [f"- {rule.description}", ""]
-    for aggregate in TraceResult.aggregates().values():
-        lines += [f"#### {aggregate.id}", "", f"- {aggregate.description}", ""]
+    for consumer in consumers.values():
+        lines += [f"#### {consumer.id}", "", f"- {consumer.description}", ""]
     return lines
 
 
 def block_rows(result: TraceResult) -> list[tuple[str, str, str]]:
     """Return the CLI rows of one trace: findings, then suitability."""
     rows = stylish_rows(result)
-    for consumer, name in zip(CONSUMERS, CONSUMER_LABELS, strict=False):
-        impact = result.status(consumer)[0]
-        text = suitability_text(impact, name, result.causes(consumer))
-        rows.append((SUITABILITY_IDS[consumer], IMPACT_SEVERITY[impact][0], text))
+    for consumer in result.consumers.values():
+        impact = result.status(consumer.key)[0]
+        text = suitability_text(impact, consumer.name, result.causes(consumer.key))
+        rows.append((consumer.id, IMPACT_SEVERITY[impact][0], text))
     return rows
 
 
@@ -216,7 +218,7 @@ def render_report(
             "",
         ]
         lines += [*block(trace, result), "[Back to summary](#summary)", ""]
-    lines += [*IMPACT_LEGEND, *rule_descriptions(rules, disabled)]
+    lines += [*IMPACT_LEGEND, *rule_descriptions(rules, disabled, consumers_of(results))]
     return "\n".join(lines)
 
 
@@ -262,14 +264,9 @@ CODE_WIDTH, SEVERITY_WIDTH = 6, len(WARNING)
 # Severity cell and style per consumer impact on the suitability rows
 IMPACT_SEVERITY = {
     READY: (PASS_LABEL, "32"),
-    LIMITED: (WARNING, "33"),
     REVIEW: (WARNING, "33"),
     NOT_SUITABLE: (ERROR, "31"),
 }
-
-# Stable code per consumer suitability row: SUI001 Replay, SUI002 Simulator,
-# SUI003 Analysis; the code is never reused
-SUITABILITY_IDS = {c: a.id for c, a in TraceResult.aggregates().items()}
 
 
 def suitability_text(impact: str, consumer: str, rules: list[str]) -> str:
@@ -279,7 +276,6 @@ def suitability_text(impact: str, consumer: str, rules: list[str]) -> str:
     verdict = {
         NOT_SUITABLE: "not suitable",
         REVIEW: "review needed",
-        LIMITED: "limited",
     }[impact]
     return f"{verdict} for {consumer} use due to {', '.join(rules)}"
 
@@ -297,11 +293,11 @@ def row_line(code: str, state: str, text: str, style: str, color: bool) -> list[
 def suitability_lines(result: TraceResult, color: bool) -> list[str]:
     """Render one row per consumer with its impact, causes, and ID."""
     lines = []
-    for consumer, name in zip(CONSUMERS, CONSUMER_LABELS, strict=False):
-        impact = result.status(consumer)[0]
+    for consumer in result.consumers.values():
+        impact = result.status(consumer.key)[0]
         label, style = IMPACT_SEVERITY[impact]
-        text = suitability_text(impact, name, result.causes(consumer))
-        lines += row_line(SUITABILITY_IDS[consumer], label, text, style, color)
+        text = suitability_text(impact, consumer.name, result.causes(consumer.key))
+        lines += row_line(consumer.id, label, text, style, color)
     return lines
 
 
@@ -363,7 +359,7 @@ def render_json(results: list[tuple[Path, TraceResult]]) -> str:
                 "messages": messages,
                 "errorCount": sum(f.severity == ERROR for f in findings),
                 "warningCount": sum(f.severity == WARNING for f in findings),
-                "suitability": {c: result.status(c)[0] for c in CONSUMERS},
+                "suitability": {c: result.status(c)[0] for c in result.consumers},
             }
         )
     return json.dumps(entries, indent=2)
@@ -425,7 +421,7 @@ def render_sarif(
     artifacts, sarif_results = [], []
     for trace, result in results:
         uri = artifact_uri(trace)
-        suitability = {c: result.status(c)[0] for c in CONSUMERS}
+        suitability = {c: result.status(c)[0] for c in result.consumers}
         artifacts.append({"location": {"uri": uri}, "properties": {"suitability": suitability}})
         sarif_results += [sarif_result(f, uri, index) for f in trace_findings(result)]
     driver = {

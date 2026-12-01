@@ -1,4 +1,6 @@
-"""Hits become gaps with the consumer levels that the rule implies."""
+"""Hits become gaps; the consumer file turns each gap into a level."""
+
+from dataclasses import replace
 
 import pytest
 from chakra.src.linter import consumer, linter, messages, rule_config
@@ -9,7 +11,16 @@ from chakra.src.linter.rule_family import Hit
 def gap(rule: str) -> consumer.Gap:
     """Build the gap of a bare hit."""
     hit = Hit(rule, [1], {"count": 1, "total": 1, "family": "f"})
+    hit = replace(hit, severity=shipped_rules()[rule].severity)
     return consumer.Gap.from_hit(hit, messages.render(messages.default_messages(), rule, **hit.values))
+
+
+def impacts(rule: str) -> dict[str, str]:
+    """Return the non-READY impact of a bare gap per shipped consumer."""
+    found = gap(rule)
+    result = consumer.TraceResult()
+    levels = {c: result.impact_of(c, found) for c in result.consumers}
+    return {c: level for c, level in levels.items() if level != "READY"}
 
 
 def test_every_family_gap_rule_is_a_gap_in_the_catalog() -> None:
@@ -23,41 +34,36 @@ def test_every_family_gap_rule_is_a_gap_in_the_catalog() -> None:
     assert {r for r in needed if rules[r].is_gap()} == needed
 
 
-def test_each_case_is_its_own_rule_with_a_flat_consumer_impact() -> None:
-    assert gap("OPS001").consumer_impact == {"replay": "REVIEW"}
-    assert gap("OPS005").consumer_impact == {"replay": "NOT SUITABLE"}
-    assert gap("OPS003").consumer_impact == {"replay": "NOT SUITABLE"}
-    assert gap("OPS006").consumer_impact == {"replay": "REVIEW"}
-    assert gap("KIN003").consumer_impact == {"simulator": "LIMITED", "analysis": "LIMITED"}
-    assert gap("KIN005").consumer_impact == {"simulator": "REVIEW", "analysis": "NOT SUITABLE"}
+def test_each_case_is_its_own_rule_with_a_flat_impact() -> None:
+    assert impacts("OPS001") == {"replay": "REVIEW"}
+    assert impacts("OPS005") == {"replay": "NOT SUITABLE"}
+    assert impacts("OPS003") == {"replay": "NOT SUITABLE"}
+    assert impacts("OPS006") == {"replay": "REVIEW"}
+    assert impacts("KIN003") == {"simulator": "REVIEW", "analysis": "REVIEW"}
+    assert impacts("KIN005") == {"simulator": "REVIEW", "analysis": "NOT SUITABLE"}
 
 
-def test_consumer_impact_values_are_levels_never_tables() -> None:
+def test_a_suitable_rule_at_warning_gives_review() -> None:
+    assert impacts("KIN007") == {"simulator": "REVIEW", "analysis": "REVIEW"}
+
+
+def test_every_gap_rule_is_read_by_at_least_one_consumer() -> None:
+    result = consumer.TraceResult()
     for rule in shipped_rules().values():
-        assert all(isinstance(v, str) for v in rule.consumer_impact.values()), rule.id
+        if rule.is_gap() and rule.severity != "fatal":  # fatal stops the scan
+            assert any(c.impact(rule.id, rule.severity) != "READY" for c in result.consumers.values()), rule.id
 
 
-def test_every_rule_declares_a_consumer_impact_for_all_three_consumers() -> None:
-    for rule in shipped_rules().values():
-        assert list(rule.consumer_impact) == ["replay", "simulator", "analysis"], rule.id
-
-
-def test_consumer_impact_is_ready_exactly_when_the_rule_cannot_lower_a_consumer() -> None:
-    for rule in shipped_rules().values():
-        ready = set(rule.consumer_impact.values()) == {"READY"}
-        assert ready == (rule.severity in ("info", "pass")), rule.id
-
-
-def test_aggregates_cover_the_three_consumers_in_order() -> None:
-    shipped = consumer.TraceResult.aggregates()
+def test_consumers_load_in_order_with_stable_ids() -> None:
+    shipped = consumer.TraceResult().consumers
     assert list(shipped) == ["replay", "simulator", "analysis"]
     assert [a.id for a in shipped.values()] == ["SUI001", "SUI002", "SUI003"]
 
 
-def test_consumer_impact_naming_an_unknown_consumer_is_ignored(caplog) -> None:
-    rules = rule_config.apply_overrides(shipped_rules(), ["DAG001.consumer_impact.toaster=READY"])
+def test_consumer_impact_is_no_longer_a_settable_field(caplog) -> None:
+    rules = rule_config.apply_overrides(shipped_rules(), ["DAG001.consumer_impact.replay=READY"])
     assert rules == shipped_rules()
-    assert "toaster" in caplog.text
+    assert "unknown field" in caplog.text
 
 
 @pytest.mark.parametrize("severity", ["info", "pass"])
@@ -70,5 +76,5 @@ def test_info_and_pass_hits_lower_no_consumer_level(tmp_path, severity) -> None:
     settings = [f"{rule.id}.severity={severity}" for rule in shipped_rules().values() if not rule.required]
     result = linter.lint_trace(path, rules=rule_config.apply_overrides(shipped_rules(), settings))
     assert not result.gaps
-    assert all(result.status(c)[0] == consumer.READY for c in consumer.CONSUMERS)
+    assert all(result.status(c)[0] == consumer.READY for c in result.consumers)
     assert bool(result.findings) == (severity == "info")

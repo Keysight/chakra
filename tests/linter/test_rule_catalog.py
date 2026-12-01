@@ -5,8 +5,9 @@ import string
 from pathlib import Path
 
 import pytest
-from chakra.src.linter import consumer, linter
+from chakra.src.linter import linter
 from chakra.src.linter.catalog import shipped_rules
+from chakra.src.linter.consumer_config import shipped_consumers
 from chakra.src.linter.rule_config import PLACEHOLDERS, Rule
 
 EXEMPT_OWNER = "OPS001"
@@ -20,8 +21,8 @@ def rules() -> dict[str, Rule]:
 
 def test_name_and_consumer_entries_are_unique(rules) -> None:
     for values in (
-        [r.name for r in rules.values()] + [c.name for c in consumer.CONSUMER_INFO.values()],
-        [r.id for r in rules.values()] + [c.id for c in consumer.CONSUMER_INFO.values()],
+        [r.name for r in rules.values()] + [c.key for c in shipped_consumers().values()],
+        [r.id for r in rules.values()] + [c.id for c in shipped_consumers().values()],
     ):
         assert len(values) == len(set(values)), "duplicate id or name"
 

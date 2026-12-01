@@ -10,7 +10,7 @@ from collections.abc import Iterable
 from chakra.schema.protobuf.et_def_pb2 import COMM_COLL_NODE, COMM_RECV_NODE, COMM_SEND_NODE, COMP_NODE, Node
 
 from .index_builder import DEFAULT_STREAM, TraceIndex
-from .rule_config import ERROR, LIMITED, NOT_SUITABLE, REVIEW, WARNING
+from .rule_config import ERROR, WARNING
 from .rule_family import Hit, RuleFamily, register, rule
 from .sampling import add_sample, keep_sample, tally
 
@@ -88,8 +88,6 @@ class KinetoRules(RuleFamily):
             "to the Kineto device trace. A genuine CPU-only capture also triggers this rule; disable it for "
             "such traces."
         ),
-        simulator=REVIEW,
-        analysis=NOT_SUITABLE,
     )
     def no_streams(self, index: TraceIndex) -> list[Hit]:
         """Report a trace in which no node has a stream attribute."""
@@ -106,8 +104,6 @@ class KinetoRules(RuleFamily):
             "Nodes carry stream data but none has a duration. Device activity was linked without timing, so "
             "timing analysis is impossible."
         ),
-        simulator=REVIEW,
-        analysis=NOT_SUITABLE,
     )
     def no_durations(self, index: TraceIndex) -> list[Hit]:
         """Report streams whose nodes all lack a duration."""
@@ -136,8 +132,6 @@ class KinetoRules(RuleFamily):
             "is an orphan, while some nodes carry durations. The link between host operator and device kernel "
             "is lost. KIN005 covers a trace without durations."
         ),
-        simulator=LIMITED,
-        analysis=LIMITED,
     )
     def orphan_device_nodes(self, index: TraceIndex) -> list[Hit]:
         """Report device nodes with no parent; some nodes carry durations."""
@@ -152,8 +146,6 @@ class KinetoRules(RuleFamily):
             "A device node has more than one host parent, while some nodes carry durations. The link between "
             "host operator and device kernel is ambiguous. KIN006 covers a trace without durations."
         ),
-        simulator=LIMITED,
-        analysis=LIMITED,
     )
     def multi_parent_device_nodes(self, index: TraceIndex) -> list[Hit]:
         """Report device nodes with several parents; some carry durations."""
@@ -169,8 +161,6 @@ class KinetoRules(RuleFamily):
             "and no node carries a duration. The link between host operator and device kernel is lost, and "
             "the device data holds no timing. KIN003 covers a trace with durations."
         ),
-        simulator=REVIEW,
-        analysis=NOT_SUITABLE,
     )
     def orphan_device_nodes_untimed(self, index: TraceIndex) -> list[Hit]:
         """Report device nodes with no parent; no node carries a duration."""
@@ -186,8 +176,6 @@ class KinetoRules(RuleFamily):
             "host operator and device kernel is ambiguous, and the device data holds no timing. KIN004 covers "
             "a trace with durations."
         ),
-        simulator=REVIEW,
-        analysis=NOT_SUITABLE,
     )
     def multi_parent_device_nodes_untimed(self, index: TraceIndex) -> list[Hit]:
         """Report device nodes with several parents; no node carries a duration."""
@@ -214,8 +202,6 @@ class KinetoRules(RuleFamily):
             "type does (compute, collective, send or receive). The merge of host and device data likely did "
             "not complete. Analysis cannot use the trace, and the simulator needs review."
         ),
-        simulator=REVIEW,
-        analysis=NOT_SUITABLE,
     )
     def timing_absent(self, index: TraceIndex) -> list[Hit]:
         """Report types with no durations first, then trace-wide absence."""
@@ -240,7 +226,6 @@ class KinetoRules(RuleFamily):
             "Timing is partial. Between 5% and 50% of all nodes have zero duration; healthy traces stay at or "
             "below 5%. Analysis fidelity drops, while replay and simulation still work."
         ),
-        analysis=LIMITED,
     )
     def timing_partial(self, index: TraceIndex) -> list[Hit]:
         """Report a share of zero durations between the partial and absent bars."""
@@ -259,7 +244,6 @@ class KinetoRules(RuleFamily):
             "A synthetic (generated) trace has zero duration on every node. The linter cannot tell whether "
             "the generator models durations, so a reviewer decides whether analysis applies."
         ),
-        analysis=REVIEW,
     )
     def synthetic_timing(self, index: TraceIndex) -> list[Hit]:
         """Report a generated trace whose every duration is zero."""

@@ -10,7 +10,7 @@ from collections.abc import Iterable
 from chakra.schema.protobuf.et_def_pb2 import Node
 
 from .index_builder import TraceIndex
-from .rule_config import REVIEW, WARNING
+from .rule_config import WARNING
 from .rule_family import Hit, RuleFamily, register, rule
 from .sampling import add_sample, keep_sample
 
@@ -114,8 +114,6 @@ class AttributeRules(RuleFamily):
             "else on device nodes. Readers fall back to default values, which can misclassify the node. One "
             "finding per attribute name."
         ),
-        replay=REVIEW,
-        analysis=REVIEW,
     )
     def missing_attrs(self, index: TraceIndex) -> list[Hit]:
         """Report converter attributes absent from nodes; PyTorch traces only."""
@@ -142,8 +140,6 @@ class AttributeRules(RuleFamily):
             "root nodes, named [pytorch|*, carry rf_id 0 by design and are exempt. Readers use rf_id to pair "
             "nodes, so a sentinel breaks the link silently."
         ),
-        replay=REVIEW,
-        analysis=REVIEW,
     )
     def bad_rf_id(self, index: TraceIndex) -> list[Hit]:
         """Report a zero node ID, or a zero rf_id outside thread roots."""
@@ -159,8 +155,6 @@ class AttributeRules(RuleFamily):
             "is the PyTorch enum that classifies a node, such as forward, backward or user annotation. The "
             "NUM_SCOPES sentinel is not a scope. Readers cannot classify the node."
         ),
-        replay=REVIEW,
-        analysis=REVIEW,
     )
     def bad_scope(self, index: TraceIndex) -> list[Hit]:
         """Report a scope outside the RecordScope range."""
@@ -176,8 +170,6 @@ class AttributeRules(RuleFamily):
             "(forward parent node ID) of 0. A backward node names its forward thread but no forward parent, "
             "so readers cannot pair it with the forward node."
         ),
-        replay=REVIEW,
-        analysis=REVIEW,
     )
     def bad_fw_parent(self, index: TraceIndex) -> list[Hit]:
         """Report a forward thread with fw_parent zero."""
@@ -193,9 +185,6 @@ class AttributeRules(RuleFamily):
             "uint64, or the node repeats an attribute name. Readers read the expected field and see a default "
             "value instead of the stored one."
         ),
-        replay=REVIEW,
-        simulator=REVIEW,
-        analysis=REVIEW,
     )
     def bad_type(self, index: TraceIndex) -> list[Hit]:
         """Report nodes with a wrongly typed or repeated attribute."""

@@ -18,7 +18,7 @@ from chakra.schema.protobuf.et_def_pb2 import (
 
 from .index_builder import TraceIndex
 from .replay_rules import parse_io
-from .rule_config import ERROR, LIMITED, NOT_SUITABLE, REVIEW, WARNING
+from .rule_config import ERROR, WARNING
 from .rule_family import Hit, RuleFamily, register, rule
 from .sampling import add_sample, keep_sample
 
@@ -128,9 +128,6 @@ class CommRules(RuleFamily):
             "host-side operator records, so it needs no device-side node; a reviewer confirms that the "
             "host-side arguments are complete."
         ),
-        replay=REVIEW,
-        simulator=NOT_SUITABLE,
-        analysis=LIMITED,
     )
     def no_device_data(self, index: TraceIndex) -> list[Hit]:
         """Report host-side communication operators without device-side nodes."""
@@ -147,9 +144,6 @@ class CommRules(RuleFamily):
             "A collective node lacks comm_type. Replay and simulation cannot tell which collective to run, "
             "such as all-reduce or all-gather."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=REVIEW,
     )
     def missing_type(self, index: TraceIndex) -> list[Hit]:
         """Report collectives without comm_type."""
@@ -163,9 +157,6 @@ class CommRules(RuleFamily):
         description=(
             "A collective, send or receive node lacks comm_size. Replay and simulation cannot size the transfer."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=REVIEW,
     )
     def missing_size(self, index: TraceIndex) -> list[Hit]:
         """Report communication nodes without comm_size."""
@@ -181,9 +172,6 @@ class CommRules(RuleFamily):
             "that all nodes participate in a single process group, so a run with several groups may be "
             "modeled incorrectly."
         ),
-        replay=REVIEW,
-        simulator=REVIEW,
-        analysis=REVIEW,
     )
     def missing_group(self, index: TraceIndex) -> list[Hit]:
         """Report collectives without pg_name."""
@@ -195,9 +183,6 @@ class CommRules(RuleFamily):
         severity=ERROR,
         message="missing comm_src attr",
         description="A send or receive node lacks comm_src. Replay and simulation cannot identify the sending peer.",
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=REVIEW,
     )
     def missing_source(self, index: TraceIndex) -> list[Hit]:
         """Report point-to-point nodes without comm_src."""
@@ -209,9 +194,6 @@ class CommRules(RuleFamily):
         severity=ERROR,
         message="missing comm_dst attr",
         description="A send or receive node lacks comm_dst. Replay and simulation cannot identify the receiving peer.",
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=REVIEW,
     )
     def missing_destination(self, index: TraceIndex) -> list[Hit]:
         """Report point-to-point nodes without comm_dst."""
@@ -226,9 +208,6 @@ class CommRules(RuleFamily):
             "A communication node declares a comm_size of zero. Replay and simulation cannot model a transfer "
             "with no payload."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=REVIEW,
     )
     def zero_size(self, index: TraceIndex) -> list[Hit]:
         """Report communication nodes that declare a size of zero."""
@@ -245,9 +224,6 @@ class CommRules(RuleFamily):
             "name, so this value came from another producer. Replay and simulation cannot tell which "
             "collective to run."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=REVIEW,
     )
     def unknown_type(self, index: TraceIndex) -> list[Hit]:
         """Report collectives whose comm_type the schema does not define."""

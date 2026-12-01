@@ -16,13 +16,11 @@ def test_each_field_can_be_set() -> None:
             "STO007.severity=info",
             "STO007.enabled=false",
             "STO007.message=zero bytes",
-            "STO007.consumer_impact.replay=REVIEW",
             "OPS001.exempt=a*, b*",
         ],
     )
     rule = rules["STO007"]
     assert (rule.severity, rule.enabled, rule.message) == ("info", False, "zero bytes")
-    assert rule.consumer_impact["replay"] == "REVIEW"
     assert rules["OPS001"].exempt == ["a*", "b*"]
 
 
@@ -48,7 +46,7 @@ def test_selector_accepts_id_name_and_prefix() -> None:
         ("STO007.severity=loud", "not in"),
         ("STO007.enabled=maybe", "true or false"),
         ("STO007.message=bad {bogus}", "bogus"),
-        ("STO007.consumer_impact.replay=GREAT", "not in"),
+        ("STO007.consumer_impact.replay=READY", "unknown field"),
         ("STO007.exempt=a", "no exempt list"),
         ("MET009.enabled=false", "required"),
         ("MET010.severity=info", "required"),
@@ -113,14 +111,19 @@ def test_unknown_log_level_is_a_usage_error(capsys) -> None:
     assert exc.value.code == 2
 
 
-def test_severity_and_impact_overrides_reach_the_grade(tmp_path) -> None:
-    """A scan grades with the effective rules, not the shipped ones."""
+def test_severity_override_reaches_the_grade(tmp_path) -> None:
+    """A scan grades with the effective severity, not the shipped one."""
     path = write_trace(tmp_path / "t.et", [node(i) for i in (1, 2, 3)])
     shipped = linter.lint_trace(path)
-    rule = next(g.rule for g in shipped.gaps if g.consumer_impact.get("replay") == "NOT SUITABLE")
-    rules = apply_overrides(shipped_rules(), [f"{rule}.consumer_impact.replay=LIMITED"])
-    softened = linter.lint_trace(path, rules=rules)
-    assert next(g for g in softened.gaps if g.rule == rule).consumer_impact["replay"] == "LIMITED"
+    consumers = shipped.consumers
+    rule = next(
+        g.rule
+        for g in shipped.gaps
+        if g.severity == "error" and consumers["replay"].impact(g.rule, "error") == "NOT SUITABLE"
+    )
+    softened = linter.lint_trace(path, rules=apply_overrides(shipped_rules(), [f"{rule}.severity=warning"]))
+    gap = next(g for g in softened.gaps if g.rule == rule)
+    assert (gap.severity, softened.impact_of("replay", gap)) == ("warning", "REVIEW")
     muted = linter.lint_trace(path, rules=apply_overrides(shipped_rules(), [f"{rule}.severity=info"]))
     assert rule not in {g.rule for g in muted.gaps}
     assert rule in {n.rule for n in muted.notes}

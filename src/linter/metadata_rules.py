@@ -12,7 +12,7 @@ from chakra.src.host_trace.errors import HostTraceError
 from chakra.src.host_trace.versions import MIN_SUPPORTED, parse_schema
 
 from .index_builder import TraceIndex
-from .rule_config import ERROR, FATAL, INFO, LIMITED, NOT_SUITABLE, REVIEW, WARNING
+from .rule_config import ERROR, FATAL, INFO, WARNING
 from .rule_family import Hit, RuleFamily, register, rule
 from .sampling import add_sample
 
@@ -85,9 +85,6 @@ class MetadataRules(RuleFamily):
             "schema wrote the trace, so no consumer can trust how to decode it. This is the only required "
             "metadata attribute."
         ),
-        replay=REVIEW,
-        simulator=REVIEW,
-        analysis=REVIEW,
     )
     def missing_version(self, index: TraceIndex) -> list[Hit]:
         """Report a header that carries no schema version."""
@@ -105,9 +102,6 @@ class MetadataRules(RuleFamily):
             "the PyTorch execution trace format (for example 1.1.1-chakra.0.0.4). The Chakra converter copies "
             "it from the host trace header. Reviewers cannot confirm which format produced the capture."
         ),
-        replay=REVIEW,
-        simulator=REVIEW,
-        analysis=REVIEW,
     )
     def missing_schema(self, index: TraceIndex) -> list[Hit]:
         """Report a PyTorch header without the schema attribute."""
@@ -124,7 +118,6 @@ class MetadataRules(RuleFamily):
             "trace carries the same pid. Analysis cannot tie the capture to its source process. Replay and "
             "simulation do not use it."
         ),
-        analysis=LIMITED,
     )
     def missing_pid(self, index: TraceIndex) -> list[Hit]:
         """Report a PyTorch header without the pid attribute."""
@@ -141,7 +134,6 @@ class MetadataRules(RuleFamily):
             "host trace header. Analysis cannot place the capture in time. Replay and simulation do not use "
             "it."
         ),
-        analysis=LIMITED,
     )
     def missing_time(self, index: TraceIndex) -> list[Hit]:
         """Report a PyTorch header without the time attribute."""
@@ -158,7 +150,6 @@ class MetadataRules(RuleFamily):
             "host trace header. Analysis cannot compute the capture duration. MET007 checks the order of "
             "start_ts and finish_ts."
         ),
-        analysis=LIMITED,
     )
     def missing_start_ts(self, index: TraceIndex) -> list[Hit]:
         """Report a PyTorch header without the start_ts attribute."""
@@ -175,7 +166,6 @@ class MetadataRules(RuleFamily):
             "host trace header. Analysis cannot compute the capture duration. MET007 checks the order of "
             "start_ts and finish_ts."
         ),
-        analysis=LIMITED,
     )
     def missing_finish_ts(self, index: TraceIndex) -> list[Hit]:
         """Report a PyTorch header without the finish_ts attribute."""
@@ -190,7 +180,6 @@ class MetadataRules(RuleFamily):
             "The finish_ts of a PyTorch-derived trace precedes its start_ts. The capture window is "
             "inconsistent, so timing analysis cannot rely on it."
         ),
-        analysis=LIMITED,
     )
     def inverted_times(self, index: TraceIndex) -> list[Hit]:
         """Report a capture that finishes before it starts."""
@@ -209,9 +198,6 @@ class MetadataRules(RuleFamily):
             "Chakra converter does not support. The converter rejects such a trace, so this one came from "
             "another or a newer converter. Readers may misread its attributes."
         ),
-        replay=REVIEW,
-        simulator=REVIEW,
-        analysis=REVIEW,
     )
     def unsupported_schema(self, index: TraceIndex) -> list[Hit]:
         """Report a schema value that the converter does not support."""
@@ -230,9 +216,6 @@ class MetadataRules(RuleFamily):
             "The Chakra protobuf decoder cannot read the file. Causes include a corrupt, truncated or "
             "non-Chakra file. Every use is unsuitable because no node can be read."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=NOT_SUITABLE,
     )
     def decode_failure(self, index: TraceIndex) -> list[Hit]:
         """Report a file that the decoder could not read."""
@@ -247,9 +230,6 @@ class MetadataRules(RuleFamily):
         description=(
             "The trace holds a metadata header but no nodes. Consumers have nothing to replay, simulate or analyze."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=NOT_SUITABLE,
     )
     def empty_trace(self, index: TraceIndex) -> list[Hit]:
         """Report a readable trace that holds no nodes."""
@@ -265,9 +245,6 @@ class MetadataRules(RuleFamily):
             "comes from a newer or foreign schema. Consumers may misread the node, so no consumer is "
             "suitable."
         ),
-        replay=NOT_SUITABLE,
-        simulator=NOT_SUITABLE,
-        analysis=NOT_SUITABLE,
     )
     def unknown_types(self, index: TraceIndex) -> list[Hit]:
         """Report each unknown node type with its node count."""
@@ -337,7 +314,9 @@ class MetadataRules(RuleFamily):
         comm_types = index.int_attrs.get("comm_type", {})
         # Collectives without comm_type are skipped
         counts = Counter(
-            comm_types[node_id] for node_id, t in index.node_type.items() if t == COMM_COLL_NODE and node_id in comm_types
+            comm_types[node_id]
+            for node_id, t in index.node_type.items()
+            if t == COMM_COLL_NODE and node_id in comm_types
         )
         return [
             Hit(self.MET014, [], {"type": self.comm_type_name(value), "count": count})

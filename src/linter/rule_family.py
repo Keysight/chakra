@@ -15,7 +15,6 @@ from .rule_config import (  # noqa: F401  (severity names are re-exported)
     FATAL,
     INFO,
     PASSED,
-    READY,
     WARNING,
     Rule,
     RuleConfigError,
@@ -48,9 +47,6 @@ def rule(
     severity: str,
     message: str,
     description: str,
-    replay: str = READY,
-    simulator: str = READY,
-    analysis: str = READY,
     enabled: bool = True,
     required: bool = False,
     exempt: Iterable[str] = (),
@@ -60,7 +56,7 @@ def rule(
     Mark a family method as the check of one rule and declare the rule.
 
     The arguments are the rule's shipped defaults; a user overrides them with
-    `--set`. A consumer impact left out is READY, which means no effect.
+    `--set`. Which consumers read the rule is set in the consumer file.
     """
     spec = Rule(
         id=rule_id,
@@ -69,7 +65,6 @@ def rule(
         enabled=enabled,
         severity=severity,
         message=message,
-        consumer_impact={"replay": replay, "simulator": simulator, "analysis": analysis},
         exempt=list(exempt),
         required=required,
         noun=noun,
@@ -88,7 +83,7 @@ class RuleFamily:
     Rules that share accumulators during the single pass over a trace.
 
     Methods marked with `@rule` are the checks, and the decorator carries the
-    rule's name, text, severity and consumer impact; `finish` dispatches enabled rules by ID. The
+    rule's name, text and severity; `finish` dispatches enabled rules by ID. The
     builder calls `add` once per node, then `finish` once. A family keeps its
     own counters and never retains `node`.
     """
