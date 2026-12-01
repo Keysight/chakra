@@ -129,7 +129,7 @@ def test_collective_counts_list_each_comm_type_most_frequent_first() -> None:
         node(2, COMM_COLL_NODE, comm_type=2),
         node(3, COMM_COLL_NODE, comm_type=2),
         node(4, COMM_COLL_NODE, comm_type=99),
-        node(5, COMM_COLL_NODE),  # no comm_type: counted as unspecified
+        node(5, COMM_COLL_NODE),  # no comm_type: not counted
         node(6, COMP_NODE, comm_type=2),  # not a collective
     ]
     hits, _ = run(MetadataRules(HEADER | {"MET011", "MET012", "MET013"}), nodes)
@@ -137,7 +137,6 @@ def test_collective_counts_list_each_comm_type_most_frequent_first() -> None:
         ("MET014", {"type": "ALL_GATHER", "count": 2}),
         ("MET014", {"type": "ALL_REDUCE", "count": 1}),
         ("MET014", {"type": "99", "count": 1}),
-        ("MET014", {"type": "unspecified", "count": 1}),
     ]
 
 

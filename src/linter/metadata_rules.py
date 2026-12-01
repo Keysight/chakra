@@ -324,10 +324,9 @@ class MetadataRules(RuleFamily):
         message="{type} collectives: {count}",
         description=(
             "The trace holds collective communication nodes. One row per comm_type reports how many "
-            "collectives carry it, from the most to the least frequent, so the rows sum to the COMM_COLL_NODE "
-            "count of MET013. Values that the schema does not define appear by number; COM008 flags them. "
-            "Collectives without comm_type appear as unspecified; COM002 flags them. It informs only and "
-            "lowers no consumer."
+            "collectives carry it, from the most to the least frequent. Values that the schema does not define "
+            "appear by number; COM008 flags them. Collectives without comm_type do not appear; COM002 flags "
+            "them. It informs only and lowers no consumer."
         ),
         noun=("collective", "collectives"),
     )
@@ -336,18 +335,18 @@ class MetadataRules(RuleFamily):
         if index.error:
             return []
         comm_types = index.int_attrs.get("comm_type", {})
-        # A collective without comm_type counts under None
-        counts = Counter(comm_types.get(node_id) for node_id, t in index.node_type.items() if t == COMM_COLL_NODE)
+        # Collectives without comm_type are skipped
+        counts = Counter(
+            comm_types[node_id] for node_id, t in index.node_type.items() if t == COMM_COLL_NODE and node_id in comm_types
+        )
         return [
             Hit(self.MET014, [], {"type": self.comm_type_name(value), "count": count})
             for value, count in counts.most_common()
         ]
 
     @staticmethod
-    def comm_type_name(value: int | None) -> str:
-        """Return the schema name of a collective type, its number if unknown, or unspecified."""
-        if value is None:
-            return "unspecified"
+    def comm_type_name(value: int) -> str:
+        """Return the schema name of a collective type, or its number if unknown."""
         try:
             return CollectiveCommType.Name(value)
         except ValueError:
