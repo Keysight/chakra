@@ -1,5 +1,5 @@
 """
-Grading of a trace per consumer; policy comes from the consumer file.
+Grading of a trace per use case; policy comes from the use case file.
 
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 
 from chakra.schema.protobuf.et_def_pb2 import NodeType
 
-from .consumer_config import Consumer, shipped_consumers
 from .rule_config import (  # noqa: F401  (names are re-exported)
     NOT_SUITABLE,
     READY,
@@ -17,6 +16,7 @@ from .rule_config import (  # noqa: F401  (names are re-exported)
 )
 from .rule_family import Hit
 from .sampling import SAMPLE_LIMIT
+from .use_case_config import UseCase, shipped_use_cases
 
 # Impact value to rank; the worst impact across findings wins
 SEVERITY = {READY: 0, REVIEW: 1, NOT_SUITABLE: 2}
@@ -122,32 +122,32 @@ class TraceResult:
     pytorch_nodes: int = 0  # nodes carrying PyTorch-only attributes
     fatal_rule: str = ""  # rule that stopped the scan, if any
     findings: list[Finding] = field(default_factory=list)  # shown hits
-    consumers: dict[str, Consumer] = field(default_factory=shipped_consumers)
+    use_cases: dict[str, UseCase] = field(default_factory=shipped_use_cases)
 
-    def impact_of(self, consumer: str, gap: Gap) -> str:
-        """Return the impact a gap sets for a consumer, per the consumer file."""
-        return self.consumers[consumer].impact(gap.rule, gap.severity)
+    def impact_of(self, use_case: str, gap: Gap) -> str:
+        """Return the impact a gap sets for a use case, per the use case file."""
+        return self.use_cases[use_case].impact(gap.rule, gap.severity)
 
-    def status(self, consumer: str) -> tuple[str, list[str]]:
-        """Return a consumer's impact and the reasons for it."""
+    def status(self, use_case: str) -> tuple[str, list[str]]:
+        """Return a use case's impact and the reasons for it."""
         hits = []
-        # A fatal finding stops the scan and rules out every consumer
+        # A fatal finding stops the scan and rules out every use case
         if self.problems:
             hits.append((NOT_SUITABLE, self.problems[0]))
-        hits += [(i, g.text()) for g in self.gaps if (i := self.impact_of(consumer, g)) != READY]
+        hits += [(i, g.text()) for g in self.gaps if (i := self.impact_of(use_case, g)) != READY]
         if not hits:
             return READY, []
         worst = max((impact for impact, _ in hits), key=SEVERITY.__getitem__)
         return worst, [reason for impact, reason in hits if impact == worst]
 
-    def causes(self, consumer: str) -> list[str]:
-        """Return the distinct rule IDs that set a consumer's impact."""
-        impact = self.status(consumer)[0]
+    def causes(self, use_case: str) -> list[str]:
+        """Return the distinct rule IDs that set a use case's impact."""
+        impact = self.status(use_case)[0]
         if impact == READY:
             return []
         rules = []
         # A fatal finding sets NOT SUITABLE, so it causes only that impact
         if impact == NOT_SUITABLE and self.problems:
             rules.append(self.fatal_rule)
-        rules += [g.rule for g in self.gaps if self.impact_of(consumer, g) == impact]
+        rules += [g.rule for g in self.gaps if self.impact_of(use_case, g) == impact]
         return list(dict.fromkeys(rules))

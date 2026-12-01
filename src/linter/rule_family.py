@@ -56,7 +56,7 @@ def rule(
     Mark a family method as the check of one rule and declare the rule.
 
     The arguments are the rule's shipped defaults; a user overrides them with
-    `--set`. Which consumers read the rule is set in the consumer file.
+    `--set`. Which use cases read the rule is set in the use case file.
     """
     spec = Rule(
         id=rule_id,

@@ -14,19 +14,19 @@ from pathlib import Path
 
 from .attribute_rules import AttributeRules
 from .catalog import shipped_rules
-from .consumer import (
+from .grading import (
     Finding,
     Gap,
     Issue,
     TraceResult,
 )
-from .consumer_config import CONSUMERS_FILE, Consumer, load_consumers, shipped_consumers
 from .index_builder import IndexBuilder
 from .messages import TRACE_VALUES, Message, Messages, default_messages, remember, render, rule_messages
 from .replay_rules import exempt_matcher
 from .reports import CLI_FORMATS, REPORT_FORMATS, rule_inventory, stylish_block, stylish_summary, trace_findings
 from .rule_config import LOG, Rule, RuleConfigError, apply_overrides, expand_selectors, read_settings
 from .rule_family import ERROR, FATAL, INFO, PASSED, Hit, build_families
+from .use_case_config import USE_CASES_FILE, UseCase, load_use_cases, shipped_use_cases
 
 # Verbosity choices of --log-level, quietest last
 LOG_LEVELS = ("debug", "info", "warning", "error", "critical")
@@ -39,24 +39,24 @@ def lint_trace(
     exempt: Sequence[str] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
     rules: dict[str, Rule] | None = None,
-    consumers: dict[str, Consumer] | None = None,
+    use_cases: dict[str, UseCase] | None = None,
 ) -> TraceResult:
     """
-    Scan one trace; the consumer file turns each finding into an impact.
+    Scan one trace; the use case file turns each finding into an impact.
 
     The trace origin (PyTorch capture or synthetic) is inferred from content.
     Findings of rules in `disabled` are dropped before grading.
     `messages` holds the report text per rule; the shipped file by default.
     `exempt` lists name patterns of childless CPU annotations needing no schema.
     `rules` sets the severity of each rule; the shipped ones by default.
-    `consumers` lists the rules each consumer reads; the shipped file by default.
+    `use cases` lists the rules each use case reads; the shipped file by default.
     `on_progress` receives (nodes read, total) every PROGRESS_STEP nodes; the
     total comes from a fast scan once the header decodes.
     """
     values: dict[str, object] = {}
     token = TRACE_VALUES.set(values)
     try:
-        result = scan_trace(path, disabled, messages, exempt, on_progress, rules, consumers)
+        result = scan_trace(path, disabled, messages, exempt, on_progress, rules, use_cases)
     finally:
         TRACE_VALUES.reset(token)
     result.values = values
@@ -77,7 +77,7 @@ def scan_trace(
     exempt: Sequence[str] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
     rules: dict[str, Rule] | None = None,
-    consumers: dict[str, Consumer] | None = None,
+    use_cases: dict[str, UseCase] | None = None,
 ) -> TraceResult:
     """Run the scan behind `lint_trace`; trace-wide placeholders go to `remember`."""
     rules = rules or shipped_rules()
@@ -87,7 +87,7 @@ def scan_trace(
     families = build_families(disabled, skip)
     gates = [f for f in families if f.gate]
     others = [f for f in families if not f.gate]
-    result = TraceResult(consumers=consumers or shipped_consumers())
+    result = TraceResult(use_cases=use_cases or shipped_use_cases())
     index = IndexBuilder(path, on_progress, AttributeRules.ATTR_KINDS, families).build()
     result.type_counts, result.elapsed = index.type_counts, index.elapsed
     result.pytorch_nodes = index.pytorch_nodes
@@ -113,7 +113,7 @@ def scan_trace(
         if hit.severity != PASSED:
             result.findings.append(finding_for(hit, message))
         if hit.severity in (INFO, PASSED):
-            # Info and pass lower no consumer impact; they only inform
+            # Info and pass lower no use case impact; they only inform
             result.notes.append(Issue(hit.rule, message, hit.ids))
         elif rules[hit.rule].is_gap():
             result.gaps.append(Gap.from_hit(hit, message))
@@ -221,10 +221,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="read ID.FIELD=VALUE settings from FILE, one per line; # starts a comment; --set wins",
     )
     parser.add_argument(
-        "--consumers",
+        "--use-cases",
         type=Path,
         metavar="FILE",
-        help=f"read the consumers and the rules each one reads from FILE (default: {CONSUMERS_FILE.name})",
+        help=f"read the use cases and the rules each one reads from FILE (default: {USE_CASES_FILE.name})",
     )
     parser.add_argument(
         "--enable-rule",
@@ -263,7 +263,7 @@ def lint_traces(
     color: bool,
     show_cli: bool,
     rules: dict[str, Rule] | None = None,
-    consumers: dict[str, Consumer] | None = None,
+    use_cases: dict[str, UseCase] | None = None,
 ) -> list[tuple[Path, TraceResult]]:
     """Lint each trace in order; print its rows as soon as it is graded."""
     # A full scan takes minutes; show progress on a terminal only
@@ -283,7 +283,7 @@ def lint_traces(
 
         show_progress(label)
         try:
-            result = lint_trace(trace, disabled, messages, exempt, on_progress, rules, consumers)
+            result = lint_trace(trace, disabled, messages, exempt, on_progress, rules, use_cases)
         except RuleConfigError:
             show_progress("")
             raise
@@ -309,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
         messages = rule_messages(rules)
         exempt = rule_exempt(rules)
         disabled = disabled_rules(rules, args.enable_rule, args.disable_rule)
-        consumers = load_consumers(args.consumers, shipped_rules()) if args.consumers else shipped_consumers()
+        use_cases = load_use_cases(args.use_cases, shipped_rules()) if args.use_cases else shipped_use_cases()
     except RuleConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -322,7 +322,7 @@ def main(argv: list[str] | None = None) -> int:
     color = args.cli_color == "always" or (args.cli_color == "auto" and sys.stdout.isatty())
     traces = collect_traces(args.paths, args.recursive)
     try:
-        results = lint_traces(traces, disabled, messages, exempt, color, show_cli, rules, consumers)
+        results = lint_traces(traces, disabled, messages, exempt, color, show_cli, rules, use_cases)
     except RuleConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

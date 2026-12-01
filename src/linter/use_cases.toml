@@ -1,16 +1,16 @@
-# Consumers of a trace and how each one reads a rule finding.
+# Use cases of a trace and how each one reads a rule finding.
 #
-# A rule declares only its severity. Each consumer lists the rules it reads.
-# A rule listed in no section is ignored by that consumer.
-# A rule listed in two sections of one consumer is rejected at load.
+# A rule declares only its severity. Each use case lists the rules it reads.
+# A rule listed in no section is ignored by that use case.
+# A rule listed in two sections of one use case is rejected at load.
 #
-# [<consumer>.suitable]: the rules that must stay clean for the consumer.
+# [<use_case>.suitable]: the rules that must stay clean for the use case.
 #   A finding at error severity gives NOT SUITABLE; at warning, REVIEW.
-# [<consumer>.review]: the rules that need a person to look at the finding.
+# [<use_case>.review]: the rules that need a person to look at the finding.
 #   A finding at error or warning severity gives REVIEW.
 #
 # The worst result across all findings wins. A fatal finding stops the scan
-# and makes every consumer NOT SUITABLE. A finding of severity info or pass
+# and makes every use case NOT SUITABLE. A finding of severity info or pass
 # never lowers a verdict, because it is not a gap.
 
 [replay]

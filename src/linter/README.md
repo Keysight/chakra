@@ -3,9 +3,9 @@
 ## Purpose
 
 - Measure how usable each Chakra execution trace (`.et` file) is before teams rely on it.
-- Grade usability per consumer, because a trace serves some uses fully and others partially or not at all.
+- Grade usability per use case, because a trace serves some uses fully and others partially or not at all.
 - Detect defects automatically, without manual inspection in a UI.
-- Give engineers a suitability verdict per consumer with a specific reason for each gap.
+- Give engineers a suitability verdict per use case with a specific reason for each gap.
 
 ## Problem Statement
 
@@ -18,7 +18,7 @@
 ## Goals
 
 - Provide a quick, standalone linter for Chakra traces.
-- Scan a set of traces and report how usable each one is per consumer.
+- Scan a set of traces and report how usable each one is per use case.
 - Detect structural, semantic, and completeness defects.
 - Provide specific evidence that helps trace authors and consumers resolve gaps.
 - Serve as a quality gate for tools that require well-formed traces, such as replay.
@@ -57,7 +57,7 @@ chakra_trace_link \
 # 3. Convert: encode the merged trace as protobuf
 chakra_converter PyTorch --input linked_0.json --output traces/chakra.0.et
 
-# 4. Lint: grade every trace in the directory per consumer
+# 4. Lint: grade every trace in the directory per use case
 chakra_linter traces/ --report-output report.md
 ```
 
@@ -67,10 +67,10 @@ chakra_linter traces/ --report-output report.md
 
 ## Methodology
 
-- Usability is a degree, not a yes or no answer. Every trace receives one usability value per consumer.
-- Each consumer lists the rules it reads; a rule's severity and the list set the value, and the worst value wins.
-- Rules for decode failure, empty traces, schema violations, and DAG validity set `NOT SUITABLE` for every consumer.
-- Consumers (full definitions live in [consumers.toml](consumers.toml); the report prints the same text):
+- Usability is a degree, not a yes or no answer. Every trace receives one usability value per use case.
+- Each use case lists the rules it reads; a rule's severity and the list set the value, and the worst value wins.
+- Rules for decode failure, empty traces, schema violations, and DAG validity set `NOT SUITABLE` for every use case.
+- Use cases (full definitions live in [use_cases.toml](use_cases.toml); the report prints the same text):
   - **Replay:** re-executes operators; requires collective and point-to-point communication attributes, read from the host-side `record_param_comms` operators (no device-side communication node needed), and replay units: the outermost CPU nodes (`is_cpu_op` true) that carry a non-empty `op_schema`, with I/O that fits it. Replay runs a unit with its whole subtree, so descendants are not graded. GPU kernels need no schema; replay runs the CPU operator that launches them. Durations may be zero, because replay runs the operator rather than modeling its time.
   - **Simulator:** models timing from the graph; requires communication attributes and a duration or I/O for each compute node.
   - **Analysis:** reads timing and structure; requires nonzero durations and a device link.
@@ -82,7 +82,7 @@ chakra_linter traces/ --report-output report.md
 
 - One pass over the `.et` file feeds every rule family; no rule re-reads the file.
 - Each rule's text and severity sit in the `@rule` decorator of its check in `*_rules.py`.
-- Each consumer's text and the rules it reads sit in [consumers.toml](consumers.toml).
+- Each use case's text and the rules it reads sit in [use_cases.toml](use_cases.toml).
 - Each module has one job:
 
 | Module | Job |
@@ -90,15 +90,15 @@ chakra_linter traces/ --report-output report.md
 | `linter.py` | Orchestrates the run: builds the families, collects hits, handles the CLI. |
 | `*_rules.py` | One rule family each; fills accumulators and returns hits. |
 | `index_builder.py` | Makes the single pass and holds the shared `TraceIndex`. |
-| `consumer.py` | Grades gaps per consumer: gap levels and `TraceResult`; reads the consumers from the consumer file. |
-| `consumer_config.py` | Loads and validates `consumers.toml`; maps a rule and severity to an impact per consumer. |
-| `consumers.toml` | Defines each consumer and the rules it reads, in `suitable` and `review` lists. |
+| `grading.py` | Grades gaps per use case: gap levels and `TraceResult`; reads the use cases from the use case file. |
+| `use_case_config.py` | Loads and validates `use_cases.toml`; maps a rule and severity to an impact per use case. |
+| `use_cases.toml` | Defines each use case and the rules it reads, in `suitable` and `review` lists. |
 | `messages.py` | Fills message templates from the rule catalog. |
 | `reports.py` | Renders markdown, HTML, stylish CLI, JSON, and SARIF output. |
 | `rule_config.py` | Defines `Rule`, validates it, and applies `--set` overrides. |
 | `catalog.py` | Imports every family and lists the shipped rules in report order. |
 
-- A hit carries a severity: `fatal` stops the scan; `error`, `warning`, and `info` show the message; `pass` shows nothing. For suitability, `info` counts as `pass`: it lowers no consumer impact. A consumer reads a rule through its `suitable` or `review` list: a `suitable` rule gives `NOT SUITABLE` at `error` and `REVIEW` at `warning`; a `review` rule gives `REVIEW` at either severity.
+- A hit carries a severity: `fatal` stops the scan; `error`, `warning`, and `info` show the message; `pass` shows nothing. For suitability, `info` counts as `pass`: it lowers no use case impact. A use case reads a rule through its `suitable` or `review` list: a `suitable` rule gives `NOT SUITABLE` at `error` and `REVIEW` at `warning`; a `review` rule gives `REVIEW` at either severity.
 - Orange blocks in the diagram mark the steps where a developer extends the rules.
 
 ### Module Interaction
@@ -113,7 +113,7 @@ sequenceDiagram
     participant CFG as rule_config.py, catalog.py<br/>Rule, overrides, shipped rules
     participant FAM as *_rules.py<br/>RuleFamily subclasses
     participant IDX as index_builder.py<br/>IndexBuilder, TraceIndex
-    participant POL as consumer.py, messages.py<br/>gap policy, render
+    participant POL as grading.py, messages.py<br/>gap policy, render
 
     CLI->>CFG: shipped_rules(), apply_overrides()
     CFG-->>CLI: effective rules, message templates
@@ -153,7 +153,7 @@ sequenceDiagram
     POL->>CFG: message template by rule ID
 
     rect rgb(255, 224, 178)
-    Note over POL: EXTEND 4: list the rule in the suitable or review<br/>section of each consumer in consumers.toml
+    Note over POL: EXTEND 4: list the rule in the suitable or review<br/>section of each use case in use_cases.toml
     end
 
     POL-->>CLI: Gap, Issue
@@ -166,7 +166,7 @@ sequenceDiagram
 |-----------------------|--------------------------------------------------------------------------------------------|
 | Reword or re-grade rule | Its `@rule(...)` arguments in `*_rules.py`                                               |
 | New placeholder       | `PLACEHOLDERS` in `rule_config.py`, before use in a message                                |
-| New rule, existing family | `@rule("ID", ...)` method in `*_rules.py` with name, severity, message and description; list the ID in `consumers.toml` |
+| New rule, existing family | `@rule("ID", ...)` method in `*_rules.py` with name, severity, message and description; list the ID in `use_cases.toml` |
 | New family            | New `*_rules.py` with `@register` subclass; import it and add its ID prefix in `catalog.py` |
 | New shared fact       | Field on `TraceIndex`, filled in `IndexBuilder`; never a per-family node copy              |
 
@@ -214,16 +214,16 @@ def example(self, index: TraceIndex) -> list[Hit]: ...
 
 - Rule family modules (`*_rules.py`) own detection and the rule declarations. Each family class fills accumulators during the single pass over the trace, and its `@rule` methods turn them into findings.
 - `PLACEHOLDERS` in `rule_config.py` is the master list of placeholder names, each with a description.
-- `consumers.toml` holds one entry per consumer: its ID, name, text, and the rules it reads in `[<consumer>.suitable]` and `[<consumer>.review]`.
+- `use_cases.toml` holds one entry per use case: its ID, name, text, and the rules it reads in `[<use_case>.suitable]` and `[<use_case>.review]`.
 - Each rule has one severity. A check never overrides it. A case that differs is a separate rule.
-- A rule listed in no section of a consumer is ignored by that consumer. A rule in two sections of one consumer is rejected at load.
+- A rule listed in no section of a use case is ignored by that use case. A rule in two sections of one use case is rejected at load.
 - `scan_trace` resolves each hit's severity from the effective rules, so `--set` severity changes reach grading.
 
 | Concern                   | Defined in                      |
 |---------------------------|---------------------------------|
 | Rule ID, name, wording    | `@rule` in `*_rules.py`         |
 | Severity                  | `@rule` in `*_rules.py`         |
-| Consumers and the rules each reads | `consumers.toml`       |
+| Use cases and the rules each reads | `use_cases.toml`       |
 | Enabled by default        | `@rule(enabled=...)`            |
 | Exempt annotation names   | `exempt=` on the rule that uses them |
 | Detection logic           | `*_rules.py` (one family per category) |
@@ -235,16 +235,16 @@ def example(self, index: TraceIndex) -> list[Hit]: ...
 One rule ID links a Hit to its outputs.
 
 - `rule ID`: joins the Hit to its `@rule` declaration.
-- Consumer file: joins the rule to the verdict through the `suitable` and `review` lists, with the finding's severity.
+- Use case file: joins the rule to the verdict through the `suitable` and `review` lists, with the finding's severity.
 - Values, best to worst: `READY`, `REVIEW`, `NOT SUITABLE`.
-- `info` and `pass` Hits lower no consumer. `fatal` stops the scan.
-- `TraceResult.status` takes the worst value per consumer across all findings.
-- The CLI and the report show the same rows: findings, then one suitability row per consumer.
+- `info` and `pass` Hits lower no use case. `fatal` stops the scan.
+- `TraceResult.status` takes the worst value per use case across all findings.
+- The CLI and the report show the same rows: findings, then one suitability row per use case.
 
 ### Validation
 
 - Import time: each `@rule` is validated when its family class is created. A bad ID, name, severity, description or message placeholder raises `TypeError`, and the linter does not start.
-- Consumer file: `load_consumers` rejects an unknown rule ID, a rule listed twice or in both sections, a duplicate consumer ID or name, an unknown key, and a malformed file. The linter exits with code 2.
+- Use case file: `load_use_cases` rejects an unknown rule ID, a rule listed twice or in both sections, a duplicate use case ID or name, an unknown key, and a malformed file. The linter exits with code 2.
 - Registration: `@register` rejects a reused rule ID or name.
 - Catalog: `catalog.py` rejects an ID prefix that `GROUP_ORDER` omits.
 - Command line: `--set` and `--set-file` entries are checked before any trace scan; an unsupported entry logs a warning and is skipped. An unreadable settings file stops the run.
@@ -260,7 +260,7 @@ One rule ID links a Hit to its outputs.
 ### Usage
 
 - `--list-rules` prints every rule with its severity and enabled state, as overridden for the run, then exits. A trailing `(set: ...)` names each field that differs from the shipped default.
-- `--consumers FILE` reads the consumers and the rules each one reads from `FILE`, in the format of `consumers.toml`; copy the shipped file to start.
+- `--use-cases FILE` reads the use cases and the rules each one reads from `FILE`, in the format of `use_cases.toml`; copy the shipped file to start.
 - `--set SELECTOR.FIELD=VALUE` overrides one field for one run; it repeats.
   - `SELECTOR` is a rule ID, name, or prefix, such as `DAG`.
   - `FIELD` is `enabled`, `severity`, `message`, or `exempt` (comma-separated patterns).
@@ -281,7 +281,7 @@ chakra_linter traces/ --disable-rule KIN001 --set STO007.severity=info
 ### Changing a Rule
 
 - Edit wording, severity, or default state in the rule's `@rule(...)` call. The change and the check sit in one diff.
-- Change how a consumer reads a rule by moving its ID between the `suitable` and `review` lists of `consumers.toml`.
+- Change how a use case reads a rule by moving its ID between the `suitable` and `review` lists of `use_cases.toml`.
 - Add a rule by adding a `@rule("ID", ...)` method on its family in `*_rules.py`. Add any new placeholder to `PLACEHOLDERS` first.
 - Add a family by subclassing `RuleFamily`, decorating it with `@register`, and setting a unique `order`. `scan_trace` builds every registered family in `order`.
 - Import the new `*_rules.py` module in `catalog.py` and add its ID prefix to `GROUP_ORDER`. A test fails when a module registers no family.
@@ -317,13 +317,13 @@ The linter dropped four concepts because the project never defined them.
 #### Level
 
 - **Intent:** label how far a group falls short, such as `ABSENT`, `PARTIAL`, `UNLINKED`, `INCOMPLETE`, `NONE`.
-- **Gap:** the label did not feed any verdict. The consumer file already sets the verdict.
+- **Gap:** the label did not feed any verdict. The use case file already sets the verdict.
 - **Open question:** define a closed vocabulary and the rule that picks the worst level per group.
 
 #### Check
 
 - **Intent:** mark an integrity defect (`DECODE`, `CONTENT`, `SCHEMA`, `DAG`) and report a trace-wide integrity result of `PASS` or `FAIL`.
-- **Gap:** the CLI never showed integrity. Integrity rules already set `NOT SUITABLE` for every consumer.
+- **Gap:** the CLI never showed integrity. Integrity rules already set `NOT SUITABLE` for every use case.
 - **Open question:** decide whether integrity is a separate verdict or only a rule family.
 
 #### Remediation

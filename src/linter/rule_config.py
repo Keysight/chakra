@@ -18,7 +18,7 @@ LOG = logging.getLogger("chakra_linter")
 FATAL, ERROR, WARNING, INFO, PASSED = "fatal", "error", "warning", "info", "pass"
 SEVERITIES = (FATAL, ERROR, WARNING, INFO, PASSED)
 
-# Consumer impact values; REVIEW: the linter cannot decide
+# Use case impact values; REVIEW: the linter cannot decide
 READY, REVIEW, NOT_SUITABLE = "READY", "REVIEW", "NOT SUITABLE"
 IMPACTS = (READY, REVIEW, NOT_SUITABLE)
 
@@ -65,7 +65,7 @@ class Rule:
     noun: tuple[str, str] = ("node", "nodes")  # what the finding counts
 
     def is_gap(self) -> bool:
-        """Return True when a finding lowers the impact for a consumer."""
+        """Return True when a finding lowers the impact for a use case."""
         return self.severity not in (INFO, PASSED)
 
 

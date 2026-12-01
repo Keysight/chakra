@@ -1,5 +1,5 @@
 """
-Consumer definitions: loaded from a file, applied to rule findings.
+Use case definitions: loaded from a file, applied to rule findings.
 
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
@@ -13,19 +13,19 @@ from pathlib import Path
 
 from .rule_config import ERROR, FATAL, NOT_SUITABLE, READY, REVIEW, Rule, RuleConfigError
 
-# Consumer file shipped with the linter; --consumers names another
-CONSUMERS_FILE = Path(__file__).with_name("consumers.toml")
+# Use case file shipped with the linter; --use-cases names another
+USE_CASES_FILE = Path(__file__).with_name("use_cases.toml")
 
-# Consumer ID: SUI and three digits, such as SUI001
-CONSUMER_ID = re.compile(r"SUI[0-9]{3}")
+# Use case ID: SUI and three digits, such as SUI001
+USE_CASE_ID = re.compile(r"SUI[0-9]{3}")
 
-# Keys a consumer table may hold
-CONSUMER_KEYS = frozenset({"id", "name", "description", "suitable", "review"})
+# Keys a use case table may hold
+USE_CASE_KEYS = frozenset({"id", "name", "description", "suitable", "review"})
 
 
 @dataclass(frozen=True)
-class Consumer:
-    """One consumer of a trace: its text and the rules it reads."""
+class UseCase:
+    """One use case of a trace: its text and the rules it reads."""
 
     key: str  # table name in the file, such as replay
     id: str
@@ -59,51 +59,51 @@ def read_rule_list(where: str, table: object, rules: Mapping[str, Rule]) -> list
     return listed
 
 
-def read_consumer(key: str, table: object, rules: Mapping[str, Rule]) -> Consumer:
-    """Build one consumer from its table; reject a malformed entry."""
+def read_use_case(key: str, table: object, rules: Mapping[str, Rule]) -> UseCase:
+    """Build one use case from its table; reject a malformed entry."""
     if not isinstance(table, dict):
-        raise RuleConfigError(f"consumer {key}: expected a table")
-    extra = sorted(set(table) - CONSUMER_KEYS)
+        raise RuleConfigError(f"use case {key}: expected a table")
+    extra = sorted(set(table) - USE_CASE_KEYS)
     if extra:
-        raise RuleConfigError(f"consumer {key}: unknown key {extra[0]}")
+        raise RuleConfigError(f"use case {key}: unknown key {extra[0]}")
     for text in ("id", "name", "description"):
         if not isinstance(table.get(text), str) or not table[text].strip():
-            raise RuleConfigError(f"consumer {key}: {text} must be a non-empty string")
-    if not CONSUMER_ID.fullmatch(table["id"]):
-        raise RuleConfigError(f"consumer {key}: bad ID {table['id']!r}; expected SUI and three digits")
-    suitable = read_rule_list(f"consumer {key}.suitable", table.get("suitable", {}), rules)
-    review = read_rule_list(f"consumer {key}.review", table.get("review", {}), rules)
+            raise RuleConfigError(f"use case {key}: {text} must be a non-empty string")
+    if not USE_CASE_ID.fullmatch(table["id"]):
+        raise RuleConfigError(f"use case {key}: bad ID {table['id']!r}; expected SUI and three digits")
+    suitable = read_rule_list(f"use case {key}.suitable", table.get("suitable", {}), rules)
+    review = read_rule_list(f"use case {key}.review", table.get("review", {}), rules)
     both = sorted(set(suitable) & set(review))
     if both:
-        raise RuleConfigError(f"consumer {key}: rule {both[0]} is in both suitable and review")
-    return Consumer(
+        raise RuleConfigError(f"use case {key}: rule {both[0]} is in both suitable and review")
+    return UseCase(
         key, table["id"], table["name"], table["description"].strip(), frozenset(suitable), frozenset(review)
     )
 
 
-def load_consumers(path: Path, rules: Mapping[str, Rule]) -> dict[str, Consumer]:
-    """Read the consumer file; consumers keep the order of the file."""
+def load_use_cases(path: Path, rules: Mapping[str, Rule]) -> dict[str, UseCase]:
+    """Read the use case file; use cases keep the order of the file."""
     try:
         with path.open("rb") as handle:
             data = tomllib.load(handle)
     except OSError as exc:
-        raise RuleConfigError(f"cannot read consumer file {path}: {exc}") from exc
+        raise RuleConfigError(f"cannot read use case file {path}: {exc}") from exc
     except tomllib.TOMLDecodeError as exc:
-        raise RuleConfigError(f"consumer file {path} is malformed: {exc}") from exc
-    consumers = {key: read_consumer(key, table, rules) for key, table in data.items()}
-    if not consumers:
-        raise RuleConfigError(f"consumer file {path} defines no consumer")
+        raise RuleConfigError(f"use case file {path} is malformed: {exc}") from exc
+    use_cases = {key: read_use_case(key, table, rules) for key, table in data.items()}
+    if not use_cases:
+        raise RuleConfigError(f"use case file {path} defines no use case")
     for field_name in ("id", "name"):
-        values = [getattr(c, field_name) for c in consumers.values()]
+        values = [getattr(c, field_name) for c in use_cases.values()]
         repeated = [v for v in dict.fromkeys(values) if values.count(v) > 1]
         if repeated:
-            raise RuleConfigError(f"consumer file {path}: {field_name} {repeated[0]!r} is used twice")
-    return consumers
+            raise RuleConfigError(f"use case file {path}: {field_name} {repeated[0]!r} is used twice")
+    return use_cases
 
 
 @cache
-def shipped_consumers() -> dict[str, Consumer]:
-    """Return the consumers of the shipped file, built once."""
+def shipped_use_cases() -> dict[str, UseCase]:
+    """Return the use cases of the shipped file, built once."""
     from .catalog import shipped_rules
 
-    return load_consumers(CONSUMERS_FILE, shipped_rules())
+    return load_use_cases(USE_CASES_FILE, shipped_rules())

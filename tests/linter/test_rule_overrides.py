@@ -3,7 +3,7 @@
 import logging
 
 import pytest
-from chakra.src.linter import consumer, linter
+from chakra.src.linter import grading, linter
 from chakra.src.linter.catalog import shipped_rules
 from chakra.src.linter.rule_config import RuleConfigError, apply_overrides, read_settings
 from families import node, write_trace
@@ -46,7 +46,7 @@ def test_selector_accepts_id_name_and_prefix() -> None:
         ("STO007.severity=loud", "not in"),
         ("STO007.enabled=maybe", "true or false"),
         ("STO007.message=bad {bogus}", "bogus"),
-        ("STO007.consumer_impact.replay=READY", "unknown field"),
+        ("STO007.use case_impact.replay=READY", "unknown field"),
         ("STO007.exempt=a", "no exempt list"),
         ("MET009.enabled=false", "required"),
         ("MET010.severity=info", "required"),
@@ -115,11 +115,11 @@ def test_severity_override_reaches_the_grade(tmp_path) -> None:
     """A scan grades with the effective severity, not the shipped one."""
     path = write_trace(tmp_path / "t.et", [node(i) for i in (1, 2, 3)])
     shipped = linter.lint_trace(path)
-    consumers = shipped.consumers
+    use_cases = shipped.use_cases
     rule = next(
         g.rule
         for g in shipped.gaps
-        if g.severity == "error" and consumers["replay"].impact(g.rule, "error") == "NOT SUITABLE"
+        if g.severity == "error" and use_cases["replay"].impact(g.rule, "error") == "NOT SUITABLE"
     )
     softened = linter.lint_trace(path, rules=apply_overrides(shipped_rules(), [f"{rule}.severity=warning"]))
     gap = next(g for g in softened.gaps if g.rule == rule)
@@ -127,4 +127,4 @@ def test_severity_override_reaches_the_grade(tmp_path) -> None:
     muted = linter.lint_trace(path, rules=apply_overrides(shipped_rules(), [f"{rule}.severity=info"]))
     assert rule not in {g.rule for g in muted.gaps}
     assert rule in {n.rule for n in muted.notes}
-    assert shipped.status("replay")[0] != consumer.READY
+    assert shipped.status("replay")[0] != grading.READY

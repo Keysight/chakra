@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from chakra.src.linter import linter
 from chakra.src.linter.catalog import shipped_rules
-from chakra.src.linter.consumer_config import shipped_consumers
 from chakra.src.linter.rule_config import PLACEHOLDERS, Rule
+from chakra.src.linter.use_case_config import shipped_use_cases
 
 EXEMPT_OWNER = "OPS001"
 
@@ -19,10 +19,10 @@ def rules() -> dict[str, Rule]:
     return shipped_rules()
 
 
-def test_name_and_consumer_entries_are_unique(rules) -> None:
+def test_name_and_use_case_entries_are_unique(rules) -> None:
     for values in (
-        [r.name for r in rules.values()] + [c.key for c in shipped_consumers().values()],
-        [r.id for r in rules.values()] + [c.id for c in shipped_consumers().values()],
+        [r.name for r in rules.values()] + [c.key for c in shipped_use_cases().values()],
+        [r.id for r in rules.values()] + [c.id for c in shipped_use_cases().values()],
     ):
         assert len(values) == len(set(values)), "duplicate id or name"
 

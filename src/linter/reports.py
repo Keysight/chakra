@@ -13,14 +13,13 @@ from functools import cache
 from pathlib import Path
 
 from .catalog import shipped_rules
-from .consumer import (
+from .grading import (
     NOT_SUITABLE,
     READY,
     REVIEW,
     Finding,
     TraceResult,
 )
-from .consumer_config import Consumer, shipped_consumers
 from .messages import (
     Messages,
     chakra_version,
@@ -30,6 +29,7 @@ from .messages import (
 from .rule_config import Rule, changed_fields
 from .rule_family import ERROR, INFO, WARNING
 from .sampling import SAMPLE_LIMIT
+from .use_case_config import UseCase, shipped_use_cases
 
 # A ready status needs no reader attention; the rest are bold
 PLAIN_STATUSES = {READY}
@@ -65,16 +65,16 @@ def trace_anchors(results: list[tuple[Path, TraceResult]]) -> list[str]:
     return anchors
 
 
-def consumers_of(results: list[tuple[Path, TraceResult]]) -> dict[str, Consumer]:
-    """Return the consumers of the run; every trace shares one set."""
-    return results[0][1].consumers if results else shipped_consumers()
+def use_cases_of(results: list[tuple[Path, TraceResult]]) -> dict[str, UseCase]:
+    """Return the use cases of the run; every trace shares one set."""
+    return results[0][1].use_cases if results else shipped_use_cases()
 
 
 def summary_lines(results: list[tuple[Path, TraceResult]]) -> list[str]:
-    """Render one overview row per trace with an impact per consumer."""
+    """Render one overview row per trace with an impact per use case."""
     body = []
     for (trace, result), anchor in zip(results, trace_anchors(results), strict=False):
-        impacts = [result.status(c)[0] for c in result.consumers]
+        impacts = [result.status(c)[0] for c in result.use_cases]
         body.append(
             [
                 f"[`{trace.name}`](#{anchor})",
@@ -82,7 +82,7 @@ def summary_lines(results: list[tuple[Path, TraceResult]]) -> list[str]:
             ]
             + [status_cell(impact) for impact in impacts]
         )
-    headers = ["Trace", "Nodes", *(c.name for c in consumers_of(results).values())]
+    headers = ["Trace", "Nodes", *(c.name for c in use_cases_of(results).values())]
     return [
         "## Summary",
         "",
@@ -121,12 +121,12 @@ OVERVIEW = (
 IMPACT_LEGEND = (
     "## Impact",
     "",
-    "- **Consumer impact** (the worst applicable gap sets the impact)",
+    "- **Use case impact** (the worst applicable gap sets the impact)",
     "  - `READY`: fully usable; no gap affects the use.",
     "  - `REVIEW`: the linter cannot decide; a reviewer decides.",
     "  - `NOT SUITABLE`: a finding rules out the use.",
     "- **Severity** (trace rows)",
-    "  - `error`: a finding that makes a use `NOT SUITABLE` when its consumer requires the rule.",
+    "  - `error`: a finding that makes a use `NOT SUITABLE` when its use case requires the rule.",
     "  - `warning`: any other finding; a required rule gives `REVIEW`.",
     "  - `pass`: no gap affects the use.",
     f"- **Sample IDs:** up to {SAMPLE_LIMIT} affected node IDs to inspect.",
@@ -134,25 +134,25 @@ IMPACT_LEGEND = (
 )
 
 
-def rule_descriptions(rules: dict[str, Rule], disabled: frozenset[str], consumers: dict[str, Consumer]) -> list[str]:
+def rule_descriptions(rules: dict[str, Rule], disabled: frozenset[str], use_cases: dict[str, UseCase]) -> list[str]:
     """Render one heading per rule; each ID link in a trace block lands here."""
     lines = ["## Rules", ""]
     for rule in rules.values():
         state = "disabled" if rule.id in disabled else "enabled"
         lines += [f"#### {rule.id}", "", f"- **State:** {state}"]
         lines += [f"- {rule.description}", ""]
-    for consumer in consumers.values():
-        lines += [f"#### {consumer.id}", "", f"- {consumer.description}", ""]
+    for use_case in use_cases.values():
+        lines += [f"#### {use_case.id}", "", f"- {use_case.description}", ""]
     return lines
 
 
 def block_rows(result: TraceResult) -> list[tuple[str, str, str]]:
     """Return the CLI rows of one trace: findings, then suitability."""
     rows = stylish_rows(result)
-    for consumer in result.consumers.values():
-        impact = result.status(consumer.key)[0]
-        text = suitability_text(impact, consumer.name, result.causes(consumer.key))
-        rows.append((consumer.id, IMPACT_SEVERITY[impact][0], text))
+    for use_case in result.use_cases.values():
+        impact = result.status(use_case.key)[0]
+        text = suitability_text(impact, use_case.name, result.causes(use_case.key))
+        rows.append((use_case.id, IMPACT_SEVERITY[impact][0], text))
     return rows
 
 
@@ -218,7 +218,7 @@ def render_report(
             "",
         ]
         lines += [*block(trace, result), "[Back to summary](#summary)", ""]
-    lines += [*IMPACT_LEGEND, *rule_descriptions(rules, disabled, consumers_of(results))]
+    lines += [*IMPACT_LEGEND, *rule_descriptions(rules, disabled, use_cases_of(results))]
     return "\n".join(lines)
 
 
@@ -261,7 +261,7 @@ FINDING_STYLE = {ERROR: "31", WARNING: "33", INFO: "36"}
 CODE_WIDTH, SEVERITY_WIDTH = 6, len(WARNING)
 
 
-# Severity cell and style per consumer impact on the suitability rows
+# Severity cell and style per use case impact on the suitability rows
 IMPACT_SEVERITY = {
     READY: (PASS_LABEL, "32"),
     REVIEW: (WARNING, "33"),
@@ -269,15 +269,15 @@ IMPACT_SEVERITY = {
 }
 
 
-def suitability_text(impact: str, consumer: str, rules: list[str]) -> str:
-    """Phrase a consumer's impact, naming the rules that cause it."""
+def suitability_text(impact: str, use_case: str, rules: list[str]) -> str:
+    """Phrase a use case's impact, naming the rules that cause it."""
     if impact == READY:
-        return f"suitable for {consumer} use"
+        return f"suitable for {use_case} use"
     verdict = {
         NOT_SUITABLE: "not suitable",
         REVIEW: "review needed",
     }[impact]
-    return f"{verdict} for {consumer} use due to {', '.join(rules)}"
+    return f"{verdict} for {use_case} use due to {', '.join(rules)}"
 
 
 def row_line(code: str, state: str, text: str, style: str, color: bool) -> list[str]:
@@ -291,13 +291,13 @@ def row_line(code: str, state: str, text: str, style: str, color: bool) -> list[
 
 
 def suitability_lines(result: TraceResult, color: bool) -> list[str]:
-    """Render one row per consumer with its impact, causes, and ID."""
+    """Render one row per use case with its impact, causes, and ID."""
     lines = []
-    for consumer in result.consumers.values():
-        impact = result.status(consumer.key)[0]
+    for use_case in result.use_cases.values():
+        impact = result.status(use_case.key)[0]
         label, style = IMPACT_SEVERITY[impact]
-        text = suitability_text(impact, consumer.name, result.causes(consumer.key))
-        lines += row_line(consumer.id, label, text, style, color)
+        text = suitability_text(impact, use_case.name, result.causes(use_case.key))
+        lines += row_line(use_case.id, label, text, style, color)
     return lines
 
 
@@ -359,7 +359,7 @@ def render_json(results: list[tuple[Path, TraceResult]]) -> str:
                 "messages": messages,
                 "errorCount": sum(f.severity == ERROR for f in findings),
                 "warningCount": sum(f.severity == WARNING for f in findings),
-                "suitability": {c: result.status(c)[0] for c in result.consumers},
+                "suitability": {c: result.status(c)[0] for c in result.use_cases},
             }
         )
     return json.dumps(entries, indent=2)
@@ -421,7 +421,7 @@ def render_sarif(
     artifacts, sarif_results = [], []
     for trace, result in results:
         uri = artifact_uri(trace)
-        suitability = {c: result.status(c)[0] for c in result.consumers}
+        suitability = {c: result.status(c)[0] for c in result.use_cases}
         artifacts.append({"location": {"uri": uri}, "properties": {"suitability": suitability}})
         sarif_results += [sarif_result(f, uri, index) for f in trace_findings(result)]
     driver = {
