@@ -13,14 +13,14 @@ message KVInfo {
 }
 
 message KVRetrieveGlobal {
-  uint64 block_count = 1;
+  uint64 chunk_count = 1;
 
-  // Block identifiers in logical token-sequence order.
-  repeated int64 block_hashes = 2;
+  // Chunk identifiers in logical token-sequence order.
+  repeated int64 chunk_hashes = 2;
 
-  // Number of tokens actually retrieved from each block,
-  // in the same order as block_hashes.
-  repeated uint32 block_token_counts = 3;
+  // Number of tokens actually retrieved from each chunk,
+  // in the same order as chunk_hashes.
+  repeated uint32 chunk_token_counts = 3;
 }
 
 message KVRetrieve {
@@ -30,9 +30,9 @@ message KVRetrieve {
 }
 
 message KVStoreGlobal {
-  uint64 block_count = 1;
-  repeated int64 block_hashes = 2;
-  repeated uint32 block_token_counts = 3;
+  uint64 chunk_count = 1;
+  repeated int64 chunk_hashes = 2;
+  repeated uint32 chunk_token_counts = 3;
 }
 
 message KVStore {
