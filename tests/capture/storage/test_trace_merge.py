@@ -1,0 +1,757 @@
+# Copyright (c) 2026 Keysight Technologies, Inc.
+
+"""Tests for chakra.src.capture.storage.trace_merge — merge per-process host JSONs
+into one host JSON per rank.
+
+Synthetic host JSONs (with the same shape ExecutionTraceObserver writes)
+let us assert on node count, id collision avoidance, renaming, and
+reparenting without spinning up real workers.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+
+import pytest
+from chakra.src.capture.storage import trace_merge
+
+_PROC_NAME = "[pytorch|profiler|execution_trace|process]"
+_THREAD_NAME = "[pytorch|profiler|execution_trace|thread]"
+
+
+def _empty_main(path: Path):
+    """Minimal valid main host JSON: process+thread roots only."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "schema": "1.1.1-chakra.0.0.4",
+                "pid": 1,
+                "time": "now",
+                "start_ts": 0,
+                "finish_ts": 1,
+                "nodes": [
+                    {"id": 1, "name": _PROC_NAME, "ctrl_deps": -1, "inputs": {}, "outputs": {}, "attrs": []},
+                    {"id": 2, "name": _THREAD_NAME, "ctrl_deps": 1, "inputs": {}, "outputs": {}, "attrs": []},
+                ],
+            }
+        )
+    )
+
+
+def _worker_with_events(path: Path, n_events: int = 2):
+    """Worker host JSON: process+thread roots + n_events child nodes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    nodes = [
+        {"id": 1, "name": _PROC_NAME, "ctrl_deps": -1, "inputs": {}, "outputs": {}, "attrs": []},
+        {"id": 2, "name": _THREAD_NAME, "ctrl_deps": 1, "inputs": {}, "outputs": {}, "attrs": []},
+    ]
+    for i in range(n_events):
+        nodes.append(
+            {
+                "id": 3 + i,
+                "name": f"storage_op|op=read|dataset_idx={i}",
+                "ctrl_deps": 2,
+                "inputs": {},
+                "outputs": {},
+                "attrs": [],
+            }
+        )
+    path.write_text(
+        json.dumps(
+            {
+                "schema": "1.1.1-chakra.0.0.4",
+                "pid": 100,
+                "time": "now",
+                "start_ts": 0,
+                "finish_ts": 1,
+                "nodes": nodes,
+            }
+        )
+    )
+
+
+def test_merge_per_rank_no_workers_just_copies(tmp_path):
+    _empty_main(tmp_path / "host_rank0.json")
+    out = trace_merge.merge_per_rank(str(tmp_path), 0)
+    p = Path(out)
+    assert p.name == "host_rank0_merged.json"
+    merged = json.loads(p.read_text())
+    assert len(merged["nodes"]) == 2  # main only
+
+
+def test_merge_per_rank_keeps_workers_as_sibling_thread_roots(tmp_path):
+    _empty_main(tmp_path / "host_rank0.json")
+    _worker_with_events(tmp_path / "host_rank0_w0.json", n_events=2)
+    _worker_with_events(tmp_path / "host_rank0_w1.json", n_events=2)
+    out = trace_merge.merge_per_rank(str(tmp_path), 0)
+    merged = json.loads(Path(out).read_text())
+    nodes = merged["nodes"]
+
+    # Total: main(2) + worker0(4: proc + thread + 2 events) + worker1(4) = 10
+    assert len(nodes) == 10, [n["name"] for n in nodes]
+
+    # All ids unique.
+    ids = [n["id"] for n in nodes]
+    assert len(set(ids)) == len(ids), f"duplicate ids: {ids}"
+
+    # One canonical process root remains (main's); worker procs are renamed.
+    proc_roots = [n for n in nodes if n["name"] == _PROC_NAME]
+    assert len(proc_roots) == 1
+    main_proc_root_id = proc_roots[0]["id"]
+
+    # Three canonical thread roots survive: main + one per worker. Each is an
+    # independent root, so chakra gives it its own parallel data_deps spine.
+    thread_roots = [n for n in nodes if n["name"] == _THREAD_NAME]
+    assert len(thread_roots) == 3, [(n["id"], n["ctrl_deps"]) for n in thread_roots]
+
+    # Two renamed worker_proc roots, each reparented under the main PROCESS
+    # root (a sibling of the main thread root, not a child of it -- under the
+    # main thread root they would be swallowed into main's single spine).
+    wpr = [n for n in nodes if n["name"].startswith("[chakra_capture|worker_proc|wid=")]
+    assert len(wpr) == 2
+    for n in wpr:
+        assert n["ctrl_deps"] == main_proc_root_id
+
+    # Split the thread roots: main is parented under the process root, each
+    # worker thread root under a (renamed) worker_proc.
+    worker_proc_ids = {n["id"] for n in wpr}
+    main_thread_roots = [n for n in thread_roots if n["ctrl_deps"] == main_proc_root_id]
+    worker_thread_roots = [n for n in thread_roots if n["ctrl_deps"] in worker_proc_ids]
+    assert len(main_thread_roots) == 1
+    assert len(worker_thread_roots) == 2
+
+    # Each worker thread root has its events as descendants.
+    for n in worker_thread_roots:
+        descendants = [x for x in nodes if x["ctrl_deps"] == n["id"]]
+        assert len(descendants) == 2, descendants
+
+
+def test_merge_all_handles_multi_rank(tmp_path):
+    for r in (0, 1):
+        _empty_main(tmp_path / f"host_rank{r}.json")
+        for w in (0, 1):
+            _worker_with_events(tmp_path / f"host_rank{r}_w{w}.json", n_events=2)
+    paths = trace_merge.merge_all(str(tmp_path))
+    assert sorted(Path(p).name for p in paths) == [
+        "host_rank0_merged.json",
+        "host_rank1_merged.json",
+    ]
+    for p in paths:
+        merged = json.loads(Path(p).read_text())
+        assert len(merged["nodes"]) == 10
+
+
+def test_merge_per_rank_missing_main_raises(tmp_path):
+    _worker_with_events(tmp_path / "host_rank0_w0.json")
+    try:
+        trace_merge.merge_per_rank(str(tmp_path), 0)
+    except FileNotFoundError:
+        return
+    raise AssertionError("expected FileNotFoundError when main host JSON is missing")
+
+
+def test_merge_rejects_a_main_marker_named_worker_zero(tmp_path):
+    # Captures made before the main process was worker_id=-1 named a
+    # worker-less loader's getitem markers worker_id=0.
+    main = tmp_path / "host_rank0.json"
+    _empty_main(main)
+    doc = json.loads(main.read_text())
+    doc["nodes"].append(
+        {
+            "id": 3,
+            "name": "batch|dl_kind=getitem|idx=0|worker_id=0|op_id=1",
+            "ctrl_deps": 2,
+            "inputs": {},
+            "outputs": {},
+            "attrs": [],
+        }
+    )
+    main.write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match="predates main-process worker_id=-1"):
+        trace_merge.merge_per_rank(str(tmp_path), 0)
+
+
+def _main_with_sync(path: Path, epoch_sizes: list[int], recipe: dict | None = None):
+    """Main host JSON: process+thread roots, an optional recipe marker, then per
+    epoch an iter marker followed by that epoch's consume markers (the main-side
+    batch nodes the merge pairs each produce against; seq is global, cumulative
+    across epochs), the order dataloader_tracker emits them in."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    nodes = [
+        {"id": 1, "name": _PROC_NAME, "ctrl_deps": -1, "inputs": {}, "outputs": {}, "attrs": []},
+        {"id": 2, "name": _THREAD_NAME, "ctrl_deps": 1, "inputs": {}, "outputs": {}, "attrs": []},
+    ]
+    names = []
+    if recipe is not None:
+        names.append(f"batch|dl_kind=recipe|recipe_b64={base64.b64encode(json.dumps(recipe).encode()).decode()}")
+    seq = 0
+    for epoch, size in enumerate(epoch_sizes):
+        names.append(f"batch|dl_kind=iter|epoch={epoch}")
+        for _ in range(size):
+            names.append(f"batch|dl_kind=consume|seq={seq}")
+            seq += 1
+    for i, name in enumerate(names):
+        nodes.append({"id": 3 + i, "name": name, "ctrl_deps": 2, "inputs": {}, "outputs": {}, "attrs": []})
+    path.write_text(
+        json.dumps(
+            {
+                "schema": "1.1.1-chakra.0.0.4",
+                "pid": 1,
+                "time": "now",
+                "start_ts": 0,
+                "finish_ts": 1,
+                "nodes": nodes,
+            }
+        )
+    )
+
+
+def _worker_with_sync(path: Path, wid: int, n_fetches: int, num_workers: int = 2):
+    """Worker host JSON: process+thread roots + n_fetches batch_produce regions,
+    each containing two storage_op descendants (open + close) to model the
+    open/read/close + transform subtree the real ETObserver produces. The
+    test asserts the pairing edge lands on the LAST descendant of each
+    batch_produce, not on the produce node itself.
+
+    Mirrors batch_sync._produce_marker: worker W's nth fetch is global batch
+    ``n*num_workers + W``, emitted canonical as ``batch|dl_kind=produce|seq=..``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    nodes = [
+        {"id": 1, "name": _PROC_NAME, "ctrl_deps": -1, "inputs": {}, "outputs": {}, "attrs": []},
+        {"id": 2, "name": _THREAD_NAME, "ctrl_deps": 1, "inputs": {}, "outputs": {}, "attrs": []},
+    ]
+    next_id = 3
+    for n in range(n_fetches):
+        bs_id = next_id
+        global_seq = n * num_workers + wid
+        nodes.append(
+            {
+                "id": bs_id,
+                "name": f"batch|dl_kind=produce|seq={global_seq}|worker_id={wid}",
+                "ctrl_deps": 2,
+                "inputs": {},
+                "outputs": {},
+                "attrs": [],
+            }
+        )
+        nodes.append(
+            {
+                "id": bs_id + 1,
+                "name": "storage_op|op=open",
+                "ctrl_deps": bs_id,
+                "inputs": {},
+                "outputs": {},
+                "attrs": [],
+            }
+        )
+        nodes.append(
+            {
+                "id": bs_id + 2,
+                "name": "storage_op|op=close",
+                "ctrl_deps": bs_id,
+                "inputs": {},
+                "outputs": {},
+                "attrs": [],
+            }
+        )
+        next_id = bs_id + 3
+    path.write_text(
+        json.dumps(
+            {
+                "schema": "1.1.1-chakra.0.0.4",
+                "pid": 100 + wid,
+                "time": "now",
+                "start_ts": 0,
+                "finish_ts": 1,
+                "nodes": nodes,
+            }
+        )
+    )
+
+
+def _node_with_rf_id(nid: int, name: str, ctrl: int, rf_id: int) -> dict:
+    return {
+        "id": nid,
+        "name": name,
+        "ctrl_deps": ctrl,
+        "inputs": {},
+        "outputs": {},
+        "attrs": [{"name": "rf_id", "type": "uint64", "value": rf_id}],
+    }
+
+
+def test_merge_backfills_timing_from_kineto(tmp_path):
+    """Our ETObserver build writes no per-node ts/dur. trace_merge should
+    read the matching kineto chrome trace and copy ts + dur onto each
+    node whose rf_id appears in kineto's "Record function id". Result:
+    each correlated node carries ``ts`` and ``exclusive_dur``, which
+    chakra_converter then promotes to ``start_time_micros`` and
+    ``duration_micros`` on the protobuf node."""
+    # Main host JSON: 2 timed nodes (rf_id=10, 11) under a thread root.
+    (tmp_path / "host_rank0.json").write_text(
+        json.dumps(
+            {
+                "schema": "1.1.1-chakra.0.0.4",
+                "pid": 1,
+                "time": "now",
+                "start_ts": 0,
+                "finish_ts": 100,
+                "nodes": [
+                    {"id": 1, "name": _PROC_NAME, "ctrl_deps": -1, "inputs": {}, "outputs": {}, "attrs": []},
+                    {"id": 2, "name": _THREAD_NAME, "ctrl_deps": 1, "inputs": {}, "outputs": {}, "attrs": []},
+                    _node_with_rf_id(3, "aten::empty", ctrl=2, rf_id=10),
+                    _node_with_rf_id(4, "aten::copy_", ctrl=3, rf_id=11),
+                ],
+            }
+        )
+    )
+    # Kineto chrome trace for main: rf_id=10 had dur=42 at ts=1000; rf_id=11
+    # had dur=99 at ts=1050.
+    (tmp_path / "device_rank0.json").write_text(
+        json.dumps(
+            {
+                "baseTimeNanoseconds": 5_000_000_000,
+                "traceEvents": [
+                    {
+                        "ph": "X",
+                        "name": "aten::empty",
+                        "pid": 1,
+                        "tid": 1,
+                        "ts": 1000,
+                        "dur": 42,
+                        "args": {"Record function id": 10},
+                    },
+                    {
+                        "ph": "X",
+                        "name": "aten::copy_",
+                        "pid": 1,
+                        "tid": 1,
+                        "ts": 1050,
+                        "dur": 99,
+                        "args": {"Record function id": 11},
+                    },
+                ],
+            }
+        )
+    )
+
+    out = trace_merge.merge_per_rank(str(tmp_path), 0)
+    merged = json.loads(Path(out).read_text())
+    by_id = {n["id"]: n for n in merged["nodes"]}
+    assert by_id[3].get("exclusive_dur") == 42
+    assert by_id[3].get("ts") == 1000
+    assert by_id[4].get("exclusive_dur") == 99
+    assert by_id[4].get("ts") == 1050
+    assert merged["kineto_base_time_ns"] == 5_000_000_000
+
+
+def _timed_trace(path: Path, rf_id: int, pid: int):
+    """Host JSON with process+thread roots and one node carrying ``rf_id``."""
+    path.write_text(
+        json.dumps(
+            {
+                "schema": "1.1.1-chakra.0.0.4",
+                "pid": pid,
+                "time": "now",
+                "start_ts": 0,
+                "finish_ts": 100,
+                "nodes": [
+                    {"id": 1, "name": _PROC_NAME, "ctrl_deps": -1, "inputs": {}, "outputs": {}, "attrs": []},
+                    {"id": 2, "name": _THREAD_NAME, "ctrl_deps": 1, "inputs": {}, "outputs": {}, "attrs": []},
+                    _node_with_rf_id(3, "aten::empty", ctrl=2, rf_id=rf_id),
+                ],
+            }
+        )
+    )
+
+
+def _kineto_trace(path: Path, base_time_ns: int, rf_id: int, ts: float, dur: float):
+    path.write_text(
+        json.dumps(
+            {
+                "baseTimeNanoseconds": base_time_ns,
+                "traceEvents": [
+                    {
+                        "ph": "X",
+                        "name": "aten::empty",
+                        "pid": 1,
+                        "tid": 1,
+                        "ts": ts,
+                        "dur": dur,
+                        "args": {"Record function id": rf_id},
+                    },
+                ],
+            }
+        )
+    )
+
+
+def test_merge_puts_worker_timing_on_the_main_base(tmp_path):
+    """A worker whose kineto file has a different base than main's has its ts
+    re-expressed against main's base, so one clock origin covers the merged
+    trace: worker base 7 s, main base 5 s, so the worker's ts of 100 us becomes
+    2 s + 100 us after main's base."""
+    _timed_trace(tmp_path / "host_rank0.json", rf_id=10, pid=1)
+    _kineto_trace(tmp_path / "device_rank0.json", 5_000_000_000, rf_id=10, ts=1000, dur=42)
+    _timed_trace(tmp_path / "host_rank0_w0.json", rf_id=20, pid=100)
+    _kineto_trace(tmp_path / "device_rank0_w0.json", 7_000_000_000, rf_id=20, ts=100, dur=5)
+
+    merged = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())
+
+    assert merged["kineto_base_time_ns"] == 5_000_000_000
+    timed = sorted((n["ts"], n["exclusive_dur"]) for n in merged["nodes"] if "ts" in n)
+    assert timed == [(1000, 42), (2_000_100, 5)]
+
+
+def test_merge_rejects_a_kineto_trace_without_a_base(tmp_path):
+    _timed_trace(tmp_path / "host_rank0.json", rf_id=10, pid=1)
+    (tmp_path / "device_rank0.json").write_text(json.dumps({"traceEvents": []}))
+    with pytest.raises(ValueError, match="baseTimeNanoseconds"):
+        trace_merge.merge_per_rank(str(tmp_path), 0)
+
+
+def test_merge_no_chrome_trace_keeps_nodes_untimed(tmp_path):
+    """When the per-process kineto chrome trace is missing, enrichment
+    is a no-op — no exclusive_dur is added, merge still succeeds."""
+    (tmp_path / "host_rank0.json").write_text(
+        json.dumps(
+            {
+                "schema": "1.1.1-chakra.0.0.4",
+                "pid": 1,
+                "time": "now",
+                "start_ts": 0,
+                "finish_ts": 100,
+                "nodes": [
+                    {"id": 1, "name": _PROC_NAME, "ctrl_deps": -1, "inputs": {}, "outputs": {}, "attrs": []},
+                    {"id": 2, "name": _THREAD_NAME, "ctrl_deps": 1, "inputs": {}, "outputs": {}, "attrs": []},
+                    _node_with_rf_id(3, "aten::empty", ctrl=2, rf_id=10),
+                ],
+            }
+        )
+    )
+    out = trace_merge.merge_per_rank(str(tmp_path), 0)
+    merged = json.loads(Path(out).read_text())
+    by_id = {n["id"]: n for n in merged["nodes"]}
+    assert "exclusive_dur" not in by_id[3]
+    assert "ts" not in by_id[3]
+    assert merged["kineto_base_time_ns"] is None
+
+
+def test_merge_times_workers_without_a_main_kineto_trace(tmp_path):
+    """A worker with its own kineto file is timed even when main wrote none.
+    With no main base to shift onto, the worker's ts of 100 us stays relative
+    to its own base, and the merged trace records no base."""
+    _timed_trace(tmp_path / "host_rank0.json", rf_id=10, pid=1)
+    _timed_trace(tmp_path / "host_rank0_w0.json", rf_id=20, pid=100)
+    _kineto_trace(tmp_path / "device_rank0_w0.json", 7_000_000_000, rf_id=20, ts=100, dur=5)
+
+    merged = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())
+
+    assert merged["kineto_base_time_ns"] is None
+    timed = [(n["ts"], n["exclusive_dur"]) for n in merged["nodes"] if "ts" in n]
+    assert timed == [(100, 5)]
+    main_node = {n["id"]: n for n in merged["nodes"]}[3]
+    assert "ts" not in main_node and "exclusive_dur" not in main_node
+
+
+def test_merge_pairs_batch_sync_round_robin(tmp_path):
+    """With 2 workers and 6 batches, each main-side consume[K] pairs with the
+    batch_produce whose global seq is K (both carry the global batch index, so the
+    pairing is a direct seq match -- worker 0 produces even batches, worker 1 odd).
+    The pairing is encoded as inter_thread_dep on each consume node pointing to the
+    LAST descendant of its batch_produce -- the data-return direction (consume
+    cannot complete until open+read+close+transforms in the produce subtree have
+    finished).  chakra_converter promotes inter_thread_dep into data_deps; the
+    resulting edge points worker -> main."""
+    _main_with_sync(tmp_path / "host_rank0.json", epoch_sizes=[6])
+    _worker_with_sync(tmp_path / "host_rank0_w0.json", wid=0, n_fetches=3)
+    _worker_with_sync(tmp_path / "host_rank0_w1.json", wid=1, n_fetches=3)
+    out = trace_merge.merge_per_rank(str(tmp_path), 0)
+    merged = json.loads(Path(out).read_text())
+    nodes = merged["nodes"]
+
+    # batch_produce carries the global batch index as its seq, so the pairing is a
+    # direct seq lookup (no round-robin (wid, wseq) reconstruction).
+    produce_by_seq: dict[int, dict] = {}
+    for n in nodes:
+        nm = n["name"]
+        if nm.startswith("batch|dl_kind=produce|"):
+            kv = dict(p.split("=") for p in nm.split("|")[1:])
+            produce_by_seq[int(kv["seq"])] = n
+
+    def _last_descendant(start_id: int) -> int:
+        max_id = start_id
+        stack = [c["id"] for c in nodes if c.get("ctrl_deps") == start_id]
+        while stack:
+            x = stack.pop()
+            if x > max_id:
+                max_id = x
+            stack.extend(c["id"] for c in nodes if c.get("ctrl_deps") == x)
+        return max_id
+
+    for n in nodes:
+        nm = n["name"]
+        if not nm.startswith("batch|dl_kind=consume|"):
+            continue
+        seq = int(nm.split("seq=", 1)[1])
+        produce = produce_by_seq[seq]
+        expected_end_marker = _last_descendant(produce["id"])
+        # Must NOT just be the produce node id itself -- that would mean "consume
+        # waits only for the wrapper to open", missing the open/read/close subtree.
+        assert expected_end_marker != produce["id"], (
+            f"test fixture should give produce {produce['id']} descendants; "
+            f"_last_descendant returned {expected_end_marker}"
+        )
+        assert n.get("inter_thread_dep") == expected_end_marker, (
+            f"consume seq={seq} expected inter_thread_dep={expected_end_marker} "
+            f"(last descendant of batch_produce[{seq}] id={produce['id']}), got "
+            f"inter_thread_dep={n.get('inter_thread_dep')!r}"
+        )
+
+    # Every consume is paired.
+    paired = sum(1 for n in nodes if n["name"].startswith("batch|dl_kind=consume|") and "inter_thread_dep" in n)
+    assert paired == 6, [(n["id"], n["name"], n.get("inter_thread_dep")) for n in nodes]
+
+
+def _prefetch_deps(
+    tmp_path: Path, epoch_sizes: list[int], num_workers: int, fetches_per_worker: list[int], recipe: dict | None = None
+) -> dict[int, str]:
+    """Merge a synthetic rank and return each produce seq's prefetch dependency as the
+    name of the main-side marker it points at (an iter or a consume marker)."""
+    _main_with_sync(tmp_path / "host_rank0.json", epoch_sizes=epoch_sizes, recipe=recipe)
+    for wid, n_fetches in enumerate(fetches_per_worker):
+        _worker_with_sync(tmp_path / f"host_rank0_w{wid}.json", wid=wid, n_fetches=n_fetches, num_workers=num_workers)
+    nodes = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())["nodes"]
+    name_by_id = {n["id"]: n["name"] for n in nodes}
+    deps = {}
+    for n in nodes:
+        if n["name"].startswith("batch|dl_kind=produce|"):
+            seq = int(n["name"].split("seq=", 1)[1].split("|", 1)[0])
+            deps[seq] = name_by_id.get(n.get("inter_thread_dep"))
+    return deps
+
+
+def _iter(epoch: int) -> str:
+    return f"batch|dl_kind=iter|epoch={epoch}"
+
+
+def _consume(seq: int) -> str:
+    return f"batch|dl_kind=consume|seq={seq}"
+
+
+def test_merge_prefetch_edges_single_epoch(tmp_path):
+    """2 workers, default prefetch_factor=2 -> window 4, one epoch of 6 batches.
+    The iterator queues batches 0-3 when it opens; consuming batch K queues K+4."""
+    deps = _prefetch_deps(tmp_path, epoch_sizes=[6], num_workers=2, fetches_per_worker=[3, 3])
+    assert deps == {
+        0: _iter(0),
+        1: _iter(0),
+        2: _iter(0),
+        3: _iter(0),
+        4: _consume(0),
+        5: _consume(1),
+    }
+
+
+def test_merge_prefetch_window_restarts_each_epoch(tmp_path):
+    """Window smaller than an epoch: 2 workers, prefetch_factor=1 -> window 2, two
+    epochs of 4 batches. Each epoch's iterator queues its own first 2 batches, so
+    epoch 1's batches 4, 5 wait for epoch 1's iter, not for epoch 0's consumes 2, 3."""
+    deps = _prefetch_deps(
+        tmp_path,
+        epoch_sizes=[4, 4],
+        num_workers=2,
+        fetches_per_worker=[4, 4],
+        recipe={"prefetch_factor": 1, "num_workers": 2},
+    )
+    assert deps == {
+        0: _iter(0),
+        1: _iter(0),
+        2: _consume(0),
+        3: _consume(1),
+        4: _iter(1),
+        5: _iter(1),
+        6: _consume(4),
+        7: _consume(5),
+    }
+
+
+def test_merge_prefetch_window_larger_than_an_epoch(tmp_path):
+    """Window larger than an epoch: 2 workers, prefetch_factor=4 -> window 8, three
+    epochs of 4 batches. Every batch is in its iterator's first window, so each
+    waits for its own epoch's iter and none for a consume of an earlier epoch."""
+    deps = _prefetch_deps(
+        tmp_path,
+        epoch_sizes=[4, 4, 4],
+        num_workers=2,
+        fetches_per_worker=[6, 6],
+        recipe={"prefetch_factor": 4, "num_workers": 2},
+    )
+    assert deps == {
+        0: _iter(0),
+        1: _iter(0),
+        2: _iter(0),
+        3: _iter(0),
+        4: _iter(1),
+        5: _iter(1),
+        6: _iter(1),
+        7: _iter(1),
+        8: _iter(2),
+        9: _iter(2),
+        10: _iter(2),
+        11: _iter(2),
+    }
+
+
+@pytest.mark.parametrize(
+    "epoch_sizes, fetches_per_worker",
+    [
+        # Uneven epochs of 3 on 2 workers: worker 0 fetches tasks 0 and 2 of each
+        # epoch, worker 1 task 1, so worker 0 numbers its epoch-1 fetches 4 and 6
+        # while they are batches 3 and 5.
+        ([3, 3], [4, 2]),
+        # An epoch left after 2 batches: the workers still fetch the other 2 queued
+        # batches, which main never consumes.
+        ([2], [2, 2]),
+    ],
+)
+def test_merge_rejects_produce_seqs_that_do_not_match_consumes(tmp_path, epoch_sizes, fetches_per_worker):
+    with pytest.raises(ValueError, match="batch produce and consume seqs do not match"):
+        _prefetch_deps(tmp_path, epoch_sizes=epoch_sizes, num_workers=2, fetches_per_worker=fetches_per_worker)
+
+
+def test_merge_rejects_a_consume_before_any_iter_marker(tmp_path):
+    main = tmp_path / "host_rank0.json"
+    _main_with_sync(main, epoch_sizes=[2])
+    doc = json.loads(main.read_text())
+    doc["nodes"] = [n for n in doc["nodes"] if "dl_kind=iter" not in n["name"]]
+    main.write_text(json.dumps(doc))
+    _worker_with_sync(tmp_path / "host_rank0_w0.json", wid=0, n_fetches=1)
+    _worker_with_sync(tmp_path / "host_rank0_w1.json", wid=1, n_fetches=1)
+    with pytest.raises(ValueError, match="before any iter marker"):
+        trace_merge.merge_per_rank(str(tmp_path), 0)
+
+
+def test_merge_keeps_primary_thread_root_and_folds_handoff(tmp_path):
+    """Each worker JSON may contain multiple thread roots (kineto emits one
+    per OS thread that fires a RecordFunction — e.g. the DataLoader's
+    tensor-handoff thread in addition to the worker's main thread). The
+    worker's primary thread stays a canonical thread root (its own parallel
+    spine); any secondary thread is renamed so chakra's ``is_root_node`` skips
+    it, and reparented under the primary thread root so its subtree folds into
+    that worker's spine instead of becoming a disjoint component."""
+    _empty_main(tmp_path / "host_rank0.json")
+    # Worker JSON with TWO thread roots (main thread + a secondary thread
+    # that has its own [pytorch|profiler|execution_trace|thread] node).
+    bad = tmp_path / "host_rank0_w0.json"
+    bad.write_text(
+        json.dumps(
+            {
+                "schema": "1.1.1-chakra.0.0.4",
+                "pid": 100,
+                "time": "now",
+                "start_ts": 0,
+                "finish_ts": 1,
+                "nodes": [
+                    {"id": 1, "name": _PROC_NAME, "ctrl_deps": -1, "inputs": {}, "outputs": {}, "attrs": []},
+                    {"id": 2, "name": _THREAD_NAME, "ctrl_deps": 1, "inputs": {}, "outputs": {}, "attrs": []},
+                    {
+                        "id": 3,
+                        "name": "storage_op|op=read|dataset_idx=0",
+                        "ctrl_deps": 2,
+                        "inputs": {},
+                        "outputs": {},
+                        "attrs": [],
+                    },
+                    {"id": 4, "name": _THREAD_NAME, "ctrl_deps": 1, "inputs": {}, "outputs": {}, "attrs": []},
+                    {"id": 5, "name": "aten::empty", "ctrl_deps": 4, "inputs": {}, "outputs": {}, "attrs": []},
+                ],
+            }
+        )
+    )
+    out = trace_merge.merge_per_rank(str(tmp_path), 0)
+    merged = json.loads(Path(out).read_text())
+    nodes = merged["nodes"]
+
+    # Two canonical thread roots survive: the main trace's and the worker's
+    # primary thread (each gets its own spine).
+    canonical_thread_roots = [n for n in nodes if n["name"] == _THREAD_NAME]
+    assert len(canonical_thread_roots) == 2, [(n["id"], n["ctrl_deps"]) for n in canonical_thread_roots]
+
+    # The worker's primary thread root is the canonical thread root parented
+    # under the renamed worker_proc.
+    wproc_id = next(n["id"] for n in nodes if n["name"] == "[chakra_capture|worker_proc|wid=0]")
+    primary = [n for n in canonical_thread_roots if n["ctrl_deps"] == wproc_id]
+    assert len(primary) == 1, [n["name"] for n in nodes]
+
+    # Worker's secondary thread is renamed to worker_handoff (not skipped) and
+    # folded under the primary thread root so its subtree joins that spine.
+    handoffs = [n for n in nodes if n["name"].startswith("[chakra_capture|worker_handoff|wid=0|tid=")]
+    assert len(handoffs) == 1, [n["name"] for n in nodes]
+    assert handoffs[0]["ctrl_deps"] == primary[0]["id"]
+
+
+def test_merge_skips_orphan_worker_without_proc_or_thread_root(tmp_path):
+    """A pathological worker file lacking the synthetic roots is skipped,
+    not crashed. The merged file then equals the main trace."""
+    _empty_main(tmp_path / "host_rank0.json")
+    bad = tmp_path / "host_rank0_w0.json"
+    bad.write_text(
+        json.dumps(
+            {
+                "schema": "x",
+                "pid": 0,
+                "time": "",
+                "start_ts": 0,
+                "finish_ts": 0,
+                "nodes": [{"id": 1, "name": "junk", "ctrl_deps": -1, "inputs": {}, "outputs": {}, "attrs": []}],
+            }
+        )
+    )
+    out = trace_merge.merge_per_rank(str(tmp_path), 0)
+    merged = json.loads(Path(out).read_text())
+    assert len(merged["nodes"]) == 2  # main only — bad worker skipped
+
+
+def test_merge_preserves_batch_produce_markers(tmp_path):
+    """The batch_produce markers are emitted canonical at the source (batch_sync),
+    so the merge carries them through unchanged (ids rebased, names/attrs intact) --
+    there is no batch-grouping rename at merge time.  With 2 workers x 3 fetches the
+    global seqs are the round-robin 0..5, worker 0 producing the even ones."""
+    _main_with_sync(tmp_path / "host_rank0.json", epoch_sizes=[6])
+    _worker_with_sync(tmp_path / "host_rank0_w0.json", wid=0, n_fetches=3)
+    _worker_with_sync(tmp_path / "host_rank0_w1.json", wid=1, n_fetches=3)
+    out = trace_merge.merge_per_rank(str(tmp_path), 0)
+    nodes = json.loads(Path(out).read_text())["nodes"]
+
+    produce = {}
+    for n in nodes:
+        if n["name"].startswith("batch|dl_kind=produce|"):
+            kv = dict(p.split("=") for p in n["name"].split("|")[1:])
+            produce[(int(kv["worker_id"]), int(kv["seq"]))] = n
+    # global seq = wseq*num_workers + wid; worker 0 -> even, worker 1 -> odd.
+    assert set(produce) == {(0, 0), (1, 1), (0, 2), (1, 3), (0, 4), (1, 5)}
+
+
+def test_merge_prefetch_uses_recipe_prefetch_factor(tmp_path):
+    """The prefetch window uses the loader's real prefetch_factor from the recipe
+    marker, not the hardcoded default of 2.  With prefetch_factor=1, num_workers=2
+    the window is 2, so batch_produce[K+2] (not [K+4]) waits for consume[K]."""
+    deps = _prefetch_deps(
+        tmp_path,
+        epoch_sizes=[6],
+        num_workers=2,
+        fetches_per_worker=[3, 3],
+        recipe={"prefetch_factor": 1, "num_workers": 2},
+    )
+    assert deps == {
+        0: _iter(0),
+        1: _iter(0),
+        2: _consume(0),
+        3: _consume(1),
+        4: _consume(2),
+        5: _consume(3),
+    }

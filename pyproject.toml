@@ -24,8 +24,12 @@ Homepage = "https://github.com/mlcommons/chakra"
 Documentation = "https://github.com/mlcommons/chakra/README.md"
 Repository = "https://github.com/mlcommons/chakra.git"
 
+[project.optional-dependencies]
+capture = ["torch>=2.1"]
+
 [tool.setuptools.package-dir]
 "chakra.schema.protobuf" = "schema/protobuf"
+"chakra.src.capture" = "src/capture"
 "chakra.src.converter" = "src/converter"
 "chakra.src.generator" = "src/generator"
 "chakra.src.host_trace" = "src/host_trace"
@@ -108,6 +112,7 @@ dev = [
     "build==1.6.1",
     "twine==7.0.0",
 ]
+capture = ["torch>=2.1"]
 
 [tool.uv]
-default-groups = ["dev"]
+default-groups = ["dev", "capture"]
