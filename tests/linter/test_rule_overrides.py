@@ -1,12 +1,15 @@
-"""`--set` and `--set-file` change rule fields for one run."""
+"""`--set` and the config file change rule fields for one run."""
 
 import logging
 
 import pytest
 from chakra.src.linter import grading, linter
 from chakra.src.linter.catalog import shipped_rules
-from chakra.src.linter.rule_config import RuleConfigError, apply_overrides, read_settings
+from chakra.src.linter.linter_config import load_rule_settings
+from chakra.src.linter.rule_config import RuleConfigError, apply_overrides
 from families import node, write_trace
+
+HEAD = 'id = "SUI001"\nname = "Replay"\ndescription = "Replay text."\n'
 
 
 def test_each_field_can_be_set() -> None:
@@ -60,24 +63,53 @@ def test_unsupported_settings_warn_and_change_nothing(setting, text, caplog) -> 
     assert text in caplog.text and repr(setting) in caplog.text
 
 
-def test_settings_file_skips_comments_and_blank_lines(tmp_path) -> None:
-    path = tmp_path / "rules.txt"
-    path.write_text("# lint policy\n\nSTO007.severity=info\n  DAG005.enabled=false  \n")
-    assert read_settings(path) == ["STO007.severity=info", "DAG005.enabled=false"]
+def test_config_file_rule_tables_become_settings(tmp_path) -> None:
+    path = tmp_path / "linter.toml"
+    path.write_text(
+        '[rules.STO007]\nseverity = "info"\n[rules.DAG005]\nenabled = false\n[rules.OPS001]\nexempt = ["a*", "b*"]\n'
+    )
+    assert load_rule_settings(path) == ["STO007.severity=info", "DAG005.enabled=false", "OPS001.exempt=a*,b*"]
 
 
-def test_missing_settings_file_is_a_config_error(tmp_path) -> None:
-    with pytest.raises(RuleConfigError, match="cannot read settings file"):
-        read_settings(tmp_path / "none.txt")
+def test_config_file_without_rule_tables_has_no_settings(tmp_path) -> None:
+    path = tmp_path / "linter.toml"
+    path.write_text("[replay]\n")
+    assert load_rule_settings(path) == []
 
 
-def test_command_line_set_wins_over_the_file(tmp_path, capsys) -> None:
-    path = tmp_path / "rules.txt"
-    path.write_text("STO007.severity=info\n")
-    argv = ["--list-rules", "--set-file", str(path), "--set", "STO007.severity=error"]
+@pytest.mark.parametrize("body", ["rules = 1\n", "[rules]\nSTO007 = 'info'\n"])
+def test_a_malformed_rules_table_is_a_config_error(tmp_path, body) -> None:
+    path = tmp_path / "linter.toml"
+    path.write_text(body)
+    with pytest.raises(RuleConfigError, match="one table per rule"):
+        load_rule_settings(path)
+
+
+def test_missing_config_file_is_a_config_error(tmp_path) -> None:
+    with pytest.raises(RuleConfigError, match="cannot read config file"):
+        load_rule_settings(tmp_path / "none.toml")
+
+
+def test_config_file_settings_apply_and_command_line_wins(tmp_path, capsys) -> None:
+    path = tmp_path / "linter.toml"
+    path.write_text('[rules.STO007]\nseverity = "info"\n[rules.DAG005]\nenabled = false\n[replay]\n' + HEAD)
+    assert linter.main(["--list-rules", "--config", str(path)]) == 0
+    lines = {ln.split()[0]: ln.split() for ln in capsys.readouterr().out.splitlines()}
+    assert lines["STO007"][2] == "info" and lines["DAG005"][3] == "disabled"
+    argv = ["--list-rules", "--config", str(path), "--set", "STO007.severity=error"]
     assert linter.main(argv) == 0
     line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("STO007"))
     assert line.split()[2] == "error"
+
+
+def test_a_required_rule_stays_enabled_in_the_config_file(tmp_path, capsys) -> None:
+    path = tmp_path / "linter.toml"
+    path.write_text("[rules.MET009]\nenabled = false\n[replay]\n" + HEAD)
+    assert linter.main(["--list-rules", "--config", str(path)]) == 0
+    captured = capsys.readouterr()
+    assert "required" in captured.err
+    line = next(ln for ln in captured.out.splitlines() if ln.startswith("MET009"))
+    assert line.split()[3] == "enabled"
 
 
 def test_unsupported_setting_does_not_stop_a_run(capsys) -> None:
@@ -87,13 +119,6 @@ def test_unsupported_setting_does_not_stop_a_run(capsys) -> None:
     assert "WARNING: ignored setting 'STO007.severity=loud'" in captured.err
     line = next(ln for ln in captured.out.splitlines() if ln.startswith("DAG005"))
     assert line.split()[3] == "disabled"  # the valid setting still applied
-
-
-def test_unknown_enable_and_disable_selectors_warn(capsys) -> None:
-    assert linter.main(["--list-rules", "--disable-rule", "XYZ", "--disable-rule", "MET009"]) == 0
-    err = capsys.readouterr().err
-    assert "unknown rule selector 'XYZ'" in err
-    assert "--disable-rule MET009" in err
 
 
 def test_log_level_controls_what_is_shown(capsys) -> None:

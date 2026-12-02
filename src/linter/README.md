@@ -70,7 +70,7 @@ chakra_linter traces/ --report-output report.md
 - Usability is a degree, not a yes or no answer. Every trace receives one usability value per use case.
 - Each use case lists the rules it reads; a rule's severity and the list set the value, and the worst value wins.
 - Rules for decode failure, empty traces, schema violations, and DAG validity set `NOT SUITABLE` for every use case.
-- Use cases (full definitions live in [use_cases.toml](use_cases.toml); the report prints the same text):
+- Use cases (full definitions live in [linter.toml](linter.toml); the report prints the same text):
   - **Replay:** re-executes operators; requires collective and point-to-point communication attributes, read from the host-side `record_param_comms` operators (no device-side communication node needed), and replay units: the outermost CPU nodes (`is_cpu_op` true) that carry a non-empty `op_schema`, with I/O that fits it. Replay runs a unit with its whole subtree, so descendants are not graded. GPU kernels need no schema; replay runs the CPU operator that launches them. Durations may be zero, because replay runs the operator rather than modeling its time.
   - **Simulator:** models timing from the graph; requires communication attributes and a duration or I/O for each compute node.
   - **Analysis:** reads timing and structure; requires nonzero durations and a device link.
@@ -82,7 +82,8 @@ chakra_linter traces/ --report-output report.md
 
 - One pass over the `.et` file feeds every rule family; no rule re-reads the file.
 - Each rule's text and severity sit in the `@rule` decorator of its check in `*_rules.py`.
-- Each use case's text and the rules it reads sit in [use_cases.toml](use_cases.toml).
+- Each use case's text, the rules it reads and its severity overrides sit in [linter.toml](linter.toml).
+- Global rule settings (`enabled`, `severity`, `message`, `exempt`) sit in the `[rules.<selector>]` tables of the same file.
 - Each module has one job:
 
 | Module | Job |
@@ -90,12 +91,12 @@ chakra_linter traces/ --report-output report.md
 | `linter.py` | Orchestrates the run: builds the families, collects hits, handles the CLI. |
 | `*_rules.py` | One rule family each; fills accumulators and returns hits. |
 | `index_builder.py` | Makes the single pass and holds the shared `TraceIndex`. |
-| `grading.py` | Grades gaps per use case: gap levels and `TraceResult`; reads the use cases from the use case file. |
-| `use_case_config.py` | Loads and validates `use_cases.toml`; maps a rule and severity to an impact per use case. |
-| `use_cases.toml` | Defines each use case and the rules it reads, in `suitable` and `review` lists. |
+| `grading.py` | Grades gaps per use case: gap levels and `TraceResult`; reads the use cases from `linter.toml`. |
+| `linter_config.py` | Loads and validates `linter.toml`; maps a rule and severity to an impact per use case, honoring its severity overrides. |
+| `linter.toml` | Holds the global rule settings and each use case: the rules it reads, in `suitable` and `review` lists, and its severity overrides. |
 | `messages.py` | Fills message templates from the rule catalog. |
 | `reports.py` | Renders markdown, HTML, stylish CLI, JSON, and SARIF output. |
-| `rule_config.py` | Defines `Rule`, validates it, and applies `--set` overrides. |
+| `rule_config.py` | Defines `Rule`, validates it, and applies rule setting overrides. |
 | `catalog.py` | Imports every family and lists the shipped rules in report order. |
 
 - A hit carries a severity: `fatal` stops the scan; `error`, `warning`, and `info` show the message; `pass` shows nothing. For suitability, `info` counts as `pass`: it lowers no use case impact. A use case reads a rule through its `suitable` or `review` list: a `suitable` rule gives `NOT SUITABLE` at `error` and `REVIEW` at `warning`; a `review` rule gives `REVIEW` at either severity.
@@ -153,7 +154,7 @@ sequenceDiagram
     POL->>CFG: message template by rule ID
 
     rect rgb(255, 224, 178)
-    Note over POL: EXTEND 4: list the rule in the suitable or review<br/>section of each use case in use_cases.toml
+    Note over POL: EXTEND 4: list the rule in the suitable or review<br/>section of each use case in linter.toml
     end
 
     POL-->>CLI: Gap, Issue
@@ -166,7 +167,7 @@ sequenceDiagram
 |-----------------------|--------------------------------------------------------------------------------------------|
 | Reword or re-grade rule | Its `@rule(...)` arguments in `*_rules.py`                                               |
 | New placeholder       | `PLACEHOLDERS` in `rule_config.py`, before use in a message                                |
-| New rule, existing family | `@rule("ID", ...)` method in `*_rules.py` with name, severity, message and description; list the ID in `use_cases.toml` |
+| New rule, existing family | `@rule("ID", ...)` method in `*_rules.py` with name, severity, message and description; list the ID in `linter.toml` |
 | New family            | New `*_rules.py` with `@register` subclass; import it and add its ID prefix in `catalog.py` |
 | New shared fact       | Field on `TraceIndex`, filled in `IndexBuilder`; never a per-family node copy              |
 
@@ -178,7 +179,7 @@ sequenceDiagram
 
 - Every rule is declared once, in the `@rule` decorator of the check that implements it.
 - `catalog.py` imports every family and lists the shipped rules in report order.
-- A user changes a rule for one run with `--set`; no rule file exists.
+- A user changes rules in the `[rules.<selector>]` tables of `linter.toml`, or for one run with `--set`.
 
 ### The `@rule` Decorator
 
@@ -214,16 +215,19 @@ def example(self, index: TraceIndex) -> list[Hit]: ...
 
 - Rule family modules (`*_rules.py`) own detection and the rule declarations. Each family class fills accumulators during the single pass over the trace, and its `@rule` methods turn them into findings.
 - `PLACEHOLDERS` in `rule_config.py` is the master list of placeholder names, each with a description.
-- `use_cases.toml` holds one entry per use case: its ID, name, text, and the rules it reads in `[<use_case>.suitable]` and `[<use_case>.review]`.
-- Each rule has one severity. A check never overrides it. A case that differs is a separate rule.
+- `linter.toml` holds one entry per use case: its ID, name, text, the rules it reads in `[<use_case>.suitable]` and `[<use_case>.review]`, and optional severity overrides in `[<use_case>.severity]`.
+- `linter.toml` also holds the global rule settings in `[rules.<selector>]` tables; `rules` is not a use case name.
+- Each rule has one default severity. A check never overrides it. A case that differs is a separate rule.
+- A use case may grade a rule at another severity through `[<use_case>.severity]`; the report and the exit code keep the global severity.
 - A rule listed in no section of a use case is ignored by that use case. A rule in two sections of one use case is rejected at load.
-- `scan_trace` resolves each hit's severity from the effective rules, so `--set` severity changes reach grading.
+- `scan_trace` resolves each hit's severity from the effective rules, so `[rules.*]` and `--set` severity changes reach grading.
 
 | Concern                   | Defined in                      |
 |---------------------------|---------------------------------|
 | Rule ID, name, wording    | `@rule` in `*_rules.py`         |
 | Severity                  | `@rule` in `*_rules.py`         |
-| Use cases and the rules each reads | `use_cases.toml`       |
+| Use cases and the rules each reads | `linter.toml`       |
+| Global rule settings, per-use-case severity | `linter.toml` |
 | Enabled by default        | `@rule(enabled=...)`            |
 | Exempt annotation names   | `exempt=` on the rule that uses them |
 | Detection logic           | `*_rules.py` (one family per category) |
@@ -235,7 +239,7 @@ def example(self, index: TraceIndex) -> list[Hit]: ...
 One rule ID links a Hit to its outputs.
 
 - `rule ID`: joins the Hit to its `@rule` declaration.
-- Use case file: joins the rule to the verdict through the `suitable` and `review` lists, with the finding's severity.
+- Config file: joins the rule to the verdict through the `suitable` and `review` lists, with the finding's severity, or the use case's severity override.
 - Values, best to worst: `READY`, `REVIEW`, `NOT SUITABLE`.
 - `info` and `pass` Hits lower no use case. `fatal` stops the scan.
 - `TraceResult.status` takes the worst value per use case across all findings.
@@ -244,10 +248,10 @@ One rule ID links a Hit to its outputs.
 ### Validation
 
 - Import time: each `@rule` is validated when its family class is created. A bad ID, name, severity, description or message placeholder raises `TypeError`, and the linter does not start.
-- Use case file: `load_use_cases` rejects an unknown rule ID, a rule listed twice or in both sections, a duplicate use case ID or name, an unknown key, and a malformed file. The linter exits with code 2.
+- Config file: `load_use_cases` rejects an unknown rule ID, a rule listed twice or in both sections, a duplicate use case ID or name, an unknown key, a bad or `fatal` severity override, an override of a required rule, and a malformed file. `load_rule_settings` rejects a `rules` entry that is not a table per rule. The linter exits with code 2.
 - Registration: `@register` rejects a reused rule ID or name.
 - Catalog: `catalog.py` rejects an ID prefix that `GROUP_ORDER` omits.
-- Command line: `--set` and `--set-file` entries are checked before any trace scan; an unsupported entry logs a warning and is skipped. An unreadable settings file stops the run.
+- Rule settings: `[rules.*]` entries and `--set` entries are checked before any trace scan; an unsupported entry logs a warning and is skipped. An unreadable config file stops the run.
 - `tests/linter/test_rule_catalog.py` enforces the criteria that the decorator cannot express:
   - IDs and names are unique.
   - Prefix groups are contiguous and numbered from 001.
@@ -255,19 +259,31 @@ One rule ID links a Hit to its outputs.
   - `exempt` belongs to one rule only.
   - Required rules are exactly the fatal ones.
 - `tests/linter/test_rule_inventory.py` confirms that the catalog and the CLI agree.
-- `tests/linter/test_rule_overrides.py` covers the override syntax and its errors.
+- `tests/linter/test_rule_overrides.py` covers the override syntax, the `[rules.*]` tables and their errors.
+- `tests/linter/test_linter_config.py` covers use case loading and per-use-case severity.
 
 ### Usage
 
 - `--list-rules` prints every rule with its severity and enabled state, as overridden for the run, then exits. A trailing `(set: ...)` names each field that differs from the shipped default.
-- `--use-cases FILE` reads the use cases and the rules each one reads from `FILE`, in the format of `use_cases.toml`; copy the shipped file to start.
-- `--set SELECTOR.FIELD=VALUE` overrides one field for one run; it repeats.
+- `--config FILE` reads the use cases and rule settings from `FILE`, in the format of `linter.toml`; copy the shipped file to start. A custom file replaces the shipped use cases.
+- `--set SELECTOR.FIELD=VALUE` overrides one field for one run; it repeats and wins over the config file.
   - `SELECTOR` is a rule ID, name, or prefix, such as `DAG`.
   - `FIELD` is `enabled`, `severity`, `message`, or `exempt` (comma-separated patterns).
   - A required rule rejects `enabled` and `severity` changes.
   - A setting the linter cannot honor is logged as a warning and skipped whole; the run continues. Causes: malformed syntax, an unknown selector or field, a bad value, a required-rule change.
-- `--set-file FILE` reads the same settings from a file, one per line. Blank lines and lines that start with `#` are skipped. `--set` entries apply after the file and win.
-- `--enable-rule` and `--disable-rule` remain as short forms of `enabled`. Each accepts a rule ID, name, or prefix, and repeats. An unknown selector, or a `--disable-rule` on a required rule, logs a warning and is ignored.
+- Rule settings in `linter.toml` replace the former `--set-file`, `--enable-rule` and `--disable-rule` options:
+
+```toml
+[rules.STO007]            # selector: ID, name or prefix
+severity = "info"
+enabled = false
+
+[analysis.severity]       # per use case; the rule keeps its global severity
+KIN010 = "error"
+```
+
+- `[<use_case>.severity]` maps a rule ID to `error`, `warning`, `info` or `pass` for that use case only. `info` and `pass` give `READY`.
+- A rule listed in a severity table still needs a `suitable` or `review` entry for the use case to read it.
 - `--log-level {debug,info,warning,error,critical}` sets the verbosity of messages on stderr; the default is `warning`.
   - `warning` shows each ignored setting or selector.
   - `info` also lists each applied setting.
@@ -275,13 +291,13 @@ One rule ID links a Hit to its outputs.
 - Example: disable one rule and downgrade another for a run.
 
 ```bash
-chakra_linter traces/ --disable-rule KIN001 --set STO007.severity=info
+chakra_linter traces/ --set KIN001.enabled=false --set STO007.severity=info
 ```
 
 ### Changing a Rule
 
 - Edit wording, severity, or default state in the rule's `@rule(...)` call. The change and the check sit in one diff.
-- Change how a use case reads a rule by moving its ID between the `suitable` and `review` lists of `use_cases.toml`.
+- Change how a use case reads a rule by moving its ID between the `suitable` and `review` lists of `linter.toml`.
 - Add a rule by adding a `@rule("ID", ...)` method on its family in `*_rules.py`. Add any new placeholder to `PLACEHOLDERS` first.
 - Add a family by subclassing `RuleFamily`, decorating it with `@register`, and setting a unique `order`. `scan_trace` builds every registered family in `order`.
 - Import the new `*_rules.py` module in `catalog.py` and add its ID prefix to `GROUP_ORDER`. A test fails when a module registers no family.
@@ -294,7 +310,7 @@ chakra_linter traces/ --disable-rule KIN001 --set STO007.severity=info
   - Prefixes in use: `MET`, `DAG`, `KIN`, `COM`, `STO`, `OPS`, `ATT`.
 - The linter evolves with tracing. New rules, retired rules and renamed rules are expected between releases.
 - A retired ID is never reassigned; a new meaning takes a new ID.
-- No alias or deprecation map exists. A stale `--set`, `--set-file`, `--enable-rule` or `--disable-rule` entry logs a warning and is skipped, so a settings file does not stop a run.
+- No alias or deprecation map exists. A stale `[rules.*]` or `--set` entry logs a warning and is skipped, so a config file does not stop a run.
 - Consumers of the output, such as SARIF dashboards, key on the rule ID. Record any renumbering in the release notes.
 - Run the linter continuously against current traces so that a stale setting surfaces as a warning.
 - Run the linter tests after every change.
@@ -317,7 +333,7 @@ The linter dropped four concepts because the project never defined them.
 #### Level
 
 - **Intent:** label how far a group falls short, such as `ABSENT`, `PARTIAL`, `UNLINKED`, `INCOMPLETE`, `NONE`.
-- **Gap:** the label did not feed any verdict. The use case file already sets the verdict.
+- **Gap:** the label did not feed any verdict. The config file already sets the verdict.
 - **Open question:** define a closed vocabulary and the rule that picks the worst level per group.
 
 #### Check

@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from chakra.src.linter import linter
 from chakra.src.linter.catalog import shipped_rules
+from chakra.src.linter.linter_config import shipped_use_cases
 from chakra.src.linter.rule_config import PLACEHOLDERS, Rule
-from chakra.src.linter.use_case_config import shipped_use_cases
 
 EXEMPT_OWNER = "OPS001"
 

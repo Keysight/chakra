@@ -1,0 +1,180 @@
+"""
+Linter configuration file: use cases and rule settings, applied to findings.
+
+Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
+"""
+
+import re
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from functools import cache
+from pathlib import Path
+
+from .rule_config import (
+    ERROR,
+    FATAL,
+    INFO,
+    NOT_SUITABLE,
+    PASSED,
+    READY,
+    REVIEW,
+    SEVERITIES,
+    Rule,
+    RuleConfigError,
+)
+
+# Configuration file shipped with the linter; --config names another
+LINTER_FILE = Path(__file__).with_name("linter.toml")
+
+# Use case ID: SUI and three digits, such as SUI001
+USE_CASE_ID = re.compile(r"SUI[0-9]{3}")
+
+# Top-level table of global rule settings; not a use case
+RULES_KEY = "rules"
+
+# Keys a use case table may hold
+USE_CASE_KEYS = frozenset({"id", "name", "description", "suitable", "review", "severity"})
+
+# Severities a use case may assign; fatal is reserved for the scan itself
+USE_CASE_SEVERITIES = tuple(s for s in SEVERITIES if s != FATAL)
+
+
+@dataclass(frozen=True)
+class UseCase:
+    """One use case of a trace: its text and the rules it reads."""
+
+    key: str  # table name in the file, such as replay
+    id: str
+    name: str
+    description: str
+    suitable: frozenset[str] = frozenset()  # error: NOT SUITABLE; warning: REVIEW
+    review: frozenset[str] = frozenset()  # error or warning: REVIEW
+    severity: Mapping[str, str] = field(default_factory=dict)  # rule ID: severity here
+
+    def impact(self, rule_id: str, severity: str) -> str:
+        """Return the impact a finding of `rule_id` at `severity` sets."""
+        severity = self.severity.get(rule_id, severity)
+        # Info and pass are not gaps, so they never lower a verdict
+        if severity in (INFO, PASSED):
+            return READY
+        if rule_id in self.suitable:
+            return NOT_SUITABLE if severity in (ERROR, FATAL) else REVIEW
+        if rule_id in self.review:
+            return REVIEW
+        return READY
+
+
+def read_rule_list(where: str, table: object, rules: Mapping[str, Rule]) -> list[str]:
+    """Return the rule IDs of one section; reject a bad shape, ID or repeat."""
+    if not isinstance(table, dict) or set(table) - {"rules"}:
+        raise RuleConfigError(f"{where}: expected a table with one key, rules")
+    listed = table.get("rules", [])
+    if not isinstance(listed, list) or not all(isinstance(r, str) for r in listed):
+        raise RuleConfigError(f"{where}.rules: expected a list of rule IDs")
+    unknown = [r for r in listed if r not in rules]
+    if unknown:
+        raise RuleConfigError(f"{where}.rules: unknown rule ID {unknown[0]}")
+    repeated = [r for r in dict.fromkeys(listed) if listed.count(r) > 1]
+    if repeated:
+        raise RuleConfigError(f"{where}.rules: rule {repeated[0]} is listed twice")
+    return listed
+
+
+def read_severities(where: str, table: object, rules: Mapping[str, Rule]) -> dict[str, str]:
+    """Return the rule ID to severity map of one use case; reject a bad entry."""
+    if not isinstance(table, dict):
+        raise RuleConfigError(f"{where}: expected a table of rule ID = severity")
+    for rule_id, severity in table.items():
+        if rule_id not in rules:
+            raise RuleConfigError(f"{where}: unknown rule ID {rule_id}")
+        if rules[rule_id].required:
+            raise RuleConfigError(f"{where}: rule {rule_id} is required and cannot be re-graded")
+        if severity not in USE_CASE_SEVERITIES:
+            raise RuleConfigError(f"{where}.{rule_id}: {severity!r} not in {', '.join(USE_CASE_SEVERITIES)}")
+    return dict(table)
+
+
+def read_use_case(key: str, table: object, rules: Mapping[str, Rule]) -> UseCase:
+    """Build one use case from its table; reject a malformed entry."""
+    if not isinstance(table, dict):
+        raise RuleConfigError(f"use case {key}: expected a table")
+    extra = sorted(set(table) - USE_CASE_KEYS)
+    if extra:
+        raise RuleConfigError(f"use case {key}: unknown key {extra[0]}")
+    for text in ("id", "name", "description"):
+        if not isinstance(table.get(text), str) or not table[text].strip():
+            raise RuleConfigError(f"use case {key}: {text} must be a non-empty string")
+    if not USE_CASE_ID.fullmatch(table["id"]):
+        raise RuleConfigError(f"use case {key}: bad ID {table['id']!r}; expected SUI and three digits")
+    suitable = read_rule_list(f"use case {key}.suitable", table.get("suitable", {}), rules)
+    review = read_rule_list(f"use case {key}.review", table.get("review", {}), rules)
+    both = sorted(set(suitable) & set(review))
+    if both:
+        raise RuleConfigError(f"use case {key}: rule {both[0]} is in both suitable and review")
+    severity = read_severities(f"use case {key}.severity", table.get("severity", {}), rules)
+    return UseCase(
+        key,
+        table["id"],
+        table["name"],
+        table["description"].strip(),
+        frozenset(suitable),
+        frozenset(review),
+        severity,
+    )
+
+
+def read_config(path: Path) -> dict[str, object]:
+    """Read the TOML file into a table; reject an unreadable or malformed file."""
+    try:
+        with path.open("rb") as handle:
+            return tomllib.load(handle)
+    except OSError as exc:
+        raise RuleConfigError(f"cannot read config file {path}: {exc}") from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise RuleConfigError(f"config file {path} is malformed: {exc}") from exc
+
+
+def load_use_cases(path: Path, rules: Mapping[str, Rule]) -> dict[str, UseCase]:
+    """Read the use cases of the file, which keep the order of the file."""
+    data = read_config(path)
+    use_cases = {key: read_use_case(key, table, rules) for key, table in data.items() if key != RULES_KEY}
+    if not use_cases:
+        raise RuleConfigError(f"config file {path} defines no use case")
+    for field_name in ("id", "name"):
+        values = [getattr(c, field_name) for c in use_cases.values()]
+        repeated = [v for v in dict.fromkeys(values) if values.count(v) > 1]
+        if repeated:
+            raise RuleConfigError(f"config file {path}: {field_name} {repeated[0]!r} is used twice")
+    return use_cases
+
+
+def setting_text(value: object) -> str:
+    """Spell a TOML value as the text that a --set setting holds."""
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, list):
+        return ",".join(map(str, value))
+    return str(value)
+
+
+def load_rule_settings(path: Path) -> list[str]:
+    """
+    Read the [rules.<selector>] tables as `SELECTOR.field=value` settings.
+
+    The text form lets `apply_overrides` validate them like --set entries.
+    """
+    table = read_config(path).get(RULES_KEY, {})
+    if not isinstance(table, dict) or not all(isinstance(t, dict) for t in table.values()):
+        raise RuleConfigError(f"{RULES_KEY}: expected one table per rule, such as [{RULES_KEY}.KIN010]")
+    return [
+        f"{selector}.{key}={setting_text(value)}" for selector, fields in table.items() for key, value in fields.items()
+    ]
+
+
+@cache
+def shipped_use_cases() -> dict[str, UseCase]:
+    """Return the use cases of the shipped file, built once."""
+    from .catalog import shipped_rules
+
+    return load_use_cases(LINTER_FILE, shipped_rules())

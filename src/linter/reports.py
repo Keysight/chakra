@@ -20,6 +20,7 @@ from .grading import (
     Finding,
     TraceResult,
 )
+from .linter_config import UseCase, shipped_use_cases
 from .messages import (
     Messages,
     chakra_version,
@@ -29,7 +30,6 @@ from .messages import (
 from .rule_config import Rule, changed_fields
 from .rule_family import ERROR, INFO, WARNING
 from .sampling import SAMPLE_LIMIT
-from .use_case_config import UseCase, shipped_use_cases
 
 # A ready status needs no reader attention; the rest are bold
 PLAIN_STATUSES = {READY}

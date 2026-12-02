@@ -1,8 +1,29 @@
-# Use cases of a trace and how each one reads a rule finding.
+# Linter configuration: global rule settings and the use cases of a trace.
 #
-# A rule declares only its severity. Each use case lists the rules it reads.
+# [rules.<selector>]: settings that apply to every use case, as --set does.
+#   The selector is a rule ID, name or prefix, such as KIN010, dag-cycle or DAG.
+#   Fields: enabled (true or false), severity, message, exempt (list of
+#   patterns). A required rule cannot be disabled or re-graded.
+#   A --set option on the command line wins over this table.
+#
+# [<use_case>.severity]: the severity of a rule for this use case only.
+#   Maps a rule ID to error, warning, info or pass. It replaces the rule's
+#   severity when the use case grades a finding. Info and pass give READY.
+#   The report and the exit code still show the global severity.
+#
+# Example:
+#   [rules.STO007]
+#   severity = "info"
+#
+#   [analysis.severity]
+#   KIN010 = "error"
+#
+# Use cases and how each one reads a rule finding.
+#
+# A rule declares only its default severity. Each use case lists the rules it reads.
 # A rule listed in no section is ignored by that use case.
 # A rule listed in two sections of one use case is rejected at load.
+# A use case may not be named rules; that name holds the global settings.
 #
 # [<use_case>.suitable]: the rules that must stay clean for the use case.
 #   A finding at error severity gives NOT SUITABLE; at warning, REVIEW.

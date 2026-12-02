@@ -1,4 +1,4 @@
-"""Hits become gaps; the use case file turns each gap into a level."""
+"""Hits become gaps; the config file turns each gap into a level."""
 
 from dataclasses import replace
 

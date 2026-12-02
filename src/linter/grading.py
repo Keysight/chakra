@@ -1,5 +1,5 @@
 """
-Grading of a trace per use case; policy comes from the use case file.
+Grading of a trace per use case; policy comes from the config file.
 
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 from chakra.schema.protobuf.et_def_pb2 import NodeType
 
+from .linter_config import UseCase, shipped_use_cases
 from .rule_config import (  # noqa: F401  (names are re-exported)
     NOT_SUITABLE,
     READY,
@@ -16,7 +17,6 @@ from .rule_config import (  # noqa: F401  (names are re-exported)
 )
 from .rule_family import Hit
 from .sampling import SAMPLE_LIMIT
-from .use_case_config import UseCase, shipped_use_cases
 
 # Impact value to rank; the worst impact across findings wins
 SEVERITY = {READY: 0, REVIEW: 1, NOT_SUITABLE: 2}
@@ -125,7 +125,7 @@ class TraceResult:
     use_cases: dict[str, UseCase] = field(default_factory=shipped_use_cases)
 
     def impact_of(self, use_case: str, gap: Gap) -> str:
-        """Return the impact a gap sets for a use case, per the use case file."""
+        """Return the impact a gap sets for a use case, per the config file."""
         return self.use_cases[use_case].impact(gap.rule, gap.severity)
 
     def status(self, use_case: str) -> tuple[str, list[str]]:

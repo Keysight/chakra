@@ -21,12 +21,12 @@ from .grading import (
     TraceResult,
 )
 from .index_builder import IndexBuilder
+from .linter_config import LINTER_FILE, UseCase, load_rule_settings, load_use_cases, shipped_use_cases
 from .messages import TRACE_VALUES, Message, Messages, default_messages, remember, render, rule_messages
 from .replay_rules import exempt_matcher
 from .reports import CLI_FORMATS, REPORT_FORMATS, rule_inventory, stylish_block, stylish_summary, trace_findings
-from .rule_config import LOG, Rule, RuleConfigError, apply_overrides, expand_selectors, read_settings
+from .rule_config import Rule, RuleConfigError, apply_overrides
 from .rule_family import ERROR, FATAL, INFO, PASSED, Hit, build_families
-from .use_case_config import USE_CASES_FILE, UseCase, load_use_cases, shipped_use_cases
 
 # Verbosity choices of --log-level, quietest last
 LOG_LEVELS = ("debug", "info", "warning", "error", "critical")
@@ -42,7 +42,7 @@ def lint_trace(
     use_cases: dict[str, UseCase] | None = None,
 ) -> TraceResult:
     """
-    Scan one trace; the use case file turns each finding into an impact.
+    Scan one trace; the config file turns each finding into an impact.
 
     The trace origin (PyTorch capture or synthetic) is inferred from content.
     Findings of rules in `disabled` are dropped before grading.
@@ -88,6 +88,8 @@ def scan_trace(
     gates = [f for f in families if f.gate]
     others = [f for f in families if not f.gate]
     result = TraceResult(use_cases=use_cases or shipped_use_cases())
+    # A use case may grade a rule above its global severity, so keep its hits
+    regraded = {rule_id for use_case in result.use_cases.values() for rule_id in use_case.severity}
     index = IndexBuilder(path, on_progress, AttributeRules.ATTR_KINDS, families).build()
     result.type_counts, result.elapsed = index.type_counts, index.elapsed
     result.pytorch_nodes = index.pytorch_nodes
@@ -115,7 +117,7 @@ def scan_trace(
         if hit.severity in (INFO, PASSED):
             # Info and pass lower no use case impact; they only inform
             result.notes.append(Issue(hit.rule, message, hit.ids))
-        elif rules[hit.rule].is_gap():
+        if rules[hit.rule].is_gap() or (hit.severity != PASSED and hit.rule in regraded):
             result.gaps.append(Gap.from_hit(hit, message))
     return result
 
@@ -139,22 +141,9 @@ def default_exempt() -> list[str]:
     return rule_exempt(shipped_rules())
 
 
-def disabled_rules(
-    rules: dict[str, Rule],
-    enable: list[str] | None = None,
-    disable: list[str] | None = None,
-) -> frozenset[str]:
-    """Return rule IDs to skip: rule defaults, then command-line overrides."""
-    enable = expand_selectors(rules, enable or [])
-    disable = expand_selectors(rules, disable or [])
-    both = sorted(set(enable) & set(disable))
-    if both:
-        raise RuleConfigError(f"rule both enabled and disabled: {', '.join(both)}")
-    for rule_id in (r for r in disable if rules[r].required):
-        LOG.warning("ignored --disable-rule %s: a required rule always runs", rule_id)
-    disable = [r for r in disable if not rules[r].required]
-    off = {r.id for r in rules.values() if not r.enabled}
-    return frozenset((off | set(disable)) - set(enable))
+def disabled_rules(rules: dict[str, Rule]) -> frozenset[str]:
+    """Return the IDs of rules whose effective setting is disabled."""
+    return frozenset(r.id for r in rules.values() if not r.enabled)
 
 
 def collect_traces(paths: list[Path], recursive: bool = False) -> list[Path]:
@@ -206,39 +195,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="format of the --cli-output file (default: %(default)s)",
     )
     parser.add_argument(
+        "--config",
+        type=Path,
+        metavar="FILE",
+        help=f"read use cases and rule settings from FILE (default: {LINTER_FILE.name}); "
+        "a copy of the shipped file is the place to start",
+    )
+    parser.add_argument(
         "--set",
         action="append",
         default=[],
         dest="settings",
         metavar="ID.FIELD=VALUE",
-        help="override a rule field, for example STO007.severity=info; the ID may be a "
-        "name or prefix; fields: enabled, severity, message, exempt; repeatable",
-    )
-    parser.add_argument(
-        "--set-file",
-        type=Path,
-        metavar="FILE",
-        help="read ID.FIELD=VALUE settings from FILE, one per line; # starts a comment; --set wins",
-    )
-    parser.add_argument(
-        "--use-cases",
-        type=Path,
-        metavar="FILE",
-        help=f"read the use cases and the rules each one reads from FILE (default: {USE_CASES_FILE.name})",
-    )
-    parser.add_argument(
-        "--enable-rule",
-        action="append",
-        default=[],
-        metavar="ID",
-        help="run rule ID, name or prefix (e.g. DAG) even if disabled; repeatable",
-    )
-    parser.add_argument(
-        "--disable-rule",
-        action="append",
-        default=[],
-        metavar="ID",
-        help="skip rule ID, name or prefix (e.g. DAG); repeatable",
+        help="override a rule field for this run, for example STO007.severity=info; the ID may be a "
+        "name or prefix; fields: enabled, severity, message, exempt; repeatable; wins over the config file",
     )
     parser.add_argument(
         "--log-level",
@@ -304,12 +274,13 @@ def main(argv: list[str] | None = None) -> int:
 
     # Fail before any scan when the rule file or overrides are unusable
     try:
-        settings = [*(read_settings(args.set_file) if args.set_file else []), *args.settings]
+        config = args.config or LINTER_FILE
+        settings = [*load_rule_settings(config), *args.settings]
         rules = apply_overrides(shipped_rules(), settings)
         messages = rule_messages(rules)
         exempt = rule_exempt(rules)
-        disabled = disabled_rules(rules, args.enable_rule, args.disable_rule)
-        use_cases = load_use_cases(args.use_cases, shipped_rules()) if args.use_cases else shipped_use_cases()
+        disabled = disabled_rules(rules)
+        use_cases = load_use_cases(config, shipped_rules()) if args.config else shipped_use_cases()
     except RuleConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

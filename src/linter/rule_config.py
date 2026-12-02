@@ -1,5 +1,5 @@
 """
-Rule model, validation and command-line overrides.
+Rule model, validation and rule setting overrides.
 
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
@@ -9,7 +9,6 @@ import re
 import string
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 
 LOG = logging.getLogger("chakra_linter")
 
@@ -123,19 +122,6 @@ def resolve_selectors(rules: Mapping[str, Rule], selectors: list[str]) -> tuple[
     return resolved, unknown
 
 
-def expand_selectors(rules: Mapping[str, Rule], selectors: list[str]) -> list[str]:
-    """
-    Resolve codes, names and code prefixes (such as DAG) to rule IDs.
-
-    A selector that matches nothing is logged as a warning and skipped, so a
-    settings file survives a rule that a newer linter renamed or retired.
-    """
-    resolved, unknown = resolve_selectors(rules, selectors)
-    for selector in unknown:
-        LOG.warning("ignored unknown rule selector %r; no rule has that ID, name or prefix", selector)
-    return resolved
-
-
 # Fields that a setting may change, for the error message
 SETTABLE = ("enabled", "severity", "message", "exempt")
 
@@ -204,15 +190,6 @@ def _changes(rules: Mapping[str, Rule], setting: str) -> dict[str, Rule]:
             raise RuleConfigError(f"{rule_id}.{key}: required rule cannot be disabled or re-graded")
         changes[rule_id] = changed
     return changes
-
-
-def read_settings(path: Path) -> list[str]:
-    """Read settings from a file: one per line; blank lines and # skipped."""
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        raise RuleConfigError(f"cannot read settings file {path}: {exc}") from exc
-    return [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
 
 
 def changed_fields(rule: Rule, default: Rule) -> list[str]:

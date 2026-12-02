@@ -163,7 +163,7 @@ def test_host_calls_that_move_no_data_are_not_counted() -> None:
 
 
 def test_replay_grade_of_missing_device_data_is_review_and_the_simulator_is_not_suitable() -> None:
-    from chakra.src.linter.use_case_config import shipped_use_cases
+    from chakra.src.linter.linter_config import shipped_use_cases
 
     use_cases = shipped_use_cases()
     assert use_cases["replay"].impact("COM001", "error") == "REVIEW"

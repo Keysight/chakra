@@ -1,20 +1,20 @@
-"""The use case file: loading, validation and the grading it drives."""
+"""The config file: use cases, per-use-case severity and the grading they drive."""
 
 from pathlib import Path
 
 import pytest
 from chakra.src.linter import linter
 from chakra.src.linter.catalog import shipped_rules
+from chakra.src.linter.linter_config import LINTER_FILE, UseCase, load_use_cases, shipped_use_cases
 from chakra.src.linter.rule_config import RuleConfigError
-from chakra.src.linter.use_case_config import USE_CASES_FILE, UseCase, load_use_cases, shipped_use_cases
 from families import node, write_trace
 
 HEAD = 'id = "SUI001"\nname = "Replay"\ndescription = "Replay text."\n'
 
 
 def write(tmp_path: Path, text: str) -> Path:
-    """Write a use case file and return its path."""
-    path = tmp_path / "use_cases.toml"
+    """Write a config file and return its path."""
+    path = tmp_path / "linter.toml"
     path.write_text(text, encoding="utf-8")
     return path
 
@@ -32,6 +32,42 @@ def test_impact_follows_section_and_severity() -> None:
     assert use_case.impact("MET001", "error") == "REVIEW"
     assert use_case.impact("MET001", "warning") == "REVIEW"
     assert use_case.impact("COM001", "error") == "READY"  # unlisted rule is ignored
+
+
+def test_severity_replaces_the_rule_severity_for_one_use_case() -> None:
+    use_case = UseCase("c", "SUI009", "C", "t", frozenset({"KIN010"}), severity={"KIN010": "error"})
+    assert use_case.impact("KIN010", "warning") == "NOT SUITABLE"
+    softer = UseCase("c", "SUI009", "C", "t", frozenset({"DAG001"}), severity={"DAG001": "info"})
+    assert softer.impact("DAG001", "error") == "READY"
+    assert UseCase("c", "SUI009", "C", "t", frozenset({"DAG001"})).impact("DAG001", "info") == "READY"
+
+
+def test_the_rules_table_is_not_a_use_case(tmp_path) -> None:
+    text = f"[rules.KIN010]\nseverity = 'error'\n[a]\n{HEAD}"
+    assert list(load_use_cases(write(tmp_path, text), shipped_rules())) == ["a"]
+
+
+def test_a_use_case_severity_loads(tmp_path) -> None:
+    text = f"[a]\n{HEAD}[a.severity]\nKIN010 = 'error'\n"
+    assert load_use_cases(write(tmp_path, text), shipped_rules())["a"].severity == {"KIN010": "error"}
+
+
+def test_a_use_case_severity_escalates_a_warning_end_to_end(tmp_path) -> None:
+    path = write_trace(tmp_path / "t.et", [node(i) for i in (1, 2, 3)])
+    base = f"[analysis]\n{HEAD.replace('Replay', 'Analysis')}[analysis.review]\nrules = ['MET001']\n"
+    plain = linter.lint_trace(path, use_cases=load_use_cases(write(tmp_path, base), shipped_rules()))
+    assert plain.status("analysis")[0] == "REVIEW"
+    strict = base.replace("[analysis.review]", "[analysis.suitable]") + "[analysis.severity]\nMET001 = 'error'\n"
+    result = linter.lint_trace(path, use_cases=load_use_cases(write(tmp_path, strict), shipped_rules()))
+    assert result.status("analysis")[0] == "NOT SUITABLE"
+    assert result.causes("analysis") == ["MET001"]
+
+
+def test_a_use_case_severity_keeps_an_info_rule_in_play(tmp_path) -> None:
+    path = write_trace(tmp_path / "t.et", [node(i) for i in (1, 2, 3)])
+    text = f"[a]\n{HEAD}[a.suitable]\nrules = ['MET013']\n[a.severity]\nMET013 = 'error'\n"
+    result = linter.lint_trace(path, use_cases=load_use_cases(write(tmp_path, text), shipped_rules()))
+    assert result.status("a")[0] == "NOT SUITABLE"
 
 
 def test_a_valid_file_loads_in_file_order(tmp_path) -> None:
@@ -58,6 +94,10 @@ def test_a_valid_file_loads_in_file_order(tmp_path) -> None:
         ),
         (f"[r]\n{HEAD}[r.suitable]\nrules = 'DAG001'\n", "list of rule IDs"),
         (f"[r]\n{HEAD}[r.suitable]\nimpact = 1\n", "one key"),
+        (f"[r]\n{HEAD}[r.severity]\nNOPE01 = 'error'\n", "unknown rule ID NOPE01"),
+        (f"[r]\n{HEAD}[r.severity]\nDAG001 = 'loud'\n", "not in"),
+        (f"[r]\n{HEAD}[r.severity]\nDAG001 = 'fatal'\n", "not in"),
+        (f"[r]\n{HEAD}[r.severity]\nMET009 = 'info'\n", "required and cannot be re-graded"),
         (f"[r]\n{HEAD}[s]\n{HEAD.replace('Replay', 'S')}", "id 'SUI001' is used twice"),
         (f"[r]\n{HEAD}[s]\n{HEAD.replace('SUI001', 'SUI002')}", "name 'Replay' is used twice"),
     ],
@@ -68,12 +108,12 @@ def test_a_bad_file_is_rejected(tmp_path, body, text) -> None:
 
 
 def test_a_missing_file_is_rejected(tmp_path) -> None:
-    with pytest.raises(RuleConfigError, match="cannot read use case file"):
+    with pytest.raises(RuleConfigError, match="cannot read config file"):
         load_use_cases(tmp_path / "absent.toml", shipped_rules())
 
 
 def test_the_shipped_file_is_beside_the_code() -> None:
-    assert USE_CASES_FILE.is_file()
+    assert LINTER_FILE.is_file()
 
 
 def test_a_custom_file_changes_the_verdict(tmp_path) -> None:
@@ -88,12 +128,12 @@ def test_a_custom_file_changes_the_verdict(tmp_path) -> None:
 def test_the_cli_reads_a_use_case_file(tmp_path, capsys) -> None:
     trace = write_trace(tmp_path / "t.et", [node(i) for i in (1, 2, 3)])
     quiet = write(tmp_path, f"[replay]\n{HEAD}")
-    linter.main([str(trace), "--use-cases", str(quiet), "--cli-color", "never"])
+    linter.main([str(trace), "--config", str(quiet), "--cli-color", "never"])
     out = capsys.readouterr().out
     assert "SUI001" in out and "SUI002" not in out
 
 
 def test_the_cli_rejects_a_bad_use_case_file(tmp_path, capsys) -> None:
     trace = write_trace(tmp_path / "t.et", [node(1)])
-    assert linter.main([str(trace), "--use-cases", str(write(tmp_path, "[r\n"))]) == 2
+    assert linter.main([str(trace), "--config", str(write(tmp_path, "[r\n"))]) == 2
     assert "malformed" in capsys.readouterr().err

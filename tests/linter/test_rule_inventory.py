@@ -28,7 +28,7 @@ def test_rule_catalog_matches_code(shipped_rules) -> None:
 
 
 def test_list_rules_shows_state(shipped_rules, capsys) -> None:
-    argv = ["--list-rules", "--disable-rule", "DAG005"]
+    argv = ["--list-rules", "--set", "DAG005.enabled=false"]
     assert linter.main(argv) == 0
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == len(shipped_rules) + 1
@@ -66,10 +66,10 @@ def test_report_links_every_rule_to_a_description(shipped_rules) -> None:
         assert "(#MET009)" in text or 'href="#MET009"' in text
 
 
-def test_selectors_accept_name_and_prefix(shipped_rules) -> None:
-    by_name = linter.disabled_rules(shipped_rules, disable=["dag-cycle"])
+def test_set_accepts_name_and_prefix(shipped_rules) -> None:
+    by_name = linter.disabled_rules(rule_config.apply_overrides(shipped_rules, ["dag-cycle.enabled=false"]))
     assert by_name == {"DAG005"}
-    by_prefix = linter.disabled_rules(shipped_rules, disable=["DAG"])
+    by_prefix = linter.disabled_rules(rule_config.apply_overrides(shipped_rules, ["DAG.enabled=false"]))
     assert by_prefix == {f"DAG00{i}" for i in range(1, 6)}
 
 
