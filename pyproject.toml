@@ -24,12 +24,16 @@ Homepage = "https://github.com/mlcommons/chakra"
 Documentation = "https://github.com/mlcommons/chakra/README.md"
 Repository = "https://github.com/mlcommons/chakra.git"
 
+[project.optional-dependencies]
+capture = ["torch>=2.1"]
+
 # The version comes from the newest git tag vX.Y.Z (see .github/workflows/tag_version.yml).
 [tool.setuptools_scm]
 
 [tool.setuptools.package-dir]
 "chakra.version" = "src/version"
 "chakra.schema.protobuf" = "schema/protobuf"
+"chakra.src.capture" = "src/capture"
 "chakra.src.converter" = "src/converter"
 "chakra.src.generator" = "src/generator"
 "chakra.src.host_trace" = "src/host_trace"
@@ -112,9 +116,10 @@ dev = [
     "build==1.6.1",
     "twine==7.0.0",
 ]
+capture = ["torch>=2.1"]
 
 [tool.uv]
-default-groups = ["dev"]
+default-groups = ["dev", "capture"]
 # Rebuild the editable install when the commit or the tags change, so that its version (from setuptools-scm) is current.
 cache-keys = [
     { file = "pyproject.toml" },
