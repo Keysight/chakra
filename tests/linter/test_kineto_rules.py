@@ -173,7 +173,7 @@ def run_timing(synthetic: bool, groups: dict[int, tuple[int, int]], disabled: fr
         index.type_counts[node_type] = count
         for i in range(count):
             node_id += 1
-            family.add(Node(id=node_id, type=node_type, duration_micros=0 if i < zeros else 5))
+            family.add(Node(id=node_id, type=node_type, duration_micros=0 if i < zeros else 5, start_time_micros=1))
     index.total = node_id
     return family.finish(index) if node_id else []
 
@@ -253,3 +253,25 @@ def test_disabled_timing_rule_emits_nothing_and_changes_no_other(off) -> None:
         for groups in timing_shapes({COMP_NODE: [0, 1, 2, 3], COMM_COLL_NODE: [0, 1, 2, 3]}):
             hits = {(h.rule, h.node_type) for h in run_timing(synthetic, groups, frozenset({off}))}
             assert hits == {h for h in timing_spec(synthetic, groups) if h[0] != off}, (off, groups)
+
+
+# --- Start time rule KIN010 ---
+
+
+def start_gaps(tmp_path: Path, starts: list[int], captured: bool = True) -> list:
+    """Return the KIN010 gaps of nodes with the given start times."""
+    nodes = [node(i, start=start) for i, start in enumerate(starts, 1)]
+    path = write_trace(tmp_path / "s.et", nodes, None if captured else [])
+    return [g for g in linter.scan_trace(path).gaps if g.rule == "KIN010"]
+
+
+def test_zero_start_time_is_reported(tmp_path) -> None:
+    assert len(start_gaps(tmp_path, [0, 7, 0])) == 1
+
+
+def test_nonzero_start_times_report_nothing(tmp_path) -> None:
+    assert start_gaps(tmp_path, [3, 7]) == []
+
+
+def test_synthetic_trace_is_exempt_from_start_time(tmp_path) -> None:
+    assert start_gaps(tmp_path, [0, 0], captured=False) == []

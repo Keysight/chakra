@@ -45,6 +45,7 @@ class KinetoRules(RuleFamily):
     KIN007 = "KIN007"  # no node has a duration
     KIN008 = "KIN008"  # some nodes lack a duration
     KIN009 = "KIN009"  # synthetic trace without durations
+    KIN010 = "KIN010"  # node without a start time
 
     def __init__(self, disabled: Iterable[str] = ()) -> None:
         """Start with no stream data."""
@@ -58,10 +59,15 @@ class KinetoRules(RuleFamily):
         self.zero_by_type: Counter = Counter()
         self.zero_node_ids: list[int] = []
         self.zero_type_ids: dict[int, list[int]] = {}
+        self.no_start = 0  # nodes whose start_time_micros is missing or 0
+        self.no_start_ids: list[int] = []
 
     def add(self, node: Node) -> None:
         """Record the stream, duration, and parents of one node."""
         index, node_id = self.index, node.id
+        if node.start_time_micros == 0:
+            self.no_start += 1
+            keep_sample(self.no_start_ids, node_id)
         if node.duration_micros == 0:
             self.zero += 1
             self.zero_by_type[node.type] += 1
@@ -250,3 +256,21 @@ class KinetoRules(RuleFamily):
         if index.synthetic and self.zero == index.total:
             return [Hit(self.KIN009, self.zero_node_ids, {"count": self.zero, "total": index.total})]
         return []
+
+    @rule(
+        KIN010,
+        name="start-time-missing",
+        severity=WARNING,
+        message="start_time_micros missing or 0",
+        description=(
+            "A node of a captured trace has a start_time_micros that is missing or 0. The protobuf schema "
+            "stores both cases as 0, so the linter cannot tell them apart. Analysis cannot place the node on "
+            "the timeline or order it against other nodes. Replay and simulation do not use it. Synthetic "
+            "traces are exempt, because generators often omit timestamps."
+        ),
+    )
+    def start_time_missing(self, index: TraceIndex) -> list[Hit]:
+        """Report nodes of a captured trace with no start time."""
+        if index.synthetic or not self.no_start:
+            return []
+        return [Hit(self.KIN010, self.no_start_ids, {"count": self.no_start, "total": index.total})]

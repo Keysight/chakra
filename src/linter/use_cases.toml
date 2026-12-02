@@ -177,6 +177,7 @@ rules = [
     "KIN004", # warning: kineto-multi-parent
     "KIN008", # warning: timing-partial
     "KIN009", # warning: synthetic-timing-unknown
+    "KIN010", # warning: start-time-missing
     "COM001", # error: comm-no-device-data
     "COM002", # error: comm-missing-type
     "COM003", # error: comm-missing-size

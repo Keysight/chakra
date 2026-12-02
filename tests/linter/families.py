@@ -18,9 +18,11 @@ def attr(name: str, value: object) -> AttributeProto:
     return AttributeProto(name=name, int64_val=value)
 
 
-def node(node_id: int, node_type: int = COMP_NODE, duration: int = 5, name: str = "n", **attrs: object) -> Node:
+def node(
+    node_id: int, node_type: int = COMP_NODE, duration: int = 5, name: str = "n", start: int = 1, **attrs: object
+) -> Node:
     """Build a node; keyword arguments become attributes."""
-    built = Node(id=node_id, name=name, type=node_type, duration_micros=duration)
+    built = Node(id=node_id, name=name, type=node_type, duration_micros=duration, start_time_micros=start)
     built.attr.extend(attr(k, v) for k, v in attrs.items())
     return built
 
