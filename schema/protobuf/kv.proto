@@ -2,13 +2,21 @@ syntax = "proto3";
 
 package ChakraProtoMsg;
 
+// A node holding one of the following messages opens a span:
+//   - KVBatchRetrieveGlobal
+//   - KVBatchRetrieveRank,
+//   - KVBatchStoreGlobal
+//   - KVBatchStoreRank,
+//   - KVChunkCopy
+// closed by an EVENT_NODE with a corresponding start_id (see EventInfo in et_def.proto)
 message KVInfo {
   oneof detail {
     KVBatchRetrieveGlobal batch_retrieve_global = 1;
     KVBatchRetrieveRank batch_retrieve_rank = 2;
     KVBatchStoreGlobal batch_store_global = 3;
     KVBatchStoreRank batch_store_rank = 4;
-    KVTransfer kvt = 5;
+    KVChunkCopy chunk_copy = 5;
+    KVTransfer kvt = 6;
   }
 }
 
@@ -37,6 +45,44 @@ message KVBatchStoreGlobal {
 message KVBatchStoreRank {
   uint64 batch_store_global_id = 1; // ID of the corresponding KVBatchStoreGlobal node
   uint64 rank_id = 2;
+}
+
+
+// Whether an endpoint is a cache tier or a buffer.
+enum KVEndpointKind {
+  KV_KIND_UNKNOWN = 0;
+  KV_KIND_TIER = 1;
+  KV_KIND_BUFFER = 2;
+}
+
+// What backs an endpoint's bytes, decided by how they are accessed,
+// not by where the device sits.
+enum KVEndpointBacking {
+  KV_BACKING_UNKNOWN = 0;
+  KV_BACKING_GPU = 1;    // HBM
+  KV_BACKING_CPU = 2;    // host memory
+  KV_BACKING_DISK = 3;
+  KV_BACKING_OTHER = 4;
+}
+
+// src or dst of a chunk copy.
+message KVEndpoint {
+  KVEndpointKind kind = 1;
+  KVEndpointBacking backing = 2;
+
+  // ie cpu-tier, cpu-staging, etc...
+  // Can also differentiate different endpoints that
+  // share the same kind and backing.
+  string label = 3;
+}
+
+// Bytes of one chunk, or one rank's shard of a chunk, copied from src to dst.
+message KVChunkCopy {
+  int64 chunk_hash = 1;
+  optional uint64 rank_id = 2;
+  KVEndpoint src = 3;
+  KVEndpoint dst = 4;
+  uint64 bytes = 5;
 }
 
 message KVTransfer {
