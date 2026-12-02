@@ -1,0 +1,185 @@
+# Copyright (c) 2026 Keysight Technologies, Inc.
+
+"""
+Top-level entry point: enable_storage_capture() / disable_storage_capture().
+
+Composes the hook layers: torch.save/load and torch.distributed.checkpoint
+checkpointing, the POSIX FS fallback, and the DataLoader trackers (dataset
+wrapper + worker tracking + per-batch sync). All are global once enabled.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from . import marks
+from ._emit import reset_global_metadata_flag
+from ._state import get_rank
+from .batch_sync import (
+    install as install_batch_sync,
+)
+from .batch_sync import (
+    uninstall as uninstall_batch_sync,
+)
+from .dataloader_tracker import (
+    install_dataloader_tracker,
+    uninstall_dataloader_tracker,
+)
+from .dcp_patch import (
+    install_dcp_patch,
+    uninstall_dcp_patch,
+)
+from .posix_fallback import (
+    install_posix_fallback,
+    uninstall_posix_fallback,
+)
+from .torch_save_patch import (
+    install_torch_save_patch,
+    uninstall_torch_save_patch,
+)
+
+_BACKEND_HINT: str | None = None
+_TARGET: str | None = None
+_ENABLED = False
+
+
+def _scope_devs_for(path: str) -> list[int]:
+    """
+    Block devices backing `path`, in the kernel dev_t encoding the block tracepoints report ((major<<20)|minor).
+
+    Includes the device `path` sits on plus, for a partition, its parent disk:
+    block tracepoints report different devices at different stages (bio_queue/
+    getrq/insert see the partition dev e.g. 259:2, while rq_issue/complete see
+    the whole-disk dev e.g. 259:0), so seeding only one would filter a bio before
+    it can complete. For a stacked device (LVM dm, md raid) the mounted dev is
+    virtual (e.g. 253:x) and never appears on a block tracepoint -- the real I/O
+    runs on the physical members -- so descend through /sys .../slaves to seed
+    each member (and its parent disk) too. Empty list if the path can't be stat'd.
+    """
+    try:
+        st_dev = os.stat(path).st_dev
+    except OSError:
+        return []
+    devs: set[tuple[int, int]] = set()
+    _collect_block_devs(os.major(st_dev), os.minor(st_dev), devs)
+    return [(major << 20) | minor for major, minor in sorted(devs)]
+
+
+def _collect_block_devs(major: int, minor: int, out: "set[tuple[int, int]]") -> None:
+    """
+    Add a block device and the devices behind it to `out`.
+
+    Add (major, minor), its parent disk if it is a partition, and -- for a
+    stacked dm/md device -- its physical members (recursively) to `out`.
+    """
+    if (major, minor) in out:
+        return
+    out.add((major, minor))
+    base = Path(f"/sys/dev/block/{major}:{minor}")
+    try:
+        parent = (base / ".." / "dev").resolve().read_text().strip()
+        pmaj, pmin = (int(x) for x in parent.split(":"))
+        out.add((pmaj, pmin))
+    except (OSError, ValueError):
+        pass  # whole disk or dm/md target: no parent-disk dev
+    slaves = base / "slaves"
+    if slaves.is_dir():
+        for name in os.listdir(slaves):
+            try:
+                dev = (Path("/sys/class/block") / name / "dev").read_text().strip()
+                smaj, smin = (int(x) for x in dev.split(":"))
+            except (OSError, ValueError):
+                continue
+            _collect_block_devs(smaj, smin, out)
+
+
+def enable_storage_capture(
+    *,
+    backend_hint: str | None = None,
+    target: str | None = None,
+    unconditional: bool = False,
+    dataset_root: str | None = None,
+    checkpoint_root: str | None = None,
+) -> None:
+    """
+    Install all overlay hooks. Idempotent.
+
+    `backend_hint` and `target` are written once into the trace as Chakra ET
+    GlobalMetadata, not stamped onto every emitted node. The first storage
+    region that fires inside an active profiler emits a
+    `chakra_global_metadata|...` region carrying these fields; a converter can
+    lift those fields into the ET's GlobalMetadata and drop the placeholder node.
+
+    `unconditional`: when True, the posix hook emits on every
+    open/read/write regardless of dataset_idx. Use for workloads that
+    don't wrap their dataset with `wrap_dataset` (e.g. NeMo/Megatron-driven
+    mlperf), where the interesting I/O happens during framework setup
+    outside any per-sample region.
+
+    `dataset_root`: absolute path of the dataset directory. When set, files
+    opened under it have their inode sent to the mark listeners as an "inode" scope mark,
+    and the backing block device is seeded once here. Defaults to the
+    CHAKRA_CAPTURE_STORAGE_DATASET_ROOT environment variable when not passed.
+
+    `checkpoint_root`: absolute path of the checkpoint directory, used for capture scope
+    like `dataset_root`. Defaults to the CHAKRA_CAPTURE_STORAGE_CHECKPOINT_ROOT environment
+    variable when not passed.
+
+    Limits: DataLoader workers must use the ``fork`` start method. With ``spawn`` or
+    ``forkserver`` the worker fails, because the worker-loop patch is not active in the child.
+    """
+    # Reset the metadata-emission guard so a new enable cycle re-emits.
+    reset_global_metadata_flag()
+
+    if dataset_root is None:
+        dataset_root = os.environ.get("CHAKRA_CAPTURE_STORAGE_DATASET_ROOT") or None
+    if checkpoint_root is None:
+        checkpoint_root = os.environ.get("CHAKRA_CAPTURE_STORAGE_CHECKPOINT_ROOT") or None
+
+    global _BACKEND_HINT, _TARGET, _ENABLED
+    _BACKEND_HINT = backend_hint
+    _TARGET = target
+    if _ENABLED:
+        return
+    install_torch_save_patch()
+    install_dcp_patch()
+    install_posix_fallback(unconditional=unconditional, dataset_root=dataset_root, checkpoint_root=checkpoint_root)
+    # Tell the mark listeners the global rank of the main process
+    _rank = get_rank()
+    if _rank is None:
+        _rank = int(os.environ.get("RANK", "0"))
+    marks.scope("rank", rank=_rank)
+    for root in (dataset_root, checkpoint_root):
+        if not root:
+            continue
+        # A checkpoint dir may not exist yet on the first run; create it so its
+        # device can be resolved here rather than after the first save, by
+        # which point the scope would have missed that save's block events.
+        os.makedirs(root, exist_ok=True)
+        for dev in _scope_devs_for(root):
+            marks.scope("dev", dev=dev)
+    install_dataloader_tracker()
+    install_batch_sync()
+    _ENABLED = True
+
+
+def disable_storage_capture() -> None:
+    """Tear down all overlay hooks. Idempotent."""
+    global _ENABLED
+    if not _ENABLED:
+        return
+    uninstall_batch_sync()
+    uninstall_dataloader_tracker()
+    uninstall_posix_fallback()
+    uninstall_dcp_patch()
+    uninstall_torch_save_patch()
+    _ENABLED = False
+
+
+def current_backend_hint() -> str | None:
+    return _BACKEND_HINT
+
+
+def current_target() -> str | None:
+    return _TARGET

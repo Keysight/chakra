@@ -1,0 +1,129 @@
+# Copyright (c) 2026 Keysight Technologies, Inc.
+
+"""Thread-local state used across overlay hooks."""
+
+from __future__ import annotations
+
+import itertools as _itertools
+import threading
+from contextlib import contextmanager
+from typing import Iterator
+
+_local = threading.local()
+
+
+def _ensure() -> None:
+    if not hasattr(_local, "batch_id"):
+        _local.batch_id = None
+    if not hasattr(_local, "dataset_idx"):
+        _local.dataset_idx = None
+    if not hasattr(_local, "suppressed_depth"):
+        _local.suppressed_depth = 0
+    if not hasattr(_local, "checkpoint_depth"):
+        _local.checkpoint_depth = 0
+    if not hasattr(_local, "rank"):
+        _local.rank = None
+    if not hasattr(_local, "world_size"):
+        _local.world_size = None
+    if not hasattr(_local, "worker_id"):
+        _local.worker_id = None
+
+
+def set_batch_id(v: int | None) -> None:
+    _ensure()
+    _local.batch_id = v
+
+
+def get_batch_id() -> int | None:
+    _ensure()
+    return _local.batch_id
+
+
+def set_dataset_idx(v: int | None) -> None:
+    _ensure()
+    _local.dataset_idx = v
+
+
+def get_dataset_idx() -> int | None:
+    _ensure()
+    return _local.dataset_idx
+
+
+def capture_suppressed() -> bool:
+    _ensure()
+    return _local.suppressed_depth > 0
+
+
+@contextmanager
+def suppress_capture() -> Iterator[None]:
+    _ensure()
+    _local.suppressed_depth += 1
+    try:
+        yield
+    finally:
+        _local.suppressed_depth -= 1
+
+
+def in_checkpoint() -> bool:
+    """Return True while a checkpoint_region is open on this thread."""
+    _ensure()
+    return _local.checkpoint_depth > 0
+
+
+@contextmanager
+def checkpoint_scope() -> Iterator[None]:
+    """
+    Mark the calling thread as being inside a checkpoint save.
+
+    Thread-local, and the DCP writer runs its write loop on the calling thread at
+    its default thread_count=1, so the writes a save issues see the scope that
+    save opened.
+    """
+    _ensure()
+    _local.checkpoint_depth += 1
+    try:
+        yield
+    finally:
+        _local.checkpoint_depth -= 1
+
+
+def set_rank(v: int | None) -> None:
+    _ensure()
+    _local.rank = v
+
+
+def get_rank() -> int | None:
+    _ensure()
+    return _local.rank
+
+
+def set_world_size(v: int | None) -> None:
+    _ensure()
+    _local.world_size = v
+
+
+def get_world_size() -> int | None:
+    _ensure()
+    return _local.world_size
+
+
+def set_worker_id(v: int | None) -> None:
+    _ensure()
+    _local.worker_id = v
+
+
+def get_worker_id() -> int | None:
+    _ensure()
+    return _local.worker_id
+
+
+# Module-local op_id counter — assigned to each storage_op_region call.
+# Process-local; workers fork after this is initialized so each worker
+# starts fresh from whatever value the parent had at fork time. That's
+# fine — workers and main never share IDs because (worker_id, op_id)
+# is the key a mark listener should use, not op_id alone.
+_op_id_counter = _itertools.count()
+
+
+def next_op_id() -> int:
+    return next(_op_id_counter)
