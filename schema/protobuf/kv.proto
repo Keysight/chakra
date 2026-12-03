@@ -2,11 +2,17 @@ syntax = "proto3";
 
 package ChakraProtoMsg;
 
+// rank_id, in every message of this file, names one rank uniquely across the whole
+// trace. How a rank_id maps to a host, cache server or server-local rank must be
+// derived separately.
+
 // A node holding one of the following messages opens a span:
 //   - KVBatchRetrieveGlobal
 //   - KVBatchRetrieveRank,
 //   - KVBatchStoreGlobal
 //   - KVBatchStoreRank,
+//   - KVBatchLookupGlobal
+//   - KVBatchLookupRank
 //   - KVChunkCopy
 // closed by an EVENT_NODE with a corresponding start_id (see EventInfo in et_def.proto)
 message KVInfo {
@@ -17,6 +23,8 @@ message KVInfo {
     KVBatchStoreRank batch_store_rank = 4;
     KVChunkCopy chunk_copy = 5;
     KVTransfer kvt = 6;
+    KVBatchLookupGlobal batch_lookup_global = 7;
+    KVBatchLookupRank batch_lookup_rank = 8;
   }
 }
 
@@ -65,7 +73,7 @@ enum KVEndpointBacking {
   KV_BACKING_OTHER = 4;
 }
 
-// src or dst of a chunk copy.
+// src or dst of a chunk copy, or where a lookup found chunks.
 message KVEndpoint {
   KVEndpointKind kind = 1;
   KVEndpointBacking backing = 2;
@@ -87,4 +95,39 @@ message KVChunkCopy {
 
 message KVTransfer {
   uint64 bytes = 1; // size of transfer
+}
+
+// Consecutive hit chunks that the lookup chose to serve from one place.
+message KVLookupSegment {
+  KVEndpoint location = 1;
+  uint32 chunk_count = 2;
+}
+
+// One prefix lookup for one request
+message KVBatchLookupGlobal {
+  // Chunks queried in token order
+  repeated int64 chunk_hashes = 1;
+  repeated uint32 chunk_token_counts = 2;
+
+  uint64 engine_hit_tokens = 3; // Token count already in HBM at the time of this lookup
+  uint64 start_chunk = 4; // Chunks before this index were not searched
+
+  // The agreed hit is chunks [0, hit_end_chunk), with hit_end_chunk >= start_chunk.
+  // Minimum of the KVBatchLookupRank hit_end_chunk values.
+  uint64 hit_end_chunk = 5;
+}
+
+message KVBatchLookupRank {
+  uint64 batch_lookup_global_id = 1;  // ID of the corresponding KVBatchLookupGlobal node
+  uint64 rank_id = 2;
+
+  // This rank's hit is chunks [0, hit_end_chunk), with
+  // hit_end_chunk >= the global start_chunk. It may exceed the global
+  // hit_end_chunk.
+  uint64 hit_end_chunk = 3;
+
+  // Where chunks [start_chunk, hit_end_chunk) were chosen to be
+  // served from. Order of segments corresponds with chunk index order.
+  // When present, the chunk_counts sum to hit_end_chunk - start_chunk.
+  repeated KVLookupSegment segments = 4;
 }
