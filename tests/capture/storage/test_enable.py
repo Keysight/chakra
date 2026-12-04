@@ -3,6 +3,7 @@
 import subprocess
 import sys
 
+import pytest
 from chakra.src.capture.storage.enable import disable_storage_capture, enable_storage_capture
 
 
@@ -199,6 +200,7 @@ def test_enable_then_disable_idempotent(monkeypatch):
     assert uninstall_called == [True]
 
 
+@pytest.mark.integration
 def test_import_alone_subscribes_no_listener():
     code = (
         "import chakra.src.capture.storage.enable\n"
