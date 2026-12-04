@@ -151,14 +151,8 @@ def test_run_on_git_files_needs_patterns_and_a_command(tmp_path: Path, args: lis
     assert "usage" in result.stderr
 
 
-# Slow: builds the package. It needs uv and a network. Run it with CHAKRA_TEST_SLOW=1 (`just test-slow`).
-@pytest.mark.skipif(
-    os.environ.get("CHAKRA_TEST_SLOW") != "1" or shutil.which("uv") is None,
-    reason="set CHAKRA_TEST_SLOW=1 and install uv to run",
-)
-def test_wheel_check_catches_a_file_that_is_missing_from_the_wheel(tmp_path: Path) -> None:
-    # `uv sync` installs the project in editable mode, and an editable install finds a file that the wheel does not
-    # hold. Here the .proto files are left out of the package data. Only a check of the built wheel sees it.
+def _copy_of_the_repository(tmp_path: Path) -> Path:
+    """Copy the files that git tracks or could add into a new git repository, so that a test can change them."""
     copy = tmp_path / "copy"
     listed = subprocess.run(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
@@ -173,6 +167,18 @@ def test_wheel_check_catches_a_file_that_is_missing_from_the_wheel(tmp_path: Pat
             shutil.copy2(ROOT / name, copy / name)
     subprocess.run(["git", "init", "-q"], cwd=copy, check=True, env=_clean_env())
     subprocess.run(["git", "add", "-A"], cwd=copy, check=True, env=_clean_env())
+    return copy
+
+
+# Slow: builds the package. It needs uv and a network. Run it with CHAKRA_TEST_SLOW=1 (`just test-slow`).
+@pytest.mark.skipif(
+    os.environ.get("CHAKRA_TEST_SLOW") != "1" or shutil.which("uv") is None,
+    reason="set CHAKRA_TEST_SLOW=1 and install uv to run",
+)
+def test_wheel_check_catches_a_file_that_is_missing_from_the_wheel(tmp_path: Path) -> None:
+    # `uv sync` installs the project in editable mode, and an editable install finds a file that the wheel does not
+    # hold. Here the .proto files are left out of the package data. Only a check of the built wheel sees it.
+    copy = _copy_of_the_repository(tmp_path)
     pyproject = copy / "pyproject.toml"
     package_data = '"chakra.schema.protobuf" = ["et_def.proto", "storage.proto", "et_def_pb2.pyi", "storage_pb2.pyi"]'
     assert package_data in pyproject.read_text()
@@ -185,6 +191,30 @@ def test_wheel_check_catches_a_file_that_is_missing_from_the_wheel(tmp_path: Pat
     assert "et_def.proto" in result.stdout + result.stderr
     # The wheel is built from a clean copy, as in CI. A stale build/ folder cannot leak in, and the repo stays clean.
     assert not (copy / "build").exists()
+
+
+# Slow: builds the package. It needs uv and a network. Run it with CHAKRA_TEST_SLOW=1 (`just test-slow`).
+@pytest.mark.skipif(
+    os.environ.get("CHAKRA_TEST_SLOW") != "1" or shutil.which("uv") is None,
+    reason="set CHAKRA_TEST_SLOW=1 and install uv to run",
+)
+def test_wheel_check_catches_a_wheel_without_the_capture_extra(tmp_path: Path) -> None:
+    copy = _copy_of_the_repository(tmp_path)
+    # A stale egg-info folder (`uv sync` leaves one) declares the extra. The check must read the wheel, not this folder.
+    stale = copy / "mlc_chakra.egg-info"
+    stale.mkdir()
+    (stale / "PKG-INFO").write_text("Metadata-Version: 2.1\nName: mlc-chakra\nVersion: 0\nProvides-Extra: capture\n")
+    pyproject = copy / "pyproject.toml"
+    extra = '[project.optional-dependencies]\ncapture = ["torch>=2.1"]\n'
+    assert extra in pyproject.read_text()
+    pyproject.write_text(
+        pyproject.read_text().replace(extra, '[project.optional-dependencies]\nother = ["graphviz"]\n')
+    )
+    result = subprocess.run(
+        [str(copy / "scripts" / "wheel_check.sh")], capture_output=True, text=True, check=False, env=_clean_env()
+    )
+    assert result.returncode != 0
+    assert "extra capture" in result.stdout + result.stderr
 
 
 # Slow: it needs a network.

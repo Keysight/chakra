@@ -64,15 +64,22 @@ Run `just` to see the list.
 | `just lint-scripts` | Lints the shell scripts in `scripts/` with shellcheck. | - |
 | `just types` | Type checks with pyright. | `python_lint.yml` |
 | `just test` | Runs the unit tests. Add pytest options after the name, for example `just test -k trace_link`. | `python_tests.yml` |
-| `just test-slow` | Runs the slow tests. They need a network. They build the package as an editable install, and as a wheel that has a file left out. They also check that `just proto-check` catches a changed `.proto` file. | - |
+| `just coverage` | Runs the capture tests with branch coverage. It fails when coverage of `src/capture` is below `fail_under` in `pyproject.toml`. A later task raises the limit. | - |
+| `just test-integration` | Runs the tests marked `integration`. They start child processes. | - |
+| `just test-slow` | Runs the slow tests. They need a network. They build the package as an editable install, as a wheel that has a file left out, and as a wheel without the `capture` extra. They also check that `just proto-check` catches a changed `.proto` file. | - |
 | `just gen-proto` | Generates the protobuf modules in `schema/protobuf/` from the `.proto` files. It needs a network. | - |
 | `just proto-check` | Generates the protobuf modules in a temporary folder and compares them with the committed ones. It writes nothing. | `python_tests.yml` |
 | `just proto-smoke` | Imports the generated protobuf modules with the newest and the oldest allowed protobuf. | `python_tests.yml` |
-| `just wheel-check` | Builds the wheel from a clean copy and installs it (not editable) in a new temporary virtual environment. Checks the wheel files, imports the protobuf modules with two protobuf versions, and starts the commands. The other checks use the editable install. | `python_tests.yml`, `end_to_end_tests.yml` |
+| `just wheel-check` | Builds the wheel from a clean copy and installs it (not editable) in a new temporary virtual environment. Checks the wheel files, including every `src/capture` module. Imports the protobuf modules with two protobuf versions. Imports the capture marks without torch. Checks the `capture` extra and runs `twine check`. Starts the commands. The other checks use the editable install. | `python_tests.yml`, `end_to_end_tests.yml` |
 | `just lock-check` | Checks that `uv.lock` matches `pyproject.toml`. It fails when they differ. `uv run` and `uv sync` would change an old `uv.lock` without a warning. | - |
-| `just gate` | Runs all the checks above. | - |
+| `just gate` | Runs the checks that the `gate` recipe lists, in that order. | - |
+| `just gate-summary` | Prints what the gate ran and what is not available yet. It is the last step of the gate, and `just --list` hides it. | - |
 | `just act` | Runs one workflow in Docker. Add a file name from `.github/workflows/`. The default is `python_lint.yml`. | - |
 | `just ci-github-lint` | Lints the workflow files with actionlint in Docker. It fails today, because the workflows use old actions (`checkout@v2`, `setup-python@v2`). It is not part of the gate. | - |
+
+## What the gate does not check yet
+
+The gate does not run an end-to-end capture check yet. The `chakra capture` command does not exist yet. The gate summary names the checks that wait for it.
 
 ## The lock file
 
