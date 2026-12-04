@@ -36,9 +36,19 @@ types:
 test *args:
     CHAKRA_TOOLING_TESTS=1 uv run python -m pytest -vv tests "$@"
 
+# The limit (fail_under) is in pyproject.toml. A later task raises it. It must not go down.
+# It is not part of `test`, so that `just test -k name` does not fail on partial coverage.
+# Run the capture tests with branch coverage. Fail when coverage is below the limit.
+coverage:
+    uv run python -m pytest tests/capture --cov
+
+# Run the tests marked `integration`. They start child processes.
+test-integration:
+    uv run python -m pytest -m integration tests
+
 # The slow tests build the package and run gen_proto. They need a network.
 test-slow:
-    CHAKRA_TEST_SLOW=1 uv run python -m pytest tests/test_tooling.py tests/test_scripts.py -k "test_editable_install_builds_and_imports or test_wheel_check_catches_a_file_that_is_missing_from_the_wheel or test_gen_proto_check_catches_a_proto_change_without_the_generated_files"
+    CHAKRA_TEST_SLOW=1 uv run python -m pytest tests/test_tooling.py tests/test_scripts.py -k "test_editable_install_builds_and_imports or test_wheel_check_catches_a_file_that_is_missing_from_the_wheel or test_wheel_check_catches_a_wheel_without_the_capture_extra or test_gen_proto_check_catches_a_proto_change_without_the_generated_files"
 
 # It imports the generated modules with the newest protobuf, then with the lowest one that pyproject.toml allows.
 # The CI "Protobuf Gencode/Runtime Smoke Test"
@@ -63,8 +73,16 @@ wheel-check:
 lock-check:
     uv lock --check
 
-# The full check. Run it before you open a pull request.
-gate: lock-check lint lint-scripts types test test-slow proto-check proto-smoke wheel-check
+# The full check. Run it before you open a pull request. The last step prints what ran and what is missing.
+gate: lock-check lint lint-scripts types test coverage test-integration test-slow proto-check proto-smoke wheel-check gate-summary
+
+# The "ran" list must equal the gate dependencies. tests/test_tooling.py checks it.
+# Print the gate result: what ran, and what is not available yet. It is only a step of `gate`, so it is private.
+[private]
+gate-summary:
+    @echo "gate: PASS"
+    @echo "ran: lock-check lint lint-scripts types test coverage test-integration test-slow proto-check proto-smoke wheel-check"
+    @echo "not available: test-e2e, capture-help-smoke (they need the chakra capture command, which does not exist yet)"
 
 # It fails now: the workflows use old actions (checkout@v2, setup-python@v2). It is not part of `gate`.
 # Lint the GitHub workflow files with actionlint (needs Docker)

@@ -1,0 +1,211 @@
+# Copyright (c) 2026 Keysight Technologies, Inc.
+
+import subprocess
+import sys
+
+import pytest
+from chakra.src.capture.storage.enable import disable_storage_capture, enable_storage_capture
+
+
+def test_enable_then_disable_is_idempotent():
+    enable_storage_capture(backend_hint="local_nvme")
+    enable_storage_capture(backend_hint="local_nvme")
+    disable_storage_capture()
+    disable_storage_capture()
+
+
+def test_enable_records_hint_for_emitters(monkeypatch):
+    # The overlay holds the backend hint as a module-level const consumed by emitters.
+    enable_storage_capture(backend_hint="nvmeof_tcp", target="192.0.2.10:4420")
+    try:
+        from chakra.src.capture.storage.enable import current_backend_hint, current_target
+
+        assert current_backend_hint() == "nvmeof_tcp"
+        assert current_target() == "192.0.2.10:4420"
+    finally:
+        disable_storage_capture()
+
+
+def test_backend_hint_emits_one_global_metadata_region(monkeypatch, tmp_path):
+    """backend_type/target should land in a single chakra_global_metadata region,
+    not on every storage_op/checkpoint emitted by the overlay."""
+    import torch
+
+    captured: list[str] = []
+
+    class _RFCtx:
+        def __init__(self, name):
+            captured.append(name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr("chakra.src.capture.storage._emit.record_function", lambda n: _RFCtx(n))
+    enable_storage_capture(backend_hint="nvmeof_tcp", target="192.0.2.10:4420")
+    try:
+        target = tmp_path / "ckpt.pt"
+        # Two saves — should still emit only ONE global metadata region.
+        torch.save({"x": torch.zeros(2)}, target.as_posix())
+        torch.save({"x": torch.zeros(2)}, target.as_posix())
+    finally:
+        disable_storage_capture()
+
+    metadata_regions = [n for n in captured if n.startswith("chakra_global_metadata|")]
+    storage_regions = [n for n in captured if n.startswith("storage_op|") or n.startswith("checkpoint|")]
+
+    # Exactly one global metadata region, even across multiple saves.
+    assert len(metadata_regions) == 1, f"expected 1 metadata region, got {metadata_regions}"
+    assert "backend_type=nvmeof_tcp" in metadata_regions[0]
+    assert "target=192.0.2.10:4420" in metadata_regions[0]
+
+    # Per-region names must NOT carry backend_type/target — that's the whole point.
+    for n in storage_regions:
+        assert "backend_type=" not in n, f"per-region backend_type leaked: {n}"
+        assert "target=" not in n, f"per-region target leaked: {n}"
+
+
+def test_rank_and_world_size_emitted_into_global_metadata(monkeypatch, tmp_path):
+    """rank/world_size are per-trace identity; they should land in the
+    chakra_global_metadata region exactly once, NOT be stamped on every
+    storage_op event."""
+    import torch
+    from chakra.src.capture.storage._state import set_rank, set_world_size
+
+    captured: list[str] = []
+
+    class _RFCtx:
+        def __init__(self, name):
+            captured.append(name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr("chakra.src.capture.storage._emit.record_function", lambda n: _RFCtx(n))
+
+    set_rank(2)
+    set_world_size(4)
+    enable_storage_capture(backend_hint="local")
+    try:
+        target = tmp_path / "ckpt.pt"
+        torch.save({"x": torch.zeros(2)}, target.as_posix())
+        torch.save({"x": torch.zeros(2)}, target.as_posix())
+    finally:
+        disable_storage_capture()
+        set_rank(None)
+        set_world_size(None)
+
+    metadata_regions = [n for n in captured if n.startswith("chakra_global_metadata|")]
+    storage_regions = [n for n in captured if n.startswith("storage_op|") or n.startswith("checkpoint|")]
+
+    # rank + world_size present in the single metadata region.
+    assert len(metadata_regions) == 1, metadata_regions
+    assert "rank=2" in metadata_regions[0]
+    assert "world_size=4" in metadata_regions[0]
+
+    # Per-region names must NOT carry rank/world_size — same reason as
+    # backend_type / target: per-trace identity, not per-event attrs.
+    for n in storage_regions:
+        assert "rank=" not in n, f"per-region rank leaked: {n}"
+        assert "world_size=" not in n, f"per-region world_size leaked: {n}"
+
+
+def test_global_metadata_omits_rank_when_unset(monkeypatch, tmp_path):
+    """Single-process runs (no rank set) get a metadata region with just
+    backend_type/target, no rank/world_size."""
+    import torch
+
+    captured: list[str] = []
+
+    class _RFCtx:
+        def __init__(self, name):
+            captured.append(name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr("chakra.src.capture.storage._emit.record_function", lambda n: _RFCtx(n))
+    enable_storage_capture(backend_hint="local")
+    try:
+        target = tmp_path / "ckpt.pt"
+        torch.save({"x": torch.zeros(2)}, target.as_posix())
+    finally:
+        disable_storage_capture()
+
+    metadata_regions = [n for n in captured if n.startswith("chakra_global_metadata|")]
+    assert len(metadata_regions) == 1
+    assert "rank=" not in metadata_regions[0]
+    assert "world_size=" not in metadata_regions[0]
+
+
+def test_no_global_metadata_region_when_no_hint(monkeypatch, tmp_path):
+    """If neither backend_hint nor target is set, no metadata region is emitted."""
+    import torch
+
+    captured: list[str] = []
+
+    class _RFCtx:
+        def __init__(self, name):
+            captured.append(name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr("chakra.src.capture.storage._emit.record_function", lambda n: _RFCtx(n))
+    enable_storage_capture()  # no backend_hint, no target
+    try:
+        target = tmp_path / "ckpt.pt"
+        torch.save({"x": torch.zeros(2)}, target.as_posix())
+    finally:
+        disable_storage_capture()
+
+    metadata_regions = [n for n in captured if n.startswith("chakra_global_metadata|")]
+    assert metadata_regions == [], f"unexpected metadata: {metadata_regions}"
+    # Per-region names should still fire.
+    storage_regions = [n for n in captured if n.startswith("storage_op|") or n.startswith("checkpoint|")]
+    assert len(storage_regions) >= 1
+
+
+def test_enable_then_disable_idempotent(monkeypatch):
+    """Calling enable twice or disable twice must not double-install."""
+    install_called = []
+    uninstall_called = []
+    monkeypatch.setattr(
+        "chakra.src.capture.storage.enable.install_torch_save_patch",
+        lambda: install_called.append(True),
+    )
+    monkeypatch.setattr(
+        "chakra.src.capture.storage.enable.uninstall_torch_save_patch",
+        lambda: uninstall_called.append(True),
+    )
+    import chakra.src.capture.storage.enable as e
+
+    e._ENABLED = False
+    e.enable_storage_capture()
+    e.enable_storage_capture()  # second enable: must not re-install
+    e.disable_storage_capture()
+    e.disable_storage_capture()  # second disable: must not re-uninstall
+    assert install_called == [True]
+    assert uninstall_called == [True]
+
+
+@pytest.mark.integration
+def test_import_alone_subscribes_no_listener():
+    code = (
+        "import chakra.src.capture.storage.enable\n"
+        "from chakra.src.capture.storage import marks\n"
+        "assert marks._listeners == ()\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

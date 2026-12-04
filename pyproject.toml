@@ -24,8 +24,12 @@ Homepage = "https://github.com/mlcommons/chakra"
 Documentation = "https://github.com/mlcommons/chakra/README.md"
 Repository = "https://github.com/mlcommons/chakra.git"
 
+[project.optional-dependencies]
+capture = ["torch>=2.1"]
+
 [tool.setuptools.package-dir]
 "chakra.schema.protobuf" = "schema/protobuf"
+"chakra.src.capture" = "src/capture"
 "chakra.src.converter" = "src/converter"
 "chakra.src.generator" = "src/generator"
 "chakra.src.host_trace" = "src/host_trace"
@@ -93,6 +97,19 @@ reportMissingImports = false
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "--strict-markers"
+markers = [
+    "integration: tests that start real DataLoader worker processes or other child processes",
+]
+
+[tool.coverage.run]
+source = ["src/capture"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+# A namespace package has no __init__.py. Without this, coverage skips a module that no test imports.
+include_namespace_packages = true
+fail_under = 88
 
 [tool.vulture]
 ignore_names = ["mock_process_thread"]
@@ -103,11 +120,13 @@ min_confidence = 100
 dev = [
     "pyright==1.1.414",
     "pytest==9.2.0",
+    "pytest-cov==7.1.0",
     "ruff==0.17.6",
     "vulture==2.11",
     "build==1.6.1",
     "twine==7.0.0",
 ]
+capture = ["torch>=2.1"]
 
 [tool.uv]
-default-groups = ["dev"]
+default-groups = ["dev", "capture"]
