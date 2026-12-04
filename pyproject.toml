@@ -97,6 +97,19 @@ reportMissingImports = false
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "--strict-markers"
+markers = [
+    "integration: tests that start real DataLoader worker processes or other child processes",
+]
+
+[tool.coverage.run]
+source = ["src/capture"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+# A namespace package has no __init__.py. Without this, coverage skips a module that no test imports.
+include_namespace_packages = true
+fail_under = 88
 
 [tool.vulture]
 ignore_names = ["mock_process_thread"]
@@ -107,6 +120,7 @@ min_confidence = 100
 dev = [
     "pyright==1.1.414",
     "pytest==9.2.0",
+    "pytest-cov==7.1.0",
     "ruff==0.17.6",
     "vulture==2.11",
     "build==1.6.1",
