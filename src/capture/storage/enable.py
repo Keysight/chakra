@@ -10,11 +10,12 @@ wrapper + worker tracking + per-batch sync). All are global once enabled.
 
 from __future__ import annotations
 
+import functools
 import os
 from pathlib import Path
 from typing import Callable
 
-from . import marks
+from . import marks, posix_fallback
 from ._emit import reset_global_metadata_flag
 from ._state import get_backend_hint, get_rank, get_target, set_trace_identity
 from .batch_sync import (
@@ -42,7 +43,7 @@ from .torch_save_patch import (
 
 _ENABLED = False
 # The uninstall functions of the hooks that this enable installed, in install order.
-_UNINSTALLERS: list[Callable[[], None]] = []
+_UNINSTALLERS: list[Callable[[], object]] = []
 
 
 def _scope_devs_for(path: str) -> list[int]:
@@ -167,8 +168,16 @@ def _install_all(unconditional: bool, dataset_root: str | None, checkpoint_root:
         _UNINSTALLERS.append(uninstall_torch_save_patch)
     if install_dcp_patch():
         _UNINSTALLERS.append(uninstall_dcp_patch)
+    posix_config = {
+        "unconditional": posix_fallback._UNCONDITIONAL,
+        "dataset_root": posix_fallback._DATASET_ROOT,
+        "checkpoint_root": posix_fallback._CHECKPOINT_ROOT,
+    }
     if install_posix_fallback(unconditional=unconditional, dataset_root=dataset_root, checkpoint_root=checkpoint_root):
         _UNINSTALLERS.append(uninstall_posix_fallback)
+    else:
+        # The hook was installed before. The call changed its configuration. Give it back later.
+        _UNINSTALLERS.append(functools.partial(install_posix_fallback, **posix_config))
     if install_dataloader_tracker():
         _UNINSTALLERS.append(uninstall_dataloader_tracker)
     if install_batch_sync():
