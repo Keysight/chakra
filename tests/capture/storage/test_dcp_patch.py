@@ -14,7 +14,9 @@ import sys
 import pytest
 import torch
 import torch.distributed.checkpoint as dcp
+from chakra.src.capture.storage import dcp_patch
 from chakra.src.capture.storage._patterns import parse
+from chakra.src.capture.storage._state import suppress_capture
 from chakra.src.capture.storage.enable import disable_storage_capture, enable_storage_capture
 
 
@@ -106,3 +108,56 @@ def test_checkpoint_id_ties_region_to_marker(saved):
     names, _ = saved
     ids = {f["checkpoint_id"] for f in _of_kind(names, "checkpoint", func="dcp.save")}
     assert len(ids) == 1, ids
+
+
+def test_the_target_directory_is_the_checkpoint_id():
+    assert dcp_patch._target_dir({"checkpoint_id": "/a/b"}) == "/a/b"
+
+
+def test_the_target_directory_is_the_path_of_the_storage_writer(tmp_path):
+    writer = dcp.FileSystemWriter(tmp_path)
+    assert dcp_patch._target_dir({"storage_writer": writer}) == os.fspath(tmp_path)
+
+
+def test_there_is_no_target_directory_without_a_checkpoint_id_or_a_writer_path():
+    assert dcp_patch._target_dir({}) is None
+    assert dcp_patch._target_dir({"storage_writer": object()}) is None
+
+
+def test_the_bytes_written_are_unknown_without_a_directory_or_when_it_is_missing(tmp_path):
+    assert dcp_patch._bytes_written(None, 0) == -1
+    assert dcp_patch._bytes_written(str(tmp_path / "missing"), 0) == -1
+
+
+def test_the_bytes_written_count_only_the_shards_of_this_rank_and_the_metadata_of_the_coordinator(tmp_path):
+    (tmp_path / "__0_0.distcp").write_bytes(b"a" * 10)
+    (tmp_path / "__1_0.distcp").write_bytes(b"b" * 20)
+    (tmp_path / "__0_0.other").write_bytes(b"c" * 40)
+    (tmp_path / ".metadata").write_bytes(b"d" * 5)
+    (tmp_path / "unrelated").write_bytes(b"e" * 80)
+    assert dcp_patch._bytes_written(str(tmp_path), 0) == 15
+    assert dcp_patch._bytes_written(str(tmp_path), 1) == 20
+
+
+def test_a_suppressed_dcp_save_writes_the_checkpoint_and_sends_nothing(captured, tmp_path):
+    checkpoint_dir = tmp_path / "checkpoint"
+    enable_storage_capture(checkpoint_root=checkpoint_dir.as_posix())
+    try:
+        with suppress_capture():
+            dcp.save({"w": torch.ones(8)}, checkpoint_id=checkpoint_dir.as_posix(), no_dist=True)
+    finally:
+        disable_storage_capture()
+    assert not [n for n in captured.names() if n.startswith("checkpoint|")]
+    assert (checkpoint_dir / ".metadata").exists()
+
+
+def test_install_twice_returns_false_and_uninstall_twice_restores_once():
+    original = dcp.save
+    assert dcp_patch.install_dcp_patch() is True
+    try:
+        assert dcp_patch.install_dcp_patch() is False
+        assert dcp.save is dcp_patch._patched_dcp_save
+    finally:
+        dcp_patch.uninstall_dcp_patch()
+    dcp_patch.uninstall_dcp_patch()
+    assert dcp.save is original

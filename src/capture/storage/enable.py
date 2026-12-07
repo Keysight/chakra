@@ -41,6 +41,8 @@ from .torch_save_patch import (
     uninstall_torch_save_patch,
 )
 
+# The root of the sysfs tree. A test points it at a temporary folder.
+_SYS_ROOT = Path("/sys")
 _ENABLED = False
 # The uninstall functions of the hooks that this enable installed, in install order.
 _UNINSTALLERS: list[Callable[[], object]] = []
@@ -78,7 +80,7 @@ def _collect_block_devs(major: int, minor: int, out: "set[tuple[int, int]]") -> 
     if (major, minor) in out:
         return
     out.add((major, minor))
-    base = Path(f"/sys/dev/block/{major}:{minor}")
+    base = _SYS_ROOT / "dev" / "block" / f"{major}:{minor}"
     try:
         parent = (base / ".." / "dev").resolve().read_text().strip()
         pmaj, pmin = (int(x) for x in parent.split(":"))
@@ -89,7 +91,7 @@ def _collect_block_devs(major: int, minor: int, out: "set[tuple[int, int]]") -> 
     if slaves.is_dir():
         for name in os.listdir(slaves):
             try:
-                dev = (Path("/sys/class/block") / name / "dev").read_text().strip()
+                dev = (_SYS_ROOT / "class" / "block" / name / "dev").read_text().strip()
                 smaj, smin = (int(x) for x in dev.split(":"))
             except (OSError, ValueError):
                 continue
