@@ -755,3 +755,134 @@ def test_merge_prefetch_uses_recipe_prefetch_factor(tmp_path):
         4: _consume(2),
         5: _consume(3),
     }
+
+
+@pytest.mark.parametrize(
+    ("value", "kind"),
+    [(True, "bool"), (5, "uint64"), (0, "uint64"), (-5, "int64"), (1.5, "double"), ("x", "string"), (None, "string")],
+)
+def test_the_attr_type_follows_the_python_type(value, kind):
+    assert trace_merge._infer_chakra_attr_type(value) == kind
+
+
+def _rewrite(path: Path, edit) -> None:
+    """Load the host JSON at ``path``, let ``edit`` change the document, and save it."""
+    doc = json.loads(path.read_text())
+    edit(doc)
+    path.write_text(json.dumps(doc))
+
+
+def _node(node_id: int, name: str, ctrl: int) -> dict:
+    return {"id": node_id, "name": name, "ctrl_deps": ctrl, "inputs": {}, "outputs": {}, "attrs": []}
+
+
+def test_merge_rejects_a_worker_marker_that_names_another_worker(tmp_path):
+    _empty_main(tmp_path / "host_rank0.json")
+    worker = tmp_path / "host_rank0_w0.json"
+    _worker_with_events(worker, n_events=0)
+    _rewrite(worker, lambda doc: doc["nodes"].append(_node(3, "batch|dl_kind=getitem|idx=0|worker_id=5|op_id=1", 2)))
+    with pytest.raises(ValueError, match="names worker_id=5 but was recorded by the process with worker_id=0"):
+        trace_merge.merge_per_rank(str(tmp_path), 0)
+
+
+def test_merge_rejects_a_main_trace_without_a_process_root(tmp_path):
+    _empty_main(tmp_path / "host_rank0.json")
+    _rewrite(tmp_path / "host_rank0.json", lambda doc: doc["nodes"].pop(0))
+    with pytest.raises(ValueError, match="has no process root"):
+        trace_merge.merge_per_rank(str(tmp_path), 0)
+
+
+def test_merge_ignores_a_file_that_only_looks_like_a_worker_file(tmp_path):
+    _empty_main(tmp_path / "host_rank0.json")
+    (tmp_path / "host_rank0_wstray.json").write_text("this is not json")
+    merged = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())
+    assert len(merged["nodes"]) == 2
+
+
+def test_merge_skips_a_worker_file_without_nodes(tmp_path):
+    _empty_main(tmp_path / "host_rank0.json")
+    _worker_with_events(tmp_path / "host_rank0_w0.json", n_events=0)
+    _rewrite(tmp_path / "host_rank0_w0.json", lambda doc: doc.update(nodes=[]))
+    _worker_with_events(tmp_path / "host_rank0_w1.json", n_events=1)
+    merged = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())
+    assert len(merged["nodes"]) == 2 + 3  # main, and the roots and the event of worker 1
+    assert [n["name"] for n in merged["nodes"] if n["name"].startswith("[chakra_capture|worker_proc|")] == [
+        "[chakra_capture|worker_proc|wid=1]"
+    ]
+
+
+def test_merge_keeps_a_negative_parent_of_a_worker_node_as_it_is(tmp_path):
+    _empty_main(tmp_path / "host_rank0.json")
+    worker = tmp_path / "host_rank0_w0.json"
+    _worker_with_events(worker, n_events=0)
+
+    def edit(doc):
+        doc["nodes"][1]["ctrl_deps"] = -1  # the thread root has no parent
+        doc["nodes"].append(_node(3, "aten::orphan", -1))
+
+    _rewrite(worker, edit)
+    merged = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())
+    by_name = {n["name"]: n for n in merged["nodes"]}
+    assert by_name["aten::orphan"]["ctrl_deps"] == -1
+    assert [n["ctrl_deps"] for n in merged["nodes"] if n["name"] == _THREAD_NAME][1:] == [-1]
+
+
+def test_merge_all_merges_only_the_ranks_that_have_a_main_file(tmp_path):
+    _empty_main(tmp_path / "host_rank0.json")
+    _empty_main(tmp_path / "host_rank2.json")
+    _worker_with_events(tmp_path / "host_rank1_w0.json")  # rank 1 has a worker file and no main file
+    paths = trace_merge.merge_all(str(tmp_path))
+    assert [Path(p).name for p in paths] == ["host_rank0_merged.json", "host_rank2_merged.json"]
+    assert not (tmp_path / "host_rank1_merged.json").exists()
+
+
+@pytest.mark.parametrize("which", ["main", "worker"])
+def test_merge_of_a_truncated_json_file_raises_a_decode_error(tmp_path, which):
+    # The error comes from json.loads as it is: it does not name the file today. The test does not require that.
+    _empty_main(tmp_path / "host_rank0.json")
+    _worker_with_events(tmp_path / "host_rank0_w0.json")
+    victim = tmp_path / ("host_rank0.json" if which == "main" else "host_rank0_w0.json")
+    victim.write_text(victim.read_text()[:60])
+    with pytest.raises(ValueError):  # json.JSONDecodeError is a ValueError
+        trace_merge.merge_per_rank(str(tmp_path), 0)
+
+
+def test_recipe_marker_without_a_recipe_field_gives_no_recipe():
+    nodes = [{"name": "batch|dl_kind=recipe|other=1"}, {"name": "aten::add"}]
+    assert trace_merge._recipe_from_nodes(nodes) is None
+
+
+def test_merge_times_only_the_complete_events_that_carry_a_record_function_id(tmp_path):
+    _timed_trace(tmp_path / "host_rank0.json", rf_id=10, pid=1)
+    # An extra host node has an rf_id that kineto has no event for.
+    _rewrite(tmp_path / "host_rank0.json", lambda doc: doc["nodes"].append(_node_with_rf_id(4, "aten::mm", 2, 99)))
+    (tmp_path / "device_rank0.json").write_text(
+        json.dumps(
+            {
+                "baseTimeNanoseconds": 5_000_000_000,
+                "traceEvents": [
+                    {"ph": "M", "name": "process_name", "args": {"Record function id": 10, "name": "x"}},
+                    {"ph": "X", "name": "no_args", "ts": 7, "dur": 7},
+                    {"ph": "X", "name": "no_id", "ts": 8, "dur": 8, "args": {}},
+                    {"ph": "X", "name": "aten::empty", "ts": 1000, "dur": 42, "args": {"Record function id": 10}},
+                ],
+            }
+        )
+    )
+    merged = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())
+    by_id = {n["id"]: n for n in merged["nodes"]}
+    assert (by_id[3]["ts"], by_id[3]["exclusive_dur"]) == (1000, 42)
+    assert "ts" not in by_id[4]
+    assert "exclusive_dur" not in by_id[4]
+
+
+def test_merge_pairs_a_consume_with_the_deepest_descendant_of_its_produce(tmp_path):
+    _main_with_sync(tmp_path / "host_rank0.json", epoch_sizes=[1])
+    worker = tmp_path / "host_rank0_w0.json"
+    _worker_with_sync(worker, wid=0, n_fetches=1, num_workers=1)
+    # Ids are 3 produce, 4 open, 5 close. Node 6 is a child of open, so it is a grandchild of the produce.
+    _rewrite(worker, lambda doc: doc["nodes"].append(_node(6, "storage_op|op=read", 4)))
+    merged = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())
+    by_name = {n["name"]: n for n in merged["nodes"]}
+    consume = by_name["batch|dl_kind=consume|seq=0"]
+    assert consume["inter_thread_dep"] == by_name["storage_op|op=read"]["id"]

@@ -236,3 +236,55 @@ def test_patched_worker_loop_no_op_when_no_profile(monkeypatch):
 
     dataloader_tracker._patched_worker_loop()
     assert len(disable_calls) == 0  # nothing armed -> nothing disabled
+
+
+def test_the_wrapped_iterator_is_its_own_iterator():
+    install_dataloader_tracker()
+    try:
+        iterator = iter(DataLoader(_Toy(), batch_size=4, num_workers=0))
+        assert iter(iterator) is iterator
+        assert [batch.flatten().tolist() for batch in iterator] == [[0, 1, 2, 3], [4, 5, 6, 7]]
+    finally:
+        uninstall_dataloader_tracker()
+
+
+def test_the_worker_loop_finishes_the_other_steps_when_stop_trace_and_export_fail(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from chakra.src.capture.storage import dataloader_tracker
+
+    fake_prof = MagicMock()
+    fake_prof.stop_trace.side_effect = RuntimeError("stop failed")
+    fake_prof.export_chrome_trace.side_effect = RuntimeError("export failed")
+    calls: list[str] = []
+    monkeypatch.setattr(dataloader_tracker, "_WORKER_PROFILE", fake_prof)
+    monkeypatch.setattr(dataloader_tracker, "_WORKER_DEVICE_PATH", "device.json")
+    monkeypatch.setattr(dataloader_tracker, "_ORIG_WORKER_LOOP", lambda *a, **_kw: "ret")
+    monkeypatch.setattr(dataloader_tracker, "_disable_execution_trace_observer", lambda: calls.append("disable"))
+    monkeypatch.setattr(dataloader_tracker, "_remove_execution_trace_observer", lambda: calls.append("remove"))
+
+    assert dataloader_tracker._patched_worker_loop() == "ret"
+
+    fake_prof.stop_trace.assert_called_once_with()
+    fake_prof.export_chrome_trace.assert_called_once_with("device.json")
+    assert calls == ["disable", "remove"]
+
+
+def test_the_worker_loop_removes_the_observer_when_disable_fails(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from chakra.src.capture.storage import dataloader_tracker
+
+    calls: list[str] = []
+
+    def _fail():
+        raise RuntimeError("disable failed")
+
+    monkeypatch.setattr(dataloader_tracker, "_WORKER_PROFILE", MagicMock())
+    monkeypatch.setattr(dataloader_tracker, "_WORKER_DEVICE_PATH", None)
+    monkeypatch.setattr(dataloader_tracker, "_ORIG_WORKER_LOOP", lambda *a, **_kw: "ret")
+    monkeypatch.setattr(dataloader_tracker, "_disable_execution_trace_observer", _fail)
+    monkeypatch.setattr(dataloader_tracker, "_remove_execution_trace_observer", lambda: calls.append("remove"))
+
+    assert dataloader_tracker._patched_worker_loop() == "ret"
+    assert calls == ["remove"]

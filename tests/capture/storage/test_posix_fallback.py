@@ -5,11 +5,12 @@ import io
 import os as _os
 import subprocess
 import sys
+from typing import Any
 
 import pytest
-from chakra.src.capture.storage import marks
+from chakra.src.capture.storage import marks, posix_fallback
 from chakra.src.capture.storage._patterns import parse
-from chakra.src.capture.storage._state import set_dataset_idx
+from chakra.src.capture.storage._state import set_dataset_idx, suppress_capture
 from chakra.src.capture.storage.posix_fallback import (
     _mode_flags,
     install_posix_fallback,
@@ -598,6 +599,218 @@ def test_install_that_fails_half_way_patches_nothing(monkeypatch):
     with pytest.raises(AttributeError):
         install_posix_fallback()
     assert (builtins.open, io.open, _os.open, _os.fsync) == originals
+
+
+@pytest.fixture
+def installed_in_dataset():
+    """Install the hook and set a dataset index, so that every open returns a traced file."""
+    install_posix_fallback()
+    set_dataset_idx(1)
+    try:
+        yield
+    finally:
+        set_dataset_idx(None)
+        uninstall_posix_fallback()
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_a_traced_file_that_is_used_while_capture_is_suppressed_sends_nothing(
+    monkeypatch, tmp_path, capture_record_function
+):
+    p = tmp_path / "s.bin"
+    p.write_bytes(b"0123456789abcdef")
+    captured = capture_record_function(monkeypatch)
+    with open(p, "r+b") as fh:
+        before = len(captured)
+        with suppress_capture():
+            assert fh.read(2) == b"01"
+            assert fh.read1(2) == b"23"
+            buf = bytearray(2)
+            assert fh.readinto(buf) == 2
+            assert bytes(buf) == b"45"
+            assert fh.write(b"ZZ") == 2
+            fh.close()
+        assert len(captured) == before
+    assert fh.closed
+    assert p.read_bytes() == b"012345ZZ89abcdef"
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_a_text_traced_file_iterates_over_its_lines(tmp_path):
+    p = tmp_path / "lines.txt"
+    p.write_text("a\nb\nc\n")
+    with open(p) as fh:
+        assert list(fh) == ["a\n", "b\n", "c\n"]
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_a_suppressed_open_returns_the_plain_file_and_sends_nothing(monkeypatch, tmp_path, capture_record_function):
+    p = tmp_path / "s.txt"
+    p.write_text("hello")
+    captured = capture_record_function(monkeypatch)
+    with suppress_capture(), open(p) as fh:
+        assert not isinstance(fh, posix_fallback._TracedFile)
+        assert fh.read() == "hello"
+    assert captured == []
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_a_suppressed_os_open_and_fd_calls_send_nothing(monkeypatch, tmp_path, capture_record_function):
+    p = tmp_path / "fd.bin"
+    p.write_bytes(b"0123456789")
+    captured = capture_record_function(monkeypatch)
+    with suppress_capture():
+        fd = _os.open(str(p), _os.O_RDWR)
+        try:
+            assert _os.pread(fd, 3, 2) == b"234"
+            assert _os.pwrite(fd, b"ZZ", 0) == 2
+            _os.fsync(fd)
+        finally:
+            _os.close(fd)
+    assert captured == []
+    assert p.read_bytes() == b"ZZ23456789"
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_an_open_with_a_bad_mode_raises_and_sends_the_open_without_flags(
+    monkeypatch, tmp_path, capture_record_function
+):
+    # This records the current behaviour: a span is sent for an open that fails in mode parsing. Not a requirement.
+    p = tmp_path / "m.txt"
+    p.write_text("x")
+    captured = capture_record_function(monkeypatch)
+    with pytest.raises(ValueError), open(p, "rw"):
+        pass
+    opens = _op_fields(captured, "open")
+    assert len(opens) == 1
+    assert "flags" not in opens[0]
+    assert opens[0]["idx"] == "1"
+
+
+def test_the_path_of_a_closed_fd_is_none(tmp_path):
+    # macOS has no /proc, and Linux has no link for a closed fd. Both raise OSError.
+    fd = _os.open(str(tmp_path / "c.txt"), _os.O_WRONLY | _os.O_CREAT)
+    _os.close(fd)
+    assert posix_fallback._fd_path(fd) is None
+
+
+def test_an_fd_call_without_a_dataset_index_sends_no_idx_in_unconditional_mode(
+    monkeypatch, tmp_path, capture_record_function
+):
+    p = tmp_path / "u.bin"
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(unconditional=True)
+    try:
+        fd = _os.open(str(p), _os.O_WRONLY | _os.O_CREAT)
+        _os.write(fd, b"x")
+        _os.fsync(fd)
+        _os.close(fd)
+    finally:
+        uninstall_posix_fallback()
+    syncs = _op_fields(captured, "fsync")
+    assert len(syncs) == 1
+    assert "idx" not in syncs[0]
+
+
+def test_os_fdatasync_is_patched_and_given_back_where_it_exists(monkeypatch, tmp_path, capture_record_function):
+    # macOS has no os.fdatasync. A fake that is set before the install stands in for it.
+    synced: list[int] = []
+    os_module: Any = _os  # os has no fdatasync attribute on macOS, so the type checker must not see one
+    monkeypatch.setattr(os_module, "fdatasync", synced.append, raising=False)
+    monkeypatch.setattr(posix_fallback, "_ORIG_OS_FDATASYNC", None)
+    captured = capture_record_function(monkeypatch)
+    fake = os_module.fdatasync
+    install_posix_fallback(unconditional=True)
+    try:
+        assert os_module.fdatasync is not fake
+        fd = _os.open(str(tmp_path / "d.bin"), _os.O_WRONLY | _os.O_CREAT)
+        try:
+            os_module.fdatasync(fd)
+            with suppress_capture():
+                os_module.fdatasync(fd)
+        finally:
+            _os.close(fd)
+    finally:
+        uninstall_posix_fallback()
+    assert synced == [fd, fd]
+    assert os_module.fdatasync is fake
+    syncs = _op_fields(captured, "fdatasync")
+    assert len(syncs) == 1
+    assert syncs[0]["func"] == "os.fdatasync"
+    assert syncs[0]["fd"] == str(fd)
+
+
+def test_install_and_uninstall_work_on_a_platform_without_fdatasync(monkeypatch):
+    monkeypatch.delattr(_os, "fdatasync", raising=False)
+    monkeypatch.setattr(posix_fallback, "_ORIG_OS_FDATASYNC", None)
+    install_posix_fallback()
+    try:
+        assert not hasattr(_os, "fdatasync")
+    finally:
+        uninstall_posix_fallback()
+    assert not hasattr(_os, "fdatasync")
+
+
+def test_the_inode_scope_skips_a_file_that_is_not_a_path(monkeypatch, tmp_path):
+    fd = _os.open(str(tmp_path / "n.bin"), _os.O_WRONLY | _os.O_CREAT)  # opened before the install: not seeded
+    calls = _record_scope_inode_calls(monkeypatch)
+    install_posix_fallback(dataset_root=str(tmp_path))
+    try:
+        posix_fallback._maybe_scope_inode(fd, fd)
+    finally:
+        uninstall_posix_fallback()
+        _os.close(fd)
+    assert calls == []
+
+
+@pytest.mark.parametrize("fd_obj", [object(), -1], ids=["no fileno", "bad fd"])
+def test_the_inode_scope_ignores_a_failure_to_read_the_inode(monkeypatch, tmp_path, fd_obj):
+    calls = _record_scope_inode_calls(monkeypatch)
+    install_posix_fallback(dataset_root=str(tmp_path))
+    try:
+        posix_fallback._maybe_scope_inode(str(tmp_path / "x.bin"), fd_obj)
+    finally:
+        uninstall_posix_fallback()
+    assert calls == []
+
+
+def test_a_path_is_in_no_root_when_no_root_is_set(tmp_path):
+    assert posix_fallback._in_scoped_root(str(tmp_path)) is False
+
+
+def test_a_path_is_in_no_root_when_it_cannot_be_read_as_a_path(tmp_path):
+    class _BadPath:
+        def __fspath__(self):
+            raise RuntimeError("no path")
+
+    install_posix_fallback(dataset_root=str(tmp_path))
+    try:
+        assert posix_fallback._in_scoped_root(_BadPath()) is False
+        assert posix_fallback._in_scoped_root(3) is False
+        assert posix_fallback._in_scoped_root(str(tmp_path / "in.bin")) is True
+        assert posix_fallback._in_scoped_root(str(tmp_path) + "-other/in.bin") is False
+    finally:
+        uninstall_posix_fallback()
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_an_attribute_that_is_set_on_a_traced_file_is_set_on_the_inner_file(tmp_path):
+    p = tmp_path / "attr.bin"
+    p.write_bytes(b"x")
+    with open(p, "rb") as handle:
+        fh: Any = handle  # the proxy has attributes that the type of open() does not know
+        fh.custom = 5
+        assert fh._inner.custom == 5
+        assert fh.custom == 5
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_a_hooked_open_works_with_no_profiler_active(tmp_path):
+    p = tmp_path / "plain.bin"
+    with open(p, "wb") as fh:
+        assert fh.write(b"abc") == 3
+    with open(p, "rb") as fh:
+        assert fh.read() == b"abc"
 
 
 @pytest.mark.integration

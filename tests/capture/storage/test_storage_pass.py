@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from chakra.schema.protobuf.et_def_pb2 import (
     COMP_NODE,
     DATA_OP_CHECKPOINT,
@@ -507,6 +508,53 @@ def test_negative_size_bytes_is_an_attribute_and_not_a_typed_field():
     assert m[1].type == STORAGE_NODE
     assert m[1].storage.fs.size_bytes == 0
     assert _attrs(m[1])["size_bytes"] == -1
+
+
+@pytest.mark.parametrize("name", ["batch|dl_kind", "storage_op|storage_level=fs|broken", "checkpoint|uri=a|"])
+def test_a_name_with_a_field_that_has_no_equal_sign_is_left_alone(name):
+    m = _map(_node(1, name))
+    apply_storage_pass(m)
+    assert m[1].type == COMP_NODE
+    assert m[1].name == name
+    assert not m[1].HasField("storage")
+
+
+def test_true_and_false_in_a_name_become_bool_attributes():
+    m = _map(_node(1, "storage_op|storage_level=fs|fs_op=fsync|sync=True|datasync=False"))
+    apply_storage_pass(m)
+    assert _attrs(m[1])["sync"] is True
+    assert _attrs(m[1])["datasync"] is False
+
+
+def test_a_typed_number_that_is_not_a_number_stays_an_attribute_and_not_a_typed_field():
+    m = _map(_node(1, "storage_op|storage_level=fs|fs_op=pread|pathname=file:///x|offset=abc|size_bytes=10"))
+    apply_storage_pass(m)
+    assert m[1].storage.fs.offset == 0
+    assert m[1].storage.fs.size_bytes == 10
+    assert _attrs(m[1])["offset"] == "abc"
+
+
+def test_block_numbers_from_the_attributes_are_typed():
+    n = _node(
+        9,
+        "BPF_BLOCK_IO|dev=259:0",
+        storage_level="block",
+        block_op="write",
+        block_event="queue",
+        lba=2048,
+        nr_sectors=8,
+        req_op_flags=3,
+    )
+    apply_storage_pass({9: n})
+    assert (n.storage.block.lba, n.storage.block.nr_sectors, n.storage.block.req_op_flags) == (2048, 8, 3)
+
+
+def test_an_attribute_without_a_value_is_skipped_when_the_pass_reads_the_attributes():
+    n = _node(9, "kernel_tracer", storage_level="fs", fs_op="read")
+    n.attr.add().name = "empty"
+    apply_storage_pass({9: n})
+    assert n.type == STORAGE_NODE
+    assert n.storage.fs.op == FsOp.FS_OP_READ
 
 
 # ---- the schema slots that the pass writes ----------------------------------

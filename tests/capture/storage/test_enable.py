@@ -179,35 +179,12 @@ def test_no_global_metadata_region_when_no_hint(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("failing_step", ["makedirs", "install_batch_sync"])
-def test_enable_that_fails_leaves_nothing_patched(monkeypatch, tmp_path, failing_step):
-    import builtins
-    import io
+def test_enable_that_fails_leaves_nothing_patched(monkeypatch, tmp_path, failing_step, patched_symbols):
     import os
 
     import chakra.src.capture.storage.enable as e
-    import torch
-    import torch.distributed.checkpoint as dcp
-    from torch.utils.data import DataLoader
-    from torch.utils.data._utils import fetch, worker
 
-    def patched():
-        return (
-            builtins.open,
-            io.open,
-            os.open,
-            os.fsync,
-            os.pread,
-            os.pwrite,
-            torch.save,
-            torch.load,
-            dcp.save,
-            DataLoader.__iter__,
-            worker._worker_loop,
-            fetch._MapDatasetFetcher.fetch,
-            fetch._IterableDatasetFetcher.fetch,
-        )
-
-    before = patched()
+    before = patched_symbols()
 
     def _fail(*args, **kwargs):
         raise OSError("no such device")
@@ -219,12 +196,66 @@ def test_enable_that_fails_leaves_nothing_patched(monkeypatch, tmp_path, failing
     try:
         with pytest.raises(OSError, match="no such device"):
             e.enable_storage_capture(checkpoint_root=str(tmp_path / "ckpt"))
-        assert patched() == before
+        assert patched_symbols() == before
         assert e._ENABLED is False
     finally:
         # Keep a failure here from leaving patches for the tests that follow.
         e._uninstall_all()
         monkeypatch.setattr(e, "_ENABLED", False)
+
+
+def test_disable_restores_every_patched_symbol(patched_symbols):
+    before = patched_symbols()
+    enable_storage_capture()
+    try:
+        assert patched_symbols() != before
+    finally:
+        disable_storage_capture()
+    assert patched_symbols() == before
+
+
+def test_hooked_calls_return_the_right_result_when_no_profiler_is_active(tmp_path):
+    import torch
+
+    enable_storage_capture(unconditional=True)
+    try:
+        text = tmp_path / "a.txt"
+        with open(text, "w") as fh:
+            assert fh.write("hello") == 5
+        with open(text) as fh:
+            assert fh.read() == "hello"
+        torch.save({"x": torch.arange(3)}, tmp_path / "a.pt")
+        assert torch.load(tmp_path / "a.pt", weights_only=False)["x"].tolist() == [0, 1, 2]
+    finally:
+        disable_storage_capture()
+
+
+def test_enable_twice_then_one_disable_restores_every_patched_symbol(patched_symbols):
+    before = patched_symbols()
+    enable_storage_capture()
+    enable_storage_capture()
+    try:
+        disable_storage_capture()
+        assert patched_symbols() == before
+    finally:
+        disable_storage_capture()
+
+
+@pytest.mark.parametrize("hook", ["torch_save_patch", "dcp_patch", "dataloader_tracker", "batch_sync"])
+def test_disable_keeps_a_hook_that_was_installed_before_the_enable(hook, patched_symbols):
+    import importlib
+
+    module = importlib.import_module(f"chakra.src.capture.storage.{hook}")
+    install = getattr(module, "install" if hook == "batch_sync" else f"install_{hook}")
+    uninstall = getattr(module, "uninstall" if hook == "batch_sync" else f"uninstall_{hook}")
+    assert install() is True
+    try:
+        with_hook = patched_symbols()
+        enable_storage_capture()
+        disable_storage_capture()
+        assert patched_symbols() == with_hook
+    finally:
+        uninstall()
 
 
 def test_enable_then_disable_idempotent(monkeypatch):
@@ -381,3 +412,129 @@ def test_enable_gives_back_the_config_of_a_posix_hook_installed_before(monkeypat
         e._uninstall_all()
         posix.uninstall_posix_fallback()
         monkeypatch.setattr(e, "_ENABLED", False)
+
+
+def _fake_sys(root):
+    """Build a fake sysfs under ``root``.
+
+    sda is a disk (8:0) with the partition sda1 (8:1). sdb is a disk (8:16) with the partition sdb1 (8:17).
+    dm-0 (253:0) is stacked on sda1 and sdb1. It also lists three slaves that must be skipped or seen twice.
+    """
+    devices = root / "devices"
+
+    def device(path, dev):
+        (devices / path).mkdir(parents=True, exist_ok=True)
+        if dev is not None:
+            (devices / path / "dev").write_text(dev + "\n")
+
+    device("sda", "8:0")
+    device("sda/sda1", "8:1")
+    device("sdb", "8:16")
+    device("sdb/sdb1", "8:17")
+    device("virtual/dm-0", "253:0")
+    (root / "dev" / "block").mkdir(parents=True)
+    (root / "class" / "block").mkdir(parents=True)
+    for dev, path, name in [
+        ("8:0", "sda", "sda"),
+        ("8:1", "sda/sda1", "sda1"),
+        ("8:16", "sdb", "sdb"),
+        ("8:17", "sdb/sdb1", "sdb1"),
+        ("253:0", "virtual/dm-0", "dm-0"),
+    ]:
+        (root / "dev" / "block" / dev).symlink_to(devices / path)
+        (root / "class" / "block" / name).symlink_to(devices / path)
+    slaves = devices / "virtual" / "dm-0" / "slaves"
+    slaves.mkdir()
+    for name in ("sda1", "sdb1"):
+        (slaves / name).symlink_to(devices / "sda")  # only the name matters: it is read in class/block
+    return slaves
+
+
+@pytest.fixture
+def sys_root(monkeypatch, tmp_path):
+    import chakra.src.capture.storage.enable as e
+
+    root = tmp_path / "sys"
+    root.mkdir()
+    monkeypatch.setattr(e, "_SYS_ROOT", root)
+    return root
+
+
+def _devs(major, minor):
+    import chakra.src.capture.storage.enable as e
+
+    out: set[tuple[int, int]] = set()
+    e._collect_block_devs(major, minor, out)
+    return out
+
+
+def test_a_partition_brings_its_parent_disk(sys_root):
+    _fake_sys(sys_root)
+    assert _devs(8, 1) == {(8, 1), (8, 0)}
+
+
+def test_a_whole_disk_has_no_parent(sys_root):
+    _fake_sys(sys_root)
+    assert _devs(8, 0) == {(8, 0)}
+
+
+def test_a_stacked_device_brings_its_members_and_their_parent_disks(sys_root):
+    _fake_sys(sys_root)
+    assert _devs(253, 0) == {(253, 0), (8, 1), (8, 0), (8, 17), (8, 16)}
+
+
+def test_a_member_without_a_dev_file_or_with_a_bad_one_is_skipped(sys_root):
+    slaves = _fake_sys(sys_root)
+    (slaves / "ghost").mkdir()
+    (slaves / "garbled").mkdir()
+    (sys_root / "class" / "block" / "garbled").mkdir()
+    (sys_root / "class" / "block" / "garbled" / "dev").write_text("not-a-device\n")
+    assert _devs(253, 0) == {(253, 0), (8, 1), (8, 0), (8, 17), (8, 16)}
+
+
+def test_a_parent_dev_file_that_is_garbled_is_ignored(sys_root):
+    _fake_sys(sys_root)
+    (sys_root / "devices" / "sda" / "dev").write_text("garbled\n")
+    assert _devs(8, 1) == {(8, 1)}
+
+
+def test_a_device_that_is_its_own_member_is_visited_once(sys_root):
+    slaves = _fake_sys(sys_root)
+    (slaves / "dm-0").mkdir()  # class/block/dm-0/dev says 253:0: the device lists itself
+    assert _devs(253, 0) == {(253, 0), (8, 1), (8, 0), (8, 17), (8, 16)}
+
+
+def test_a_device_that_is_already_in_the_set_is_not_read_again(sys_root):
+    # The tree has a parent disk 8:0 for 8:1. A read would add it, so the set stays as given only if nothing is read.
+    import chakra.src.capture.storage.enable as e
+
+    _fake_sys(sys_root)
+    out = {(8, 1)}
+    e._collect_block_devs(8, 1, out)
+    assert out == {(8, 1)}
+
+
+def test_scope_devs_of_a_path_that_does_not_exist_is_empty(tmp_path):
+    from chakra.src.capture.storage.enable import _scope_devs_for
+
+    assert _scope_devs_for(str(tmp_path / "missing")) == []
+
+
+def test_scope_devs_are_encoded_as_major_shifted_by_20_plus_minor(sys_root, monkeypatch, tmp_path):
+    import os
+    from types import SimpleNamespace
+
+    import chakra.src.capture.storage.enable as e
+
+    class _OsWithFakeStat:
+        """The os module, except that stat says the path is on device 8:1."""
+
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def stat(self, path):
+            return SimpleNamespace(st_dev=os.makedev(8, 1))
+
+    _fake_sys(sys_root)
+    monkeypatch.setattr(e, "os", _OsWithFakeStat())
+    assert e._scope_devs_for(str(tmp_path)) == [(8 << 20) | 0, (8 << 20) | 1]

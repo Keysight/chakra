@@ -77,3 +77,43 @@ def _capture_record_function(monkeypatch) -> CapturedNames:
 def capture_record_function():
     """Return the function that stands in for ``torch.profiler.record_function``: call it with ``monkeypatch``."""
     return _capture_record_function
+
+
+def _patched_symbols() -> dict[str, object]:
+    """Return every symbol that the capture patches, by name. ``os.fdatasync`` is there only where it exists."""
+    import builtins
+    import io
+    import os
+
+    import torch
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint import state_dict_saver
+    from torch.utils.data import DataLoader
+    from torch.utils.data._utils import fetch, worker
+
+    symbols = {
+        "builtins.open": builtins.open,
+        "io.open": io.open,
+        "os.open": os.open,
+        "os.fsync": os.fsync,
+        "os.pread": os.pread,
+        "os.pwrite": os.pwrite,
+        "torch.save": torch.save,
+        "torch.load": torch.load,
+        "dcp.save": dcp.save,
+        "state_dict_saver.save": state_dict_saver.save,
+        "DataLoader.__iter__": DataLoader.__iter__,
+        "worker._worker_loop": worker._worker_loop,
+        "_MapDatasetFetcher.fetch": fetch._MapDatasetFetcher.fetch,
+        "_IterableDatasetFetcher.fetch": fetch._IterableDatasetFetcher.fetch,
+    }
+    fdatasync = getattr(os, "fdatasync", None)
+    if fdatasync is not None:
+        symbols["os.fdatasync"] = fdatasync
+    return symbols
+
+
+@pytest.fixture
+def patched_symbols():
+    """Return the function that reads every patched symbol: call it before and after, then compare."""
+    return _patched_symbols
