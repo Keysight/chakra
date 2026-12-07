@@ -51,7 +51,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ._patterns import name_worker_id
+from ._patterns import decode_value, name_worker_id
 from .checkpoint_total import fold_checkpoint_totals
 from .fs_op_result import fold_fs_op_results
 
@@ -306,7 +306,7 @@ def _recipe_from_nodes(nodes: list[dict]) -> dict | None:
         for part in name.split("|")[1:]:
             key, _, value = part.partition("=")
             if key == "recipe_b64":
-                return json.loads(base64.b64decode(value).decode())
+                return json.loads(base64.b64decode(decode_value(value)).decode())
     return None
 
 
@@ -492,7 +492,7 @@ def _pair_batch_sync_edges(  # noqa: C901 (copied as is: several pairing rules)
         nm = n["name"]
         if not nm.startswith("batch|"):
             continue
-        fields = dict(part.split("=", 1) for part in nm.split("|")[1:])
+        fields = {k: decode_value(v) for k, v in (part.split("=", 1) for part in nm.split("|")[1:])}
         dl_kind = fields.get("dl_kind")
         if dl_kind == "consume":
             consume_by_seq[int(fields["seq"])] = n

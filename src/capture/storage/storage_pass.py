@@ -120,7 +120,8 @@ def _parse(name: str) -> tuple[str, dict[str, str]] | None:
         if "=" not in part:
             return None
         k, _, v = part.partition("=")
-        fields[k] = v
+        # Undo the escape of _patterns.encode: '%7C' is '|', then '%25' is '%'.
+        fields[k] = v.replace("%7C", "|").replace("%25", "%")
     return head, fields
 
 

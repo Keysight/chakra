@@ -26,6 +26,7 @@ from chakra.schema.protobuf.storage_pb2 import (
     FsOp,
     PageOp,
 )
+from chakra.src.capture.storage._patterns import encode
 from chakra.src.capture.storage.storage_pass import (
     STORAGE_SCHEMA_VERSION,
     StoragePass,
@@ -614,3 +615,12 @@ def test_converter_does_not_fail_on_an_unknown_size(make_trace_data, make_node, 
     _, nodes = _convert(data, tmp_path, "unknown_size.et", passes=[StoragePass()])
     assert nodes[4].type == STORAGE_NODE
     assert [a.int64_val for a in nodes[4].attr if a.name == "size_bytes"] == [-1]
+
+
+def test_a_path_with_a_pipe_and_a_percent_reaches_the_node_as_the_real_path():
+    path = "/tmp/a|b%7Cc%25d.bin"
+    name = encode("storage_op", storage_level="fs", fs_op="read", pathname=f"file://{path}")
+    m = _map(_node(50, name))
+    apply_storage_pass(m)
+    assert _attrs(m[50])["pathname"] == f"file://{path}"
+    assert m[50].storage.fs.pathname == f"file://{path}"
