@@ -142,6 +142,16 @@ def enable_storage_capture(
     _TARGET = target
     if _ENABLED:
         return
+    try:
+        _install_all(unconditional, dataset_root, checkpoint_root)
+    except BaseException:
+        # A step that fails leaves nothing patched.
+        _uninstall_all()
+        raise
+    _ENABLED = True
+
+
+def _install_all(unconditional: bool, dataset_root: str | None, checkpoint_root: str | None) -> None:
     install_torch_save_patch()
     install_dcp_patch()
     install_posix_fallback(unconditional=unconditional, dataset_root=dataset_root, checkpoint_root=checkpoint_root)
@@ -161,7 +171,14 @@ def enable_storage_capture(
             marks.scope("dev", dev=dev)
     install_dataloader_tracker()
     install_batch_sync()
-    _ENABLED = True
+
+
+def _uninstall_all() -> None:
+    uninstall_batch_sync()
+    uninstall_dataloader_tracker()
+    uninstall_posix_fallback()
+    uninstall_dcp_patch()
+    uninstall_torch_save_patch()
 
 
 def disable_storage_capture() -> None:
@@ -169,11 +186,7 @@ def disable_storage_capture() -> None:
     global _ENABLED
     if not _ENABLED:
         return
-    uninstall_batch_sync()
-    uninstall_dataloader_tracker()
-    uninstall_posix_fallback()
-    uninstall_dcp_patch()
-    uninstall_torch_save_patch()
+    _uninstall_all()
     _ENABLED = False
 
 
