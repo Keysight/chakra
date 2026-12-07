@@ -49,6 +49,21 @@ def test_open_inside_dataset_emits_storage_op(monkeypatch, tmp_path, capture_rec
     assert not any("dataset_idx=" in n for n in captured), captured
 
 
+def test_open_of_a_path_with_a_pipe_does_not_raise(monkeypatch, tmp_path, capture_record_function):
+    p = tmp_path / "a|b.txt"
+    p.write_text("hello")
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback()
+    set_dataset_idx(0)
+    try:
+        with open(p, "rb") as fh:
+            assert fh.read() == b"hello"
+    finally:
+        set_dataset_idx(None)
+        uninstall_posix_fallback()
+    assert any(f"pathname=file://{tmp_path}/a%7Cb.txt|" in n for n in captured), captured
+
+
 def test_open_with_string_path_resolves_uri(monkeypatch, tmp_path, capture_record_function):
     p = tmp_path / "g.txt"
     p.write_text("y")

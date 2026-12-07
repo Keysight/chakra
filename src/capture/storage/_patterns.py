@@ -4,7 +4,8 @@
 Encoding and parsing for record_function name strings the overlay emits.
 
 Format: <kind>|<key>=<val>|<key>=<val>...
-Values may not contain the '|' separator. Keys must be ASCII identifiers.
+A '|' in a value is written as '%7C'. A reader does not change it back.
+Keys must be ASCII identifiers.
 """
 
 from __future__ import annotations
@@ -26,22 +27,22 @@ def encode(kind: str, **fields: Any) -> str:
     Args:
         kind: One of KIND_STORAGE, KIND_CHECKPOINT, or KIND_GLOBAL_METADATA.
         **fields: Key-value pairs to encode. Values are converted to strings.
-                  Neither keys nor values may contain the '|' separator.
+                  A '|' in a value is written as '%7C', because a path can contain it.
+                  A key must not be empty and must not contain '|' or '='.
 
     Returns:
         Encoded string of form: kind|key=val|key=val...
 
     Raises:
-        ValueError: If kind is unknown or if any key/value contains '|'.
+        ValueError: If kind is unknown, or if a key is empty or contains '|' or '='.
     """
     if kind not in _KNOWN_KINDS:
         raise ValueError(f"unknown overlay kind: {kind!r}")
     parts = [kind]
     for k, v in fields.items():
-        s = str(v)
-        if "|" in s or "|" in k:
-            raise ValueError(f"value for {k!r} contains forbidden '|': {s!r}")
-        parts.append(f"{k}={s}")
+        if not k or "|" in k or "=" in k:
+            raise ValueError(f"field name {k!r} is empty or contains '|' or '='")
+        parts.append(f"{k}={str(v).replace('|', '%7C')}")
     return "|".join(parts)
 
 

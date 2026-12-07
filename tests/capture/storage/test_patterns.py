@@ -24,10 +24,17 @@ def test_parse_returns_none_for_non_overlay_string():
     assert parse("ProfilerStep#3") is None
 
 
-def test_parse_handles_pipe_in_value():
-    # values may not contain '|'; encoder must reject
+def test_encode_escapes_a_pipe_in_a_value():
+    # A file name can contain '|'. The value must stay one field.
+    name = encode("storage_op", op="read", uri="weird|pipe")
+    assert name == "storage_op|op=read|uri=weird%7Cpipe"
+    assert parse(name) == ("storage_op", {"op": "read", "uri": "weird%7Cpipe"})
+
+
+@pytest.mark.parametrize("key", ["", "a=b", "a|b"])
+def test_encode_rejects_a_key_that_parse_reads_back_differently(key):
     with pytest.raises(ValueError):
-        encode("storage_op", op="read", uri="weird|pipe")
+        encode("storage_op", **{key: 1})
 
 
 def test_known_kinds():
