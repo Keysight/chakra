@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 import pytest
+from chakra.src.capture.storage import marks
 from chakra.src.capture.storage.enable import disable_storage_capture, enable_storage_capture
 
 
@@ -232,7 +233,7 @@ def test_enable_then_disable_idempotent(monkeypatch):
     uninstall_called = []
     monkeypatch.setattr(
         "chakra.src.capture.storage.enable.install_torch_save_patch",
-        lambda: install_called.append(True),
+        lambda: install_called.append(True) or True,  # the install returns True: this call installed the hook
     )
     monkeypatch.setattr(
         "chakra.src.capture.storage.enable.uninstall_torch_save_patch",
@@ -258,3 +259,101 @@ def test_import_alone_subscribes_no_listener():
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def _fail(*args, **kwargs):
+    raise OSError("no such device")
+
+
+def test_rollback_keeps_a_hook_that_the_workload_installed_before(monkeypatch):
+    import builtins
+
+    import chakra.src.capture.storage.enable as e
+    import torch
+    from chakra.src.capture.storage.posix_fallback import install_posix_fallback, uninstall_posix_fallback
+
+    orig_save = torch.save
+    install_posix_fallback()
+    patched_open = builtins.open
+    monkeypatch.setattr(e, "install_batch_sync", _fail)
+    try:
+        with pytest.raises(OSError, match="no such device"):
+            e.enable_storage_capture()
+        assert builtins.open is patched_open
+        assert torch.save is orig_save
+    finally:
+        e._uninstall_all()
+        uninstall_posix_fallback()
+        monkeypatch.setattr(e, "_ENABLED", False)
+
+
+def test_disable_keeps_a_hook_that_the_workload_installed_before():
+    import builtins
+    import os
+
+    import torch
+    from chakra.src.capture.storage.posix_fallback import install_posix_fallback, uninstall_posix_fallback
+
+    orig_os_open, orig_save = os.open, torch.save
+    install_posix_fallback()
+    patched_open = builtins.open
+    try:
+        enable_storage_capture()
+        disable_storage_capture()
+        assert builtins.open is patched_open
+        assert os.open is not orig_os_open
+        assert torch.save is orig_save
+    finally:
+        uninstall_posix_fallback()
+        disable_storage_capture()
+
+
+class _ScopeRecorder(marks.Listener):
+    def __init__(self):
+        self.scopes: list[tuple[str, dict]] = []
+
+    def on_scope(self, kind, fields):
+        self.scopes.append((kind, fields))
+
+
+def test_a_failed_enable_sends_no_scope_mark(monkeypatch, tmp_path):
+    import chakra.src.capture.storage.enable as e
+
+    recorder = _ScopeRecorder()
+    monkeypatch.setattr(e, "install_batch_sync", _fail)
+    marks.subscribe(recorder)
+    try:
+        with pytest.raises(OSError, match="no such device"):
+            e.enable_storage_capture(dataset_root=str(tmp_path))
+    finally:
+        marks.unsubscribe(recorder)
+        e._uninstall_all()
+        monkeypatch.setattr(e, "_ENABLED", False)
+    assert recorder.scopes == []
+
+
+def test_enable_sends_the_rank_scope_mark_first(tmp_path):
+    recorder = _ScopeRecorder()
+    marks.subscribe(recorder)
+    try:
+        enable_storage_capture(dataset_root=str(tmp_path))
+    finally:
+        marks.unsubscribe(recorder)
+        disable_storage_capture()
+    assert recorder.scopes[0][0] == "rank"
+    assert all(kind == "dev" for kind, _ in recorder.scopes[1:])
+
+
+def test_a_failed_enable_keeps_the_backend_hint_and_target_of_before(monkeypatch):
+    import chakra.src.capture.storage.enable as e
+
+    enable_storage_capture(backend_hint="local", target="a")
+    disable_storage_capture()
+    monkeypatch.setattr(e, "install_batch_sync", _fail)
+    try:
+        with pytest.raises(OSError, match="no such device"):
+            e.enable_storage_capture(backend_hint="other", target="b")
+        assert (e.current_backend_hint(), e.current_target()) == ("local", "a")
+    finally:
+        e._uninstall_all()
+        monkeypatch.setattr(e, "_ENABLED", False)

@@ -459,7 +459,13 @@ def _patched_os_pwrite(fd, data, offset):
 
 def install_posix_fallback(
     *, unconditional: bool = False, dataset_root: str | None = None, checkpoint_root: str | None = None
-) -> None:
+) -> bool:
+    """
+    Patch the open and fd calls.
+
+    Return True when this call installed the patch, False when it was installed before.
+    A repeat call still updates `unconditional` and the roots.
+    """
     global _ORIG_OPEN, _ORIG_IO_OPEN, _ORIG_OS_OPEN, _INSTALLED, _UNCONDITIONAL
     global _DATASET_ROOT, _CHECKPOINT_ROOT
     global _ORIG_OS_FSYNC, _ORIG_OS_FDATASYNC, _ORIG_OS_PREAD, _ORIG_OS_PWRITE
@@ -467,24 +473,27 @@ def install_posix_fallback(
     _DATASET_ROOT = os.path.abspath(dataset_root) if dataset_root else None
     _CHECKPOINT_ROOT = os.path.abspath(checkpoint_root) if checkpoint_root else None
     if _INSTALLED:
-        return
+        return False
+    # Read every original first, so a missing symbol patches nothing.
     _ORIG_OPEN = builtins.open
     _ORIG_IO_OPEN = io.open
     _ORIG_OS_OPEN = _os_module.open
-    builtins.open = _patched_open  # type: ignore[assignment]
-    io.open = _patched_open  # type: ignore[assignment]
-    _os_module.open = _patched_os_open  # type: ignore[assignment]
     _ORIG_OS_FSYNC = _os_module.fsync
-    _os_module.fsync = _patched_os_fsync  # type: ignore[assignment]
     fdatasync = getattr(_os_module, "fdatasync", None)
     if fdatasync is not None:
         _ORIG_OS_FDATASYNC = fdatasync
-        _os_module.fdatasync = _patched_os_fdatasync  # type: ignore[assignment]
     _ORIG_OS_PREAD = _os_module.pread
-    _os_module.pread = _patched_os_pread  # type: ignore[assignment]
     _ORIG_OS_PWRITE = _os_module.pwrite
+    builtins.open = _patched_open  # type: ignore[assignment]
+    io.open = _patched_open  # type: ignore[assignment]
+    _os_module.open = _patched_os_open  # type: ignore[assignment]
+    _os_module.fsync = _patched_os_fsync  # type: ignore[assignment]
+    if fdatasync is not None:
+        _os_module.fdatasync = _patched_os_fdatasync  # type: ignore[assignment]
+    _os_module.pread = _patched_os_pread  # type: ignore[assignment]
     _os_module.pwrite = _patched_os_pwrite  # type: ignore[assignment]
     _INSTALLED = True
+    return True
 
 
 def uninstall_posix_fallback() -> None:

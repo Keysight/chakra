@@ -127,3 +127,23 @@ _op_id_counter = _itertools.count()
 
 def next_op_id() -> int:
     return next(_op_id_counter)
+
+
+# Process-wide trace identity set by enable_storage_capture. Not thread-local:
+# every thread of the process writes the same backend hint and target.
+_backend_hint: str | None = None
+_target: str | None = None
+
+
+def set_trace_identity(backend_hint: str | None, target: str | None) -> None:
+    global _backend_hint, _target
+    _backend_hint = backend_hint
+    _target = target
+
+
+def get_backend_hint() -> str | None:
+    return _backend_hint
+
+
+def get_target() -> str | None:
+    return _target

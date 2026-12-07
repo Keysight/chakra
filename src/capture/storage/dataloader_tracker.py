@@ -191,15 +191,21 @@ def _patched_worker_loop(*args, **kwargs):
                 _remove_execution_trace_observer()
 
 
-def install_dataloader_tracker() -> None:
+def install_dataloader_tracker() -> bool:
+    """
+    Patch the DataLoader iterator and the worker loop.
+
+    Return True when this call installed the patch, False when it was installed before.
+    """
     global _ORIG_ITER, _ORIG_WORKER_LOOP, _INSTALLED
     if _INSTALLED:
-        return
+        return False
     _ORIG_ITER = DataLoader.__iter__
-    DataLoader.__iter__ = _wrapped_iter  # type: ignore[assignment]
     _ORIG_WORKER_LOOP = _torch_worker_mod._worker_loop
+    DataLoader.__iter__ = _wrapped_iter  # type: ignore[assignment]
     _torch_worker_mod._worker_loop = _patched_worker_loop  # type: ignore[assignment]
     _INSTALLED = True
+    return True
 
 
 def uninstall_dataloader_tracker() -> None:

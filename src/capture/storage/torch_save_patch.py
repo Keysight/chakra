@@ -90,15 +90,21 @@ def _patched_load(f, *args, **kwargs):
         return _ORIG_LOAD(f, *args, **kwargs)
 
 
-def install_torch_save_patch() -> None:
+def install_torch_save_patch() -> bool:
+    """
+    Patch torch.save and torch.load.
+
+    Return True when this call installed the patch, False when it was installed before.
+    """
     global _ORIG_SAVE, _ORIG_LOAD, _INSTALLED
     if _INSTALLED:
-        return
+        return False
     _ORIG_SAVE = torch.save
     _ORIG_LOAD = torch.load
     torch.save = _patched_save  # type: ignore[assignment]
     torch.load = _patched_load  # type: ignore[assignment]
     _INSTALLED = True
+    return True
 
 
 def uninstall_torch_save_patch() -> None:

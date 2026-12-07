@@ -106,16 +106,21 @@ def _patched_iter_fetch(self, possibly_batched_index):
         return _ORIG_ITER_FETCH(self, possibly_batched_index)
 
 
-def install() -> None:
-    """Install the fetcher monkey-patches (map + iterable). Idempotent."""
+def install() -> bool:
+    """
+    Install the fetcher monkey-patches (map + iterable).
+
+    Return True when this call installed them, False when they were installed before.
+    """
     global _INSTALLED, _ORIG_MAP_FETCH, _ORIG_ITER_FETCH
     if _INSTALLED:
-        return
+        return False
     _ORIG_MAP_FETCH = _fetch_mod._MapDatasetFetcher.fetch
-    _fetch_mod._MapDatasetFetcher.fetch = _patched_map_fetch
     _ORIG_ITER_FETCH = _fetch_mod._IterableDatasetFetcher.fetch
+    _fetch_mod._MapDatasetFetcher.fetch = _patched_map_fetch
     _fetch_mod._IterableDatasetFetcher.fetch = _patched_iter_fetch
     _INSTALLED = True
+    return True
 
 
 def uninstall() -> None:

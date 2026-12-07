@@ -3,6 +3,8 @@
 import builtins
 import io
 import os as _os
+import subprocess
+import sys
 
 import pytest
 from chakra.src.capture.storage import marks
@@ -587,3 +589,32 @@ def test_scope_inode_seeded_even_outside_dataset_region(monkeypatch, tmp_path):
         uninstall_posix_fallback()
     st = _os.stat(p)
     assert calls == [(st.st_dev, st.st_ino)], calls
+
+
+def test_install_that_fails_half_way_patches_nothing(monkeypatch):
+    # os.pread is read last. A missing one must not leave the earlier symbols patched.
+    originals = (builtins.open, io.open, _os.open, _os.fsync)
+    monkeypatch.delattr(_os, "pread")
+    with pytest.raises(AttributeError):
+        install_posix_fallback()
+    assert (builtins.open, io.open, _os.open, _os.fsync) == originals
+
+
+@pytest.mark.integration
+def test_first_emit_with_only_the_posix_hook_imported_does_not_import_enable(tmp_path):
+    p = tmp_path / "f.bin"
+    p.write_bytes(b"abc")
+    code = (
+        "import sys\n"
+        "import torch\n"
+        "from chakra.src.capture.storage.posix_fallback import install_posix_fallback, uninstall_posix_fallback\n"
+        "install_posix_fallback(unconditional=True)\n"
+        "assert 'chakra.src.capture.storage.enable' not in sys.modules\n"
+        "with torch.profiler.profile():\n"
+        f"    with open({str(p)!r}, 'rb') as fh:\n"
+        "        assert fh.read() == b'abc'\n"
+        "assert 'chakra.src.capture.storage.enable' not in sys.modules\n"
+        "uninstall_posix_fallback()\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr

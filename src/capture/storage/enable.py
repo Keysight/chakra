@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Callable
 
 from . import marks
 from ._emit import reset_global_metadata_flag
-from ._state import get_rank
+from ._state import get_backend_hint, get_rank, get_target, set_trace_identity
 from .batch_sync import (
     install as install_batch_sync,
 )
@@ -39,9 +40,9 @@ from .torch_save_patch import (
     uninstall_torch_save_patch,
 )
 
-_BACKEND_HINT: str | None = None
-_TARGET: str | None = None
 _ENABLED = False
+# The uninstall functions of the hooks that this enable installed, in install order.
+_UNINSTALLERS: list[Callable[[], None]] = []
 
 
 def _scope_devs_for(path: str) -> list[int]:
@@ -137,29 +138,23 @@ def enable_storage_capture(
     if checkpoint_root is None:
         checkpoint_root = os.environ.get("CHAKRA_CAPTURE_STORAGE_CHECKPOINT_ROOT") or None
 
-    global _BACKEND_HINT, _TARGET, _ENABLED
-    _BACKEND_HINT = backend_hint
-    _TARGET = target
+    global _ENABLED
+    identity_before = (get_backend_hint(), get_target())
+    set_trace_identity(backend_hint, target)
     if _ENABLED:
         return
     try:
         _install_all(unconditional, dataset_root, checkpoint_root)
     except BaseException:
-        # A step that fails leaves nothing patched.
+        # A step that fails leaves nothing patched and keeps the identity of before.
         _uninstall_all()
+        set_trace_identity(*identity_before)
         raise
     _ENABLED = True
 
 
 def _install_all(unconditional: bool, dataset_root: str | None, checkpoint_root: str | None) -> None:
-    install_torch_save_patch()
-    install_dcp_patch()
-    install_posix_fallback(unconditional=unconditional, dataset_root=dataset_root, checkpoint_root=checkpoint_root)
-    # Tell the mark listeners the global rank of the main process
-    _rank = get_rank()
-    if _rank is None:
-        _rank = int(os.environ.get("RANK", "0"))
-    marks.scope("rank", rank=_rank)
+    devs: list[int] = []
     for root in (dataset_root, checkpoint_root):
         if not root:
             continue
@@ -167,18 +162,37 @@ def _install_all(unconditional: bool, dataset_root: str | None, checkpoint_root:
         # device can be resolved here rather than after the first save, by
         # which point the scope would have missed that save's block events.
         os.makedirs(root, exist_ok=True)
-        for dev in _scope_devs_for(root):
-            marks.scope("dev", dev=dev)
-    install_dataloader_tracker()
-    install_batch_sync()
+        devs.extend(_scope_devs_for(root))
+    if install_torch_save_patch():
+        _UNINSTALLERS.append(uninstall_torch_save_patch)
+    if install_dcp_patch():
+        _UNINSTALLERS.append(uninstall_dcp_patch)
+    if install_posix_fallback(unconditional=unconditional, dataset_root=dataset_root, checkpoint_root=checkpoint_root):
+        _UNINSTALLERS.append(uninstall_posix_fallback)
+    if install_dataloader_tracker():
+        _UNINSTALLERS.append(uninstall_dataloader_tracker)
+    if install_batch_sync():
+        _UNINSTALLERS.append(uninstall_batch_sync)
+    # The scope marks go last, so a step that fails sends no mark.
+    # A listener that raises is the one exception: the marks before it were sent.
+    # Tell the mark listeners the global rank of the main process
+    _rank = get_rank()
+    if _rank is None:
+        _rank = int(os.environ.get("RANK", "0"))
+    marks.scope("rank", rank=_rank)
+    for dev in devs:
+        marks.scope("dev", dev=dev)
 
 
 def _uninstall_all() -> None:
-    uninstall_batch_sync()
-    uninstall_dataloader_tracker()
-    uninstall_posix_fallback()
-    uninstall_dcp_patch()
-    uninstall_torch_save_patch()
+    """
+    Remove the hooks that this enable installed, last first.
+
+    A hook that was installed before the enable stays. The owner of a hook is decided
+    at install time only.
+    """
+    while _UNINSTALLERS:
+        _UNINSTALLERS.pop()()
 
 
 def disable_storage_capture() -> None:
@@ -191,8 +205,8 @@ def disable_storage_capture() -> None:
 
 
 def current_backend_hint() -> str | None:
-    return _BACKEND_HINT
+    return get_backend_hint()
 
 
 def current_target() -> str | None:
-    return _TARGET
+    return get_target()
