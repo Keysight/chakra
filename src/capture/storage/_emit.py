@@ -36,7 +36,7 @@ from ._patterns import (
     KIND_STORAGE,
     encode,
 )
-from ._state import capture_suppressed
+from ._state import capture_suppressed, get_backend_hint, get_rank, get_target, get_worker_id, get_world_size
 from .fs_op_result import RESULT_FS_OP
 
 _local = threading.local()
@@ -68,13 +68,8 @@ def _ensure_global_metadata_emitted() -> None:
     """
     if getattr(_local, "global_emitted", False):
         return
-    # Lazy import to avoid the import cycle (enable.py imports the hook
-    # modules, which import this module).
-    from ._state import get_rank, get_worker_id, get_world_size
-    from .enable import current_backend_hint, current_target
-
-    bh = current_backend_hint()
-    tg = current_target()
+    bh = get_backend_hint()
+    tg = get_target()
     rank = get_rank()
     ws = get_world_size()
     wid = get_worker_id()

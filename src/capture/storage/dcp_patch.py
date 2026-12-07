@@ -131,20 +131,23 @@ def _patched_dcp_save(*args, **kwargs):
     return result
 
 
-def install_dcp_patch() -> None:
+def install_dcp_patch() -> bool:
     """
     Patch both the package attribute and the module that defines it.
 
     Patch both the package attribute and the module that defines it, so a
     caller that imported `save` from either one is covered.
+
+    Return True when this call installed the patch, False when it was installed before.
     """
     global _ORIG_DCP_SAVE, _INSTALLED
     if _INSTALLED:
-        return
+        return False
     _ORIG_DCP_SAVE = state_dict_saver.save
     dcp.save = _patched_dcp_save  # type: ignore[assignment]
     state_dict_saver.save = _patched_dcp_save  # type: ignore[assignment]
     _INSTALLED = True
+    return True
 
 
 def uninstall_dcp_patch() -> None:
