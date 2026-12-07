@@ -4,7 +4,8 @@
 Encoding and parsing for record_function name strings the overlay emits.
 
 Format: <kind>|<key>=<val>|<key>=<val>...
-A '|' in a value is written as '%7C'. A reader does not change it back.
+A value is escaped in two steps: '%' becomes '%25', then '|' becomes '%7C'.
+A reader changes it back in the reverse order: '%7C' becomes '|', then '%25' becomes '%'.
 Keys must be ASCII identifiers.
 """
 
@@ -27,7 +28,7 @@ def encode(kind: str, **fields: Any) -> str:
     Args:
         kind: One of KIND_STORAGE, KIND_CHECKPOINT, or KIND_GLOBAL_METADATA.
         **fields: Key-value pairs to encode. Values are converted to strings.
-                  A '|' in a value is written as '%7C', because a path can contain it.
+                  A '%' in a value is written as '%25' and a '|' as '%7C', because a path can contain both.
                   A key must not be empty and must not contain '|' or '='.
 
     Returns:
@@ -42,8 +43,13 @@ def encode(kind: str, **fields: Any) -> str:
     for k, v in fields.items():
         if not k or "|" in k or "=" in k:
             raise ValueError(f"field name {k!r} is empty or contains '|' or '='")
-        parts.append(f"{k}={str(v).replace('|', '%7C')}")
+        parts.append(f"{k}={str(v).replace('%', '%25').replace('|', '%7C')}")
     return "|".join(parts)
+
+
+def decode_value(value: str) -> str:
+    """Change an escaped field value back: '%7C' becomes '|', then '%25' becomes '%'."""
+    return value.replace("%7C", "|").replace("%25", "%")
 
 
 def parse(name: str) -> tuple[str, dict[str, str]] | None:
@@ -57,7 +63,7 @@ def parse(name: str) -> tuple[str, dict[str, str]] | None:
         (kind, fields_dict) if the string matches the overlay format,
         None otherwise.
 
-    The returned fields dict maps keys to string values.
+    The returned fields dict maps keys to string values. A value is decoded: see ``decode_value``.
     """
     if "|" not in name:
         return None
@@ -69,7 +75,7 @@ def parse(name: str) -> tuple[str, dict[str, str]] | None:
         if "=" not in part:
             return None
         k, _, v = part.partition("=")
-        fields[k] = v
+        fields[k] = decode_value(v)
     return head, fields
 
 

@@ -28,7 +28,7 @@ def test_encode_escapes_a_pipe_in_a_value():
     # A file name can contain '|'. The value must stay one field.
     name = encode("storage_op", op="read", uri="weird|pipe")
     assert name == "storage_op|op=read|uri=weird%7Cpipe"
-    assert parse(name) == ("storage_op", {"op": "read", "uri": "weird%7Cpipe"})
+    assert parse(name) == ("storage_op", {"op": "read", "uri": "weird|pipe"})
 
 
 @pytest.mark.parametrize("key", ["", "a=b", "a|b"])
@@ -62,3 +62,12 @@ def test_encode_recipe_marker_with_json_value_roundtrips():
     s = encode(KIND_BATCH, dl_kind="recipe", recipe=recipe)
     assert s == f"batch|dl_kind=recipe|recipe={recipe}"
     assert parse(s) == ("batch", {"dl_kind": "recipe", "recipe": recipe})
+
+
+@pytest.mark.parametrize("value", ["a|b", "a%7Cb", "100%", "%25", "a=b|c"])
+def test_parse_reads_back_the_value_that_encode_wrote(value):
+    assert parse(encode("storage_op", op="read", uri=value))[1]["uri"] == value
+
+
+def test_encode_escapes_a_percent_before_a_pipe():
+    assert encode("storage_op", uri="a%7Cb") == "storage_op|uri=a%257Cb"
