@@ -5,13 +5,15 @@
 from __future__ import annotations
 
 import importlib.util
+from pathlib import Path
 
 import pytest
 from chakra.src.capture.storage.fs_op_result import fold_fs_op_results
 
-# torch is the optional ``capture`` extra. Without it, collect none of these tests.
+# torch is the optional ``capture`` extra. Without it, collect none of these tests, except the storage pass tests:
+# the pass needs no torch.
 if importlib.util.find_spec("torch") is None:
-    collect_ignore_glob = ["test_*.py"]
+    collect_ignore = [p.name for p in Path(__file__).parent.glob("test_*.py") if p.name != "test_storage_pass.py"]
 
 
 class CapturedNames:
