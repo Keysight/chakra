@@ -177,6 +177,55 @@ def test_no_global_metadata_region_when_no_hint(monkeypatch, tmp_path):
     assert len(storage_regions) >= 1
 
 
+@pytest.mark.parametrize("failing_step", ["makedirs", "install_batch_sync"])
+def test_enable_that_fails_leaves_nothing_patched(monkeypatch, tmp_path, failing_step):
+    import builtins
+    import io
+    import os
+
+    import chakra.src.capture.storage.enable as e
+    import torch
+    import torch.distributed.checkpoint as dcp
+    from torch.utils.data import DataLoader
+    from torch.utils.data._utils import fetch, worker
+
+    def patched():
+        return (
+            builtins.open,
+            io.open,
+            os.open,
+            os.fsync,
+            os.pread,
+            os.pwrite,
+            torch.save,
+            torch.load,
+            dcp.save,
+            DataLoader.__iter__,
+            worker._worker_loop,
+            fetch._MapDatasetFetcher.fetch,
+            fetch._IterableDatasetFetcher.fetch,
+        )
+
+    before = patched()
+
+    def _fail(*args, **kwargs):
+        raise OSError("no such device")
+
+    # makedirs is a middle step. install_batch_sync is the last step.
+    monkeypatch.setattr(
+        *{"makedirs": (os, "makedirs"), "install_batch_sync": (e, "install_batch_sync")}[failing_step], _fail
+    )
+    try:
+        with pytest.raises(OSError, match="no such device"):
+            e.enable_storage_capture(checkpoint_root=str(tmp_path / "ckpt"))
+        assert patched() == before
+        assert e._ENABLED is False
+    finally:
+        # Keep a failure here from leaving patches for the tests that follow.
+        e._uninstall_all()
+        monkeypatch.setattr(e, "_ENABLED", False)
+
+
 def test_enable_then_disable_idempotent(monkeypatch):
     """Calling enable twice or disable twice must not double-install."""
     install_called = []
