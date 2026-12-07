@@ -357,3 +357,27 @@ def test_a_failed_enable_keeps_the_backend_hint_and_target_of_before(monkeypatch
     finally:
         e._uninstall_all()
         monkeypatch.setattr(e, "_ENABLED", False)
+
+
+@pytest.mark.parametrize("enable_fails", [False, True])
+def test_enable_gives_back_the_config_of_a_posix_hook_installed_before(monkeypatch, tmp_path, enable_fails):
+    import chakra.src.capture.storage.enable as e
+    import chakra.src.capture.storage.posix_fallback as posix
+
+    posix.install_posix_fallback(unconditional=True, dataset_root=str(tmp_path))
+    config = (posix._UNCONDITIONAL, posix._DATASET_ROOT, posix._CHECKPOINT_ROOT)
+    if enable_fails:
+        monkeypatch.setattr(e, "install_batch_sync", _fail)
+    try:
+        if enable_fails:
+            with pytest.raises(OSError, match="no such device"):
+                e.enable_storage_capture()
+        else:
+            e.enable_storage_capture()
+            assert posix._UNCONDITIONAL is False
+            e.disable_storage_capture()
+        assert config == (posix._UNCONDITIONAL, posix._DATASET_ROOT, posix._CHECKPOINT_ROOT)
+    finally:
+        e._uninstall_all()
+        posix.uninstall_posix_fallback()
+        monkeypatch.setattr(e, "_ENABLED", False)
