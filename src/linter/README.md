@@ -7,6 +7,28 @@
 - Detect defects automatically, without manual inspection in a UI.
 - Give engineers a suitability verdict per use case with a specific reason for each gap.
 
+## Contents
+
+- [Problem Statement](#problem-statement)
+- [Goals](#goals)
+- [Position in the Toolchain](#position-in-the-toolchain)
+- [Methodology](#methodology)
+- [Architecture](#architecture)
+  - [Module Interaction](#module-interaction)
+- [Rule Configuration](#rule-configuration)
+  - [The `@rule` Decorator](#the-rule-decorator)
+  - [Source of Truth](#source-of-truth)
+  - [Traceability](#traceability)
+  - [Validation](#validation)
+  - [Usage](#usage)
+  - [Rule ID Policy](#rule-id-policy)
+- [Extending the Linter](#extending-the-linter)
+  - [1. Change a Rule](#1-change-a-rule)
+  - [2. Add a Rule](#2-add-a-rule)
+  - [3. Add a Family](#3-add-a-family)
+  - [4. Add a Shared Fact](#4-add-a-shared-fact)
+  - [Verification Checklist](#verification-checklist)
+
 ## Problem Statement
 
 - Teams share Chakra traces without a standard check of what each trace supports.
@@ -105,12 +127,11 @@ chakra_linter traces/ --report-output report.md
 | `catalog.py` | Imports every family and lists the shipped rules in report order. |
 
 - A hit carries a severity: `fatal` stops the scan; `error`, `warning`, and `info` show the message; `pass` shows nothing. For suitability, `info` counts as `pass`: it lowers no use case impact. A use case reads a rule through its `suitable` or `review` list: a `suitable` rule gives `NOT SUITABLE` at `error` and `REVIEW` at `warning`; a `review` rule gives `REVIEW` at either severity.
-- Orange blocks in the diagram mark the steps where a developer extends the rules.
 
 ### Module Interaction
 
 - Participants are modules; arrows follow one lint run in order.
-- Orange blocks mark where a developer extends the rules.
+- Orange blocks mark where each recipe in [Extending the Linter](#extending-the-linter) touches the flow.
 
 ```mermaid
 sequenceDiagram
@@ -125,14 +146,14 @@ sequenceDiagram
     CFG-->>CLI: effective rules, message templates
 
     rect rgb(255, 224, 178)
-    Note over CFG: EXTEND 1: declare the rule in its @rule decorator<br/>and any new placeholder in PLACEHOLDERS
+    Note over CFG: Recipe 2, step 2: declare any new placeholder<br/>in PLACEHOLDERS before a message uses it
     end
 
     CLI->>FAM: build_families() in order, one per registered family
     FAM->>CFG: import time: check_rule() validates each @rule
 
     rect rgb(255, 224, 178)
-    Note over FAM: EXTEND 2: add an @rule("ID") method to a family,<br/>or a new @register RuleFamily subclass<br/>with a unique order and a merge method,<br/>and scan_trace picks it up
+    Note over FAM: Recipe 2, step 3: add an @rule("ID") method to a family<br/>Recipe 3: or add a new @register RuleFamily subclass<br/>with a unique order and a merge method
     end
 
     CLI->>IDX: IndexBuilder(path, families).build(jobs)
@@ -145,7 +166,7 @@ sequenceDiagram
     end
 
     rect rgb(255, 224, 178)
-    Note over IDX: EXTEND 3: a fact several families need<br/>becomes a TraceIndex field filled here
+    Note over IDX: Recipe 4: a fact several families need<br/>becomes a TraceIndex field filled here
     end
 
     IDX-->>CLI: TraceIndex
@@ -160,27 +181,12 @@ sequenceDiagram
     POL->>CFG: message template by rule ID
 
     rect rgb(255, 224, 178)
-    Note over POL: EXTEND 4: list the rule in the suitable or review<br/>section of each use case in linter.toml
+    Note over POL: Recipe 2, step 4: list the rule in the suitable or review<br/>section of each use case in linter.toml
     end
 
     POL-->>CLI: Gap, Issue
     CLI->>CLI: TraceResult, then render reports
 ```
-
-### Where to Extend
-
-| Change                | Files to touch                                                                             |
-|-----------------------|--------------------------------------------------------------------------------------------|
-| Reword or re-grade rule | Its `@rule(...)` arguments in `*_rules.py`                                               |
-| New placeholder       | `PLACEHOLDERS` in `rule_config.py`, before use in a message                                |
-| New rule, existing family | `@rule("ID", ...)` method in `*_rules.py` with name, severity, message and description; list the ID in `linter.toml` |
-| New family            | New `*_rules.py` with `@register` subclass and a `merge` method; import it and add its ID prefix in `catalog.py` |
-| New shared fact       | Field on `TraceIndex`, filled in `IndexBuilder`; never a per-family node copy              |
-
-- `add` runs once per node; keep only counters, samples, and scalars.
-- `merge` folds in the family of the next byte range; a family that reads nodes must override it, and the merged result must equal that of one pass.
-- `finish` runs once after the pass; resolve cross-node checks there.
-- A family never retains `node`.
 
 ## Rule Configuration
 
@@ -309,16 +315,6 @@ KIN010 = "error"
 chakra_linter traces/ --set KIN001.enabled=false --set STO007.severity=info
 ```
 
-### Changing a Rule
-
-- Edit wording, severity, or default state in the rule's `@rule(...)` call. The change and the check sit in one diff.
-- Change how a use case reads a rule by moving its ID between the `suitable` and `review` lists of `linter.toml`.
-- Add a rule by adding a `@rule("ID", ...)` method on its family in `*_rules.py`. Add any new placeholder to `PLACEHOLDERS` first.
-- Add a family by subclassing `RuleFamily`, decorating it with `@register`, and setting a unique `order`. `scan_trace` builds every registered family in `order`.
-- Import the new `*_rules.py` module in `catalog.py` and add its ID prefix to `GROUP_ORDER`. A test fails when a module registers no family.
-- Override `create` only when the family needs more than `disabled`, as `ReplayRules` does.
-- Retire a rule by leaving its ID unused. Do not reassign the ID.
-
 ### Rule ID Policy
 
 - Rule IDs are a prefix of two or three capital letters plus three digits, such as `STO007`.
@@ -329,3 +325,118 @@ chakra_linter traces/ --set KIN001.enabled=false --set STO007.severity=info
 - Consumers of the output, such as SARIF dashboards, key on the rule ID. Record any renumbering in the release notes.
 - Run the linter continuously against current traces so that a stale setting surfaces as a warning.
 - Run the linter tests after every change.
+
+## Extending the Linter
+
+- Four tasks cover every extension. Pick one recipe and follow its steps in order.
+
+| Task                     | Recipe                                  | Typical size       |
+|--------------------------|-----------------------------------------|--------------------|
+| Change an existing rule  | [1. Change a Rule](#1-change-a-rule)    | One edit           |
+| Add a rule to a family   | [2. Add a Rule](#2-add-a-rule)          | Three files, 20 lines |
+| Add a rule family        | [3. Add a Family](#3-add-a-family)      | One new module     |
+| Add a fact several families need | [4. Add a Shared Fact](#4-add-a-shared-fact) | One field |
+
+- Terms used below:
+  - **Family:** a `RuleFamily` subclass in a `*_rules.py` module. It counts defects during the pass and turns the counts into findings.
+  - **Accumulator:** a counter, sample list, or scalar that a family updates in `add`.
+  - **Hit:** one finding of one rule, with sample node IDs and message values.
+  - **Use case:** a consumer purpose (replay, simulator, analysis) graded from the hits.
+
+### 1. Change a Rule
+
+- Wording, severity, or default state for all use cases: edit the rule's `@rule(...)` call in `*_rules.py`.
+- Severity for one use case only: add the ID to `[<use_case>.severity]` in `linter.toml`.
+- Whether a use case reads the rule: move the ID between the `suitable` and `review` lists of `linter.toml`, or remove it from both.
+- Confirm with `chakra_linter --list-rules` and `chakra_linter --list-use-cases`.
+
+### 2. Add a Rule
+
+1. **Choose the ID.**
+   - Run `chakra_linter --list-rules`, find the prefix of the area, and take the next number. Numbers stay contiguous from `001`.
+   - Never reuse the ID of a retired rule.
+2. **Declare any new placeholder.**
+   - Add the name and a description to `PLACEHOLDERS` in `rule_config.py`.
+   - Skip this step when the message uses only existing placeholders, such as `{count}`.
+3. **Write the check in the family.**
+   - Name the ID as a class constant.
+   - Update accumulators in `add`. Call `flag` or the family's counting helper, and never keep `node`.
+   - Add a `@rule` method that returns the hits. Resolve cross-node checks in this method, which runs from `finish`.
+4. **Grade the rule per use case.**
+   - Add the ID to the `suitable` or `review` list of each use case that depends on it, in `linter.toml`.
+   - A rule in no list never changes a verdict.
+5. **Test and verify.** See [Verification Checklist](#verification-checklist).
+
+Illustrative example (STO013 does not exist): a storage node with an empty name, added to `StorageRules` in [storage_rules.py](storage_rules.py).
+
+```python
+# 1. Constant in the class body, next to STO012
+STO013 = "STO013"  # storage node without a name
+
+# 2. Detection in `add`; `flag` counts the node and keeps sample IDs
+def add(self, node: Node) -> None:
+    ...
+    if node.type == STORAGE_NODE and not node.name:
+        self.flag(self.STO013, node)
+
+# 3. Declaration and result; `hits` builds one Hit per node type
+@rule(
+    STO013,
+    name="sto-unnamed-node",
+    severity=WARNING,
+    message="storage node without a name",
+    description="A storage node has an empty name. Reports cannot identify it.",
+)
+def unnamed_node(self, index: TraceIndex) -> list[Hit]:
+    """Report storage nodes with an empty name."""
+    return self.hits(self.STO013)
+```
+
+```toml
+# 4. In linter.toml, under the use cases that read the rule
+[analysis.review]
+rules = [
+    "STO013", # warning: sto-unnamed-node
+]
+```
+
+- `add` and the counters carry the detection; the `@rule` method and `linter.toml` carry the policy.
+- The new rule needs no change to `merge`, because `StorageRules.merge` already folds `counts` and `ids`. A rule that adds a new accumulator must also fold it in `merge`.
+
+### 3. Add a Family
+
+1. Create `<area>_rules.py` with a `RuleFamily` subclass.
+   - Decorate it with `@register`.
+   - Set a unique `order`, which fixes the report position.
+   - Set `node_types` to the node types that `add` needs; `None` reads every node.
+2. Declare at least one `@rule` method. A family without rules raises `TypeError`.
+3. Implement the family contract:
+   - `__init__` creates the accumulators and calls `super().__init__(disabled)`.
+   - `add(node)` runs once per node; it keeps only counters, samples, and scalars.
+   - `merge(later)` folds in a family that scanned the next byte range. The merged result must equal that of one pass over both ranges.
+   - `resolve(index)` and `facts()` are optional hooks for derived facts and trace-wide placeholders.
+   - `finish(index)` runs once after the pass; the default runs every enabled `@rule` method.
+   - Override `create` only when the family needs more than `disabled`, as `ReplayRules` does.
+4. Import the module in `catalog.py` and add the ID prefix to `GROUP_ORDER`. A prefix missing from `GROUP_ORDER` fails at start.
+5. List the rules in `linter.toml`, as in recipe 2, step 4.
+6. Read [storage_rules.py](storage_rules.py) as the reference family: it holds counters in `add`, folds them in `merge`, and builds hits in one helper.
+
+### 4. Add a Shared Fact
+
+- Use this recipe when two or more families need the same value from a node.
+- Add a field to `TraceIndex` and fill it in `IndexBuilder` in [index_builder.py](index_builder.py).
+- Fold the field in the `TraceIndex` merge, so that byte ranges combine in file order.
+- Never copy nodes into a family as a substitute.
+
+### Verification Checklist
+
+- Run the linter tests from the repository root: `.venv/bin/python -m pytest tests/linter`.
+- Add a test beside the family, such as [test_storage_rules.py](../../tests/linter/test_storage_rules.py).
+  - Build a minimal `Node`, run the family, and assert on the rule IDs that fire.
+  - Cover one clean node and one defective node.
+- `test_rule_catalog.py` fails on a duplicate ID or name, a gap in the numbering, a placeholder mismatch, or a required rule that is not fatal.
+- `test_parallel_scan.py` confirms that a family merges correctly; a new accumulator without a `merge` entry fails here.
+- Run `chakra_linter --list-rules` and confirm the new rule, severity, and state.
+- Run `chakra_linter --list-use-cases` and confirm each use case lists the rule.
+- Run the linter on a trace that shows the defect and confirm the finding and the verdict.
+
