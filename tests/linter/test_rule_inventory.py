@@ -4,7 +4,7 @@ import ast
 from pathlib import Path
 
 import pytest
-from chakra.src.linter import catalog, linter, messages, reports, rule_config
+from chakra.src.linter import catalog, linter, messages, reports, rule_config, rule_family
 
 ROOT = Path(__file__).resolve().parents[2] / "src" / "linter"
 
@@ -31,17 +31,28 @@ def test_list_rules_shows_state(shipped_rules, capsys) -> None:
     argv = ["--list-rules", "--set", "DAG005.enabled=false"]
     assert linter.main(argv) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert len(lines) == len(shipped_rules) + 1
-    states = {ln.split()[0]: ln.split()[3] for ln in lines[:-1]}
+    rows = [ln for ln in lines if ln.startswith("  ")]
+    assert len(rows) == len(shipped_rules)
+    states = {ln.split()[0]: ln.split()[3] for ln in rows}
     assert states["DAG005"] == "disabled"
     assert states["MET009"] == "enabled"
     assert lines[-1] == f"{len(shipped_rules)} rules, 1 disabled"
 
 
+def test_list_rules_groups_rules_by_family(capsys) -> None:
+    assert linter.main(["--list-rules"]) == 0
+    blocks = capsys.readouterr().out.split("\n\n")
+    heads = [b.splitlines()[0] for b in blocks[:-1]]
+    assert heads[0].startswith("Metadata:") and heads[1].startswith("Dag:")
+    assert len(heads) == len(rule_family.FAMILIES)
+    dag = next(b for b in blocks if b.startswith("Dag:")).splitlines()
+    assert dag[0].endswith("(5 rules)") and dag[1].split()[0] == "DAG001"
+
+
 def test_list_rules_shows_effective_settings_and_marks_overrides(capsys) -> None:
     argv = ["--list-rules", "--set", "STO007.severity=info", "--set", "DAG005.enabled=false"]
     assert linter.main(argv) == 0
-    lines = {ln.split()[0]: ln for ln in capsys.readouterr().out.splitlines()}
+    lines = {ln.split()[0]: ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("  ")}
     assert lines["STO007"].split()[2] == "info" and lines["STO007"].endswith("(set: severity)")
     assert lines["DAG005"].split()[3] == "disabled" and lines["DAG005"].endswith("(set: enabled)")
     assert "(set:" not in lines["STO006"]
@@ -151,6 +162,6 @@ def test_noun_is_declared_by_the_rule(shipped_rules) -> None:
     """A rule that counts something other than nodes names it in `@rule`."""
     rules = shipped_rules
     assert rules["DAG002"].noun == ("dependency", "dependencies")
-    assert rules["MET014"].noun == ("collective", "collectives")
-    others = {r.noun for r in rules.values() if r.id not in ("DAG002", "MET014")}
+    assert rules["COM009"].noun == ("collective", "collectives")
+    others = {r.noun for r in rules.values() if r.id not in ("DAG002", "COM009")}
     assert others == {("node", "nodes")}

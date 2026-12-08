@@ -4,10 +4,9 @@ Metadata rules fed by the single pass over a trace.
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
-from collections import Counter
 from collections.abc import Iterable
 
-from chakra.schema.protobuf.et_def_pb2 import COMM_COLL_NODE, CollectiveCommType, Node, NodeType
+from chakra.schema.protobuf.et_def_pb2 import Node, NodeType
 from chakra.src.host_trace.errors import HostTraceError
 from chakra.src.host_trace.versions import MIN_SUPPORTED, parse_schema
 
@@ -39,7 +38,6 @@ class MetadataRules(RuleFamily):
     MET011 = "MET011"  # node type unknown to the schema
     MET012 = "MET012"  # node count of a readable trace
     MET013 = "MET013"  # node count per node type
-    MET014 = "MET014"  # collective count per comm_type
 
     def __init__(self, disabled: Iterable[str] = ()) -> None:
         """Start with no unknown types."""
@@ -81,13 +79,14 @@ class MetadataRules(RuleFamily):
 
     @rule(
         MET001,
-        name="meta-missing-version",
+        name="meta-missing-chakra-version",
         severity=WARNING,
-        message="global metadata lacks the Chakra schema version",
+        message="global metadata missing the Chakra schema version",
         description=(
-            "The global metadata of the trace carries no schema version. Readers cannot tell which Chakra "
-            "schema wrote the trace, so no consumer can trust how to decode it. This is the only required "
-            "metadata attribute."
+            "The global metadata of the trace carries no Chakra schema version. Readers cannot tell which Chakra "
+            "schema wrote the trace, so no consumer can trust how to decode it. This is the only metadata "
+            "attribute that every trace must carry; the PyTorch attributes MET002 to MET006 apply to "
+            "PyTorch-derived traces. MET002 covers the PyTorch format string, not the Chakra version."
         ),
     )
     def missing_version(self, index: TraceIndex) -> list[Hit]:
@@ -98,9 +97,9 @@ class MetadataRules(RuleFamily):
 
     @rule(
         MET002,
-        name="meta-missing-schema",
+        name="meta-missing-pytorch-schema",
         severity=WARNING,
-        message="global metadata lacks {name} attribute",
+        message="global metadata missing {name} attribute",
         description=(
             "The global metadata of a PyTorch-derived trace lacks the schema attribute, the version string of "
             "the PyTorch execution trace format (for example 1.1.1-chakra.0.0.4). The Chakra converter copies "
@@ -115,7 +114,7 @@ class MetadataRules(RuleFamily):
         MET003,
         name="meta-missing-pid",
         severity=WARNING,
-        message="global metadata lacks {name} attribute",
+        message="global metadata missing {name} attribute",
         description=(
             "The global metadata of a PyTorch-derived trace lacks the pid attribute, the process ID of the "
             "captured program. The Chakra converter copies it from the host trace header; the Kineto device "
@@ -131,7 +130,7 @@ class MetadataRules(RuleFamily):
         MET004,
         name="meta-missing-time",
         severity=WARNING,
-        message="global metadata lacks {name} attribute",
+        message="global metadata missing {name} attribute",
         description=(
             "The global metadata of a PyTorch-derived trace lacks the time attribute, the wall-clock date and "
             "time of the capture (for example 2026-11-03 09:49:39). The Chakra converter copies it from the "
@@ -147,7 +146,7 @@ class MetadataRules(RuleFamily):
         MET005,
         name="meta-missing-start-ts",
         severity=WARNING,
-        message="global metadata lacks {name} attribute",
+        message="global metadata missing {name} attribute",
         description=(
             "The global metadata of a PyTorch-derived trace lacks the start_ts attribute, the start of the "
             "capture window in microseconds on the profiler clock. The Chakra converter copies it from the "
@@ -163,7 +162,7 @@ class MetadataRules(RuleFamily):
         MET006,
         name="meta-missing-finish-ts",
         severity=WARNING,
-        message="global metadata lacks {name} attribute",
+        message="global metadata missing {name} attribute",
         description=(
             "The global metadata of a PyTorch-derived trace lacks the finish_ts attribute, the end of the "
             "capture window in microseconds on the profiler clock. The Chakra converter copies it from the "
@@ -194,7 +193,7 @@ class MetadataRules(RuleFamily):
 
     @rule(
         MET008,
-        name="meta-unsupported-schema",
+        name="meta-unsupported-pytorch-schema",
         severity=WARNING,
         message="global metadata schema {value} is not supported by the converter",
         description=(
@@ -298,40 +297,3 @@ class MetadataRules(RuleFamily):
         """Return the schema name of a node type, or its number if unknown."""
         value = NodeType.DESCRIPTOR.values_by_number.get(node_type)
         return value.name if value else str(node_type)
-
-    @rule(
-        MET014,
-        name="collective-type-count",
-        severity=INFO,
-        message="{type} collectives: {count}",
-        description=(
-            "The trace holds collective communication nodes. One row per comm_type reports how many "
-            "collectives carry it, from the most to the least frequent. Values that the schema does not define "
-            "appear by number; COM008 flags them. Collectives without comm_type do not appear; COM002 flags "
-            "them. It informs only and lowers no consumer."
-        ),
-        noun=("collective", "collectives"),
-    )
-    def collective_type_counts(self, index: TraceIndex) -> list[Hit]:
-        """Report the collective count of each comm_type present in the trace."""
-        if index.error:
-            return []
-        comm_types = index.int_attrs.get("comm_type", {})
-        # Collectives without comm_type are skipped
-        counts = Counter(
-            comm_types[node_id]
-            for node_id, t in index.node_type.items()
-            if t == COMM_COLL_NODE and node_id in comm_types
-        )
-        return [
-            Hit(self.MET014, [], {"type": self.comm_type_name(value), "count": count})
-            for value, count in counts.most_common()
-        ]
-
-    @staticmethod
-    def comm_type_name(value: int) -> str:
-        """Return the schema name of a collective type, or its number if unknown."""
-        try:
-            return CollectiveCommType.Name(value)
-        except ValueError:
-            return str(value)

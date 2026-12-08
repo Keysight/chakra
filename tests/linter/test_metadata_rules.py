@@ -2,15 +2,15 @@
 
 from itertools import product
 
-from chakra.schema.protobuf.et_def_pb2 import COMM_COLL_NODE, COMP_NODE, NodeType
+from chakra.schema.protobuf.et_def_pb2 import COMP_NODE, NodeType
 from chakra.src.host_trace.errors import HostTraceError
 from chakra.src.linter.index_builder import IndexBuilder
 from chakra.src.linter.metadata_rules import MetadataRules
 from families import node, run
 
 TIMES = (None, 5, 10, "late")  # start_ts or finish_ts: absent, early, late, text
-# The header tests leave out the integrity rules MET009 to MET014
-INTEGRITY = frozenset({"MET009", "MET010", "MET011", "MET012", "MET013", "MET014"})
+# The header tests leave out the integrity rules MET009 to MET013
+INTEGRITY = frozenset({"MET009", "MET010", "MET011", "MET012", "MET013"})
 # The integrity tests leave out the header rules MET001 to MET008
 HEADER = frozenset(f"MET00{n}" for n in range(1, 9))
 KNOWN = sorted(NodeType.DESCRIPTOR.values_by_number)[:3]
@@ -82,7 +82,7 @@ def test_unsupported_schema_is_reported_on_pytorch_traces_only() -> None:
     assert "MET008" not in hits_of(bad, pytorch=False)
 
 
-# --- Integrity rules MET009 to MET014 ---
+# --- Integrity rules MET009 to MET013 ---
 
 
 def test_every_mix_of_known_and_unknown_types_matches_the_spec() -> None:
@@ -120,23 +120,6 @@ def test_type_counts_list_every_type_most_frequent_first() -> None:
     assert [(h.rule, h.values) for h in hits] == [
         ("MET013", {"type": "COMP_NODE", "count": 2}),
         ("MET013", {"type": "97", "count": 1}),
-    ]
-
-
-def test_collective_counts_list_each_comm_type_most_frequent_first() -> None:
-    nodes = [
-        node(1, COMM_COLL_NODE, comm_type=0),
-        node(2, COMM_COLL_NODE, comm_type=2),
-        node(3, COMM_COLL_NODE, comm_type=2),
-        node(4, COMM_COLL_NODE, comm_type=99),
-        node(5, COMM_COLL_NODE),  # no comm_type: not counted
-        node(6, COMP_NODE, comm_type=2),  # not a collective
-    ]
-    hits, _ = run(MetadataRules(HEADER | {"MET011", "MET012", "MET013"}), nodes)
-    assert [(h.rule, h.values) for h in hits] == [
-        ("MET014", {"type": "ALL_GATHER", "count": 2}),
-        ("MET014", {"type": "ALL_REDUCE", "count": 1}),
-        ("MET014", {"type": "99", "count": 1}),
     ]
 
 

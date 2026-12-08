@@ -284,7 +284,7 @@ class StorageRules(RuleFamily):
     @rule(
         STO010,
         name="sto-block-unknown-event",
-        severity=WARNING,
+        severity=ERROR,
         message="block queue event is unknown or undefined",
         description=(
             "A block-layer operation has an unknown or undefined queue event. Analysis cannot place the "

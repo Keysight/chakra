@@ -38,7 +38,6 @@ class AttributeRules(RuleFamily):
             "scope",
             "tid",
             "fw_tid",
-            "op_schema",
             "is_cpu_op",
         }
     )
@@ -137,13 +136,13 @@ class AttributeRules(RuleFamily):
         ATT001,
         name="attr-missing-converter",
         severity=WARNING,
-        message="missing {name} attr",
+        message="missing {name} attribute",
         description=(
             "A node of a PyTorch-derived trace lacks an attribute that the Chakra converter writes on every "
-            "CPU node: rf_id, fw_parent, seq_id, scope, tid, fw_tid, op_schema or is_cpu_op. Only is_cpu_op "
-            "is required on every node; the rest apply to CPU nodes, because older converters wrote little "
-            "else on device nodes. Readers fall back to default values, which can misclassify the node. One "
-            "finding per attribute name."
+            "CPU node: rf_id, fw_parent, seq_id, scope, tid, fw_tid or is_cpu_op. OPS001 and OPS005 own "
+            "op_schema. Only is_cpu_op is required on every node; the rest apply to CPU nodes, because older "
+            "converters wrote little else on device nodes. Readers fall back to default values, which can "
+            "misclassify the node. One finding per attribute name."
         ),
     )
     def missing_attrs(self, index: TraceIndex) -> list[Hit]:

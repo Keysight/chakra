@@ -18,7 +18,7 @@ from chakra.schema.protobuf.et_def_pb2 import (
 
 from .index_builder import TraceIndex
 from .replay_rules import parse_io
-from .rule_config import ERROR, WARNING
+from .rule_config import ERROR, INFO, WARNING
 from .rule_family import Hit, RuleFamily, register, rule
 from .sampling import add_sample, keep_sample, merge_sample_dict, merge_samples
 
@@ -38,6 +38,7 @@ class CommRules(RuleFamily):
     COM006 = "COM006"  # missing comm_dst
     COM007 = "COM007"  # zero comm_size
     COM008 = "COM008"  # comm_type outside the schema enum
+    COM009 = "COM009"  # collective count per comm_type
 
     # Attributes every collective node must carry for replay
     COLL_ATTRS = ("comm_type", "comm_size", "pg_name")
@@ -149,7 +150,7 @@ class CommRules(RuleFamily):
         COM002,
         name="comm-missing-type",
         severity=ERROR,
-        message="missing comm_type attr",
+        message="missing comm_type attribute",
         description=(
             "A collective node lacks comm_type. Replay and simulation cannot tell which collective to run, "
             "such as all-reduce or all-gather."
@@ -163,7 +164,7 @@ class CommRules(RuleFamily):
         COM003,
         name="comm-missing-size",
         severity=ERROR,
-        message="missing comm_size attr",
+        message="missing comm_size attribute",
         description=(
             "A collective, send or receive node lacks comm_size. Replay and simulation cannot size the transfer."
         ),
@@ -176,7 +177,7 @@ class CommRules(RuleFamily):
         COM004,
         name="comm-missing-pg-name",
         severity=WARNING,
-        message="missing pg_name attr",
+        message="missing pg_name attribute",
         description=(
             "A collective node lacks the pg_name attribute, which names its process group. Consumers assume "
             "that all nodes participate in a single process group, so a run with several groups may be "
@@ -191,7 +192,7 @@ class CommRules(RuleFamily):
         COM005,
         name="comm-missing-src",
         severity=ERROR,
-        message="missing comm_src attr",
+        message="missing comm_src attribute",
         description="A send or receive node lacks comm_src. Replay and simulation cannot identify the sending peer.",
     )
     def missing_source(self, index: TraceIndex) -> list[Hit]:
@@ -202,7 +203,7 @@ class CommRules(RuleFamily):
         COM006,
         name="comm-missing-dst",
         severity=ERROR,
-        message="missing comm_dst attr",
+        message="missing comm_dst attribute",
         description="A send or receive node lacks comm_dst. Replay and simulation cannot identify the receiving peer.",
     )
     def missing_destination(self, index: TraceIndex) -> list[Hit]:
@@ -212,11 +213,12 @@ class CommRules(RuleFamily):
     @rule(
         COM007,
         name="comm-zero-size",
-        severity=ERROR,
+        severity=WARNING,
         message="zero comm_size",
         description=(
-            "A communication node declares a comm_size of zero. Replay and simulation cannot model a transfer "
-            "with no payload."
+            "A communication node declares a comm_size of zero. The transfer adds no traffic to replay or "
+            "simulation, and the size may be missing. Like the storage zero-size rules, this rule grades a "
+            "zero as a warning; an absent comm_size is an error (COM003)."
         ),
     )
     def zero_size(self, index: TraceIndex) -> list[Hit]:
@@ -238,6 +240,43 @@ class CommRules(RuleFamily):
     def unknown_type(self, index: TraceIndex) -> list[Hit]:
         """Report collectives whose comm_type the schema does not define."""
         return self.missing_hits(self.COM008, "unknown_type")
+
+    @rule(
+        COM009,
+        name="comm-type-count",
+        severity=INFO,
+        message="{type} collectives: {count}",
+        description=(
+            "The trace holds collective communication nodes. One row per comm_type reports how many "
+            "collectives carry it, from the most to the least frequent. Values that the schema does not define "
+            "appear by number; COM008 flags them. Collectives without comm_type do not appear; COM002 flags "
+            "them. It informs only and lowers no consumer."
+        ),
+        noun=("collective", "collectives"),
+    )
+    def collective_type_counts(self, index: TraceIndex) -> list[Hit]:
+        """Report the collective count of each comm_type present in the trace."""
+        if index.error:
+            return []
+        comm_types = index.int_attrs.get("comm_type", {})
+        # Collectives without comm_type are skipped
+        counts = Counter(
+            comm_types[node_id]
+            for node_id, t in index.node_type.items()
+            if t == COMM_COLL_NODE and node_id in comm_types
+        )
+        return [
+            Hit(self.COM009, [], {"type": self.comm_type_name(value), "count": count}, COMM_COLL_NODE)
+            for value, count in counts.most_common()
+        ]
+
+    @staticmethod
+    def comm_type_name(value: int) -> str:
+        """Return the schema name of a collective type, or its number if unknown."""
+        try:
+            return CollectiveCommType.Name(value)
+        except ValueError:
+            return str(value)
 
     def finish(self, index: TraceIndex) -> list[Hit]:
         """Run the checks, then group findings by node type in report order."""

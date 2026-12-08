@@ -25,7 +25,15 @@ from .linter_config import LINTER_FILE, UseCase, load_rule_settings, load_use_ca
 from .messages import TRACE_VALUES, Message, Messages, default_messages, remember, render, rule_messages
 from .parallel import default_jobs
 from .replay_rules import exempt_matcher
-from .reports import CLI_FORMATS, REPORT_FORMATS, rule_inventory, stylish_block, stylish_summary, trace_findings, use_case_inventory
+from .reports import (
+    CLI_FORMATS,
+    REPORT_FORMATS,
+    rule_inventory,
+    stylish_block,
+    stylish_summary,
+    trace_findings,
+    use_case_inventory,
+)
 from .rule_config import Rule, RuleConfigError, apply_overrides
 from .rule_family import ERROR, FATAL, INFO, PASSED, Hit, build_families
 

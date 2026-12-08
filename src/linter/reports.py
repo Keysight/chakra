@@ -28,7 +28,7 @@ from .messages import (
     rule_messages,
 )
 from .rule_config import Rule, changed_fields
-from .rule_family import ERROR, INFO, WARNING
+from .rule_family import ERROR, FAMILIES, INFO, WARNING
 from .sampling import SAMPLE_LIMIT
 
 # A ready status needs no reader attention; the rest are bold
@@ -486,20 +486,33 @@ def render_html(report: str) -> str:
 
 
 def rule_inventory(rules: dict[str, Rule], disabled: frozenset[str]) -> str:
-    """List each rule with its effective settings; flag changes to defaults."""
+    """List each rule under its family with its effective settings."""
     shipped = shipped_rules()
     width = max(len(rule_id) for rule_id in rules)
     name_width = max(len(rule.name) for rule in rules.values())
     severity_width = max(len(rule.severity) for rule in rules.values())
-    lines = []
-    for rule_id, rule in rules.items():
-        state = "disabled" if rule_id in disabled else "enabled"
-        line = f"{rule_id:<{width}}  {rule.name:<{name_width}}  {rule.severity:<{severity_width}}  {state}"
-        changed = changed_fields(rule, shipped[rule_id]) if rule_id in shipped else []
-        lines.append(f"{line}  (set: {', '.join(changed)})" if changed else line)
+    # Families in report order; rules no family declares fall under "Other"
+    ordered = sorted(FAMILIES, key=lambda f: f.order)
+    groups = [(f.__name__.removesuffix("Rules"), f.__doc__ or "", set(f.rules)) for f in ordered]
+    claimed = set().union(*(ids for _, _, ids in groups))
+    groups.append(("Other", "", set(rules) - claimed))
+    blocks = []
+    for title, doc, ids in groups:
+        members = [rule_id for rule_id in rules if rule_id in ids]
+        if not members:
+            continue
+        head = f"{title}: {doc.strip()}" if doc.strip() else title
+        lines = [f"{head} ({plural(len(members), 'rule')})"]
+        for rule_id in members:
+            rule = rules[rule_id]
+            state = "disabled" if rule_id in disabled else "enabled"
+            line = f"  {rule_id:<{width}}  {rule.name:<{name_width}}  {rule.severity:<{severity_width}}  {state}"
+            changed = changed_fields(rule, shipped[rule_id]) if rule_id in shipped else []
+            lines.append(f"{line}  (set: {', '.join(changed)})" if changed else line)
+        blocks.append("\n".join(lines))
     off = sum(rule_id in disabled for rule_id in rules)
-    lines.append(f"{plural(len(rules), 'rule')}, {off} disabled")
-    return "\n".join(lines)
+    blocks.append(f"{plural(len(rules), 'rule')}, {off} disabled")
+    return "\n\n".join(blocks)
 
 
 def use_case_inventory(use_cases: dict[str, UseCase], color: bool = False) -> str:

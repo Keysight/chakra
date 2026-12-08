@@ -35,21 +35,21 @@ def test_impact_follows_section_and_severity() -> None:
 
 
 def test_severity_replaces_the_rule_severity_for_one_use_case() -> None:
-    use_case = UseCase("c", "SUI009", "C", "t", frozenset({"KIN009"}), severity={"KIN009": "error"})
-    assert use_case.impact("KIN009", "warning") == "NOT SUITABLE"
+    use_case = UseCase("c", "SUI009", "C", "t", frozenset({"TIM004"}), severity={"TIM004": "error"})
+    assert use_case.impact("TIM004", "warning") == "NOT SUITABLE"
     softer = UseCase("c", "SUI009", "C", "t", frozenset({"DAG001"}), severity={"DAG001": "info"})
     assert softer.impact("DAG001", "error") == "READY"
     assert UseCase("c", "SUI009", "C", "t", frozenset({"DAG001"})).impact("DAG001", "info") == "READY"
 
 
 def test_the_rules_table_is_not_a_use_case(tmp_path) -> None:
-    text = f"[rules.KIN009]\nseverity = 'error'\n[a]\n{HEAD}"
+    text = f"[rules.TIM004]\nseverity = 'error'\n[a]\n{HEAD}"
     assert list(load_use_cases(write(tmp_path, text), shipped_rules())) == ["a"]
 
 
 def test_a_use_case_severity_loads(tmp_path) -> None:
-    text = f"[a]\n{HEAD}[a.severity]\nKIN009 = 'error'\n"
-    assert load_use_cases(write(tmp_path, text), shipped_rules())["a"].severity == {"KIN009": "error"}
+    text = f"[a]\n{HEAD}[a.severity]\nTIM004 = 'error'\n"
+    assert load_use_cases(write(tmp_path, text), shipped_rules())["a"].severity == {"TIM004": "error"}
 
 
 def test_a_use_case_severity_escalates_a_warning_end_to_end(tmp_path) -> None:

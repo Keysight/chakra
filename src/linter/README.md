@@ -283,7 +283,7 @@ One rule ID links a Hit to its outputs.
 - `--cli-color {auto,always,never}` colors the CLI output; `auto` colors a terminal only.
 - `--cli-output FILE` also saves the uncolored CLI output to `FILE`.
 - `--cli-format {text,json,sarif}` selects the format of the `--cli-output` file; the default is `text`.
-- `--list-rules` prints every rule with its severity and enabled state, as overridden for the run, then exits. A trailing `(set: ...)` names each field that differs from the shipped default.
+- `--list-rules` prints every rule grouped under its family, with its severity and enabled state, as overridden for the run, then exits. A trailing `(set: ...)` names each field that differs from the shipped default.
 - `--list-use-cases` prints each use case with its ID, a one-line summary, the rules it reads in `suitable` and `review`, and its severity overrides, as loaded from `--config`, then exits.
 - `--config FILE` reads the use cases and rule settings from `FILE`, in the format of `linter.toml`; copy the shipped file to start. A custom file replaces the shipped use cases.
 - `--set SELECTOR.FIELD=VALUE` overrides one field for one run; it repeats and wins over the config file.
@@ -299,10 +299,10 @@ severity = "info"
 enabled = false
 
 [analysis.severity]       # per use case; the rule keeps its global severity
-KIN009 = "error"
+TIM004 = "error"
 ```
 
-- `[<use_case>.severity]` maps a rule ID to `error`, `warning`, `info` or `pass` for that use case only. `info` and `pass` give `READY`.
+- `[<use_case>.severity]` maps a rule ID to `error`, `warning`, `info` or `pass` for that use case only. `info` and `pass` give `READY`. `pass` shows a note only and adds no finding row.
 - A rule listed in a severity table still needs a `suitable` or `review` entry for the use case to read it.
 - `--log-level {debug,info,warning,error,critical}` sets the verbosity of messages on stderr; the default is `warning`.
 - `--jobs N` sets the processes that decode a trace of 32 MiB or more; the default `0` uses one per core up to 8, and `1` reads in one process. The result does not depend on `N`.
@@ -318,8 +318,10 @@ chakra_linter traces/ --set KIN001.enabled=false --set STO007.severity=info
 ### Rule ID Policy
 
 - Rule IDs are a prefix of two or three capital letters plus three digits, such as `STO007`.
-  - Prefixes in use: `MET`, `DAG`, `KIN`, `COM`, `STO`, `OPS`, `ATT`.
+  - Prefixes in use: `MET`, `DAG`, `KIN` (device links), `TIM` (timing), `COM`, `STO`, `OPS`, `ATT`.
+  - A prefix groups rules by topic, and each family class owns one prefix, so `--list-rules` groups match the prefixes.
 - The linter evolves with tracing. New rules, retired rules and renamed rules are expected between releases.
+- Severity policy: a missing or undefined value is an error, a zero size is a warning because the size may be missing, and an unknown enum value is an error. Counts and notes use `info` or `pass`.
 - A retired ID is never reassigned; a new meaning takes a new ID.
 - No alias or deprecation map exists. A stale `[rules.*]` or `--set` entry logs a warning and is skipped, so a config file does not stop a run.
 - Consumers of the output, such as SARIF dashboards, key on the rule ID. Record any renumbering in the release notes.

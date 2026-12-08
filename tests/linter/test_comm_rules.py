@@ -54,7 +54,7 @@ def hits_of(nodes: list[tuple[int, dict]]) -> dict[tuple[str, int], int]:
     """Run the family; return {(rule, node type): count}."""
     built = [node(i, t, **a) for i, (t, a) in enumerate(nodes, 1)]
     hits, _ = run(CommRules(), built)
-    return {(h.rule, h.node_type): h.values["count"] for h in hits}
+    return {(h.rule, h.node_type): h.values["count"] for h in hits if h.rule != "COM009"}
 
 
 TYPES = (COMM_COLL_NODE, COMM_SEND_NODE, COMM_RECV_NODE)
@@ -115,7 +115,7 @@ def test_disabled_rule_emits_nothing_and_changes_no_other(off) -> None:
     for nodes in ([p] for p in pool):
         built = [node(i, t, **a) for i, (t, a) in enumerate(nodes, 1)]
         hits, _ = run(CommRules({off}), built)
-        got = {(h.rule, h.node_type): h.values["count"] for h in hits}
+        got = {(h.rule, h.node_type): h.values["count"] for h in hits if h.rule != "COM009"}
         assert got == {k: v for k, v in spec(nodes).items() if k[0] != off}
 
 
@@ -168,3 +168,20 @@ def test_replay_grade_of_missing_device_data_is_review_and_the_simulator_is_not_
     use_cases = shipped_use_cases()
     assert use_cases["replay"].impact("COM001", "error") == "REVIEW"
     assert use_cases["simulator"].impact("COM001", "error") == "NOT SUITABLE"
+
+
+def test_collective_counts_list_each_comm_type_most_frequent_first() -> None:
+    nodes = [
+        node(1, COMM_COLL_NODE, comm_type=0),
+        node(2, COMM_COLL_NODE, comm_type=2),
+        node(3, COMM_COLL_NODE, comm_type=2),
+        node(4, COMM_COLL_NODE, comm_type=99),
+        node(5, COMM_COLL_NODE),  # no comm_type: not counted
+        node(6, COMP_NODE, comm_type=2),  # not a collective
+    ]
+    hits, _ = run(CommRules(frozenset(f"COM00{n}" for n in range(1, 9))), nodes)
+    assert [(h.rule, h.values) for h in hits] == [
+        ("COM009", {"type": "ALL_GATHER", "count": 2}),
+        ("COM009", {"type": "ALL_REDUCE", "count": 1}),
+        ("COM009", {"type": "99", "count": 1}),
+    ]

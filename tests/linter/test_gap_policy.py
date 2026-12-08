@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 from chakra.src.linter import grading, linter, messages, rule_config
 from chakra.src.linter.catalog import shipped_rules
+from chakra.src.linter.linter_config import shipped_use_cases
 from chakra.src.linter.rule_family import Hit
 
 
@@ -26,7 +27,7 @@ def impacts(rule: str) -> dict[str, str]:
 def test_every_family_gap_rule_is_a_gap_in_the_catalog() -> None:
     from chakra.src.linter import rule_family
 
-    notes = {"OPS002", "MET012", "MET013", "MET014"}  # notes, not gaps
+    notes = {"OPS002", "MET012", "MET013", "COM009"}  # notes, not gaps
     needed = {rule for family in rule_family.FAMILIES for rule in family.checks} - notes
     # Fatal findings stop the scan before grading
     needed -= {"MET009", "MET010"}
@@ -40,11 +41,13 @@ def test_each_case_is_its_own_rule_with_a_flat_impact() -> None:
     assert impacts("OPS003") == {"replay": "NOT SUITABLE"}
     assert impacts("OPS006") == {"replay": "REVIEW"}
     assert impacts("KIN002") == {"simulator": "REVIEW", "analysis": "REVIEW"}
-    assert impacts("KIN004") == {"simulator": "REVIEW", "analysis": "NOT SUITABLE"}
+    assert impacts("KIN001") == {"simulator": "REVIEW", "analysis": "NOT SUITABLE"}
+    assert impacts("TIM001") == {"simulator": "REVIEW", "analysis": "NOT SUITABLE"}
 
 
 def test_a_suitable_rule_at_warning_gives_review() -> None:
-    assert impacts("KIN006") == {"simulator": "REVIEW", "analysis": "REVIEW"}
+    assert impacts("TIM004") == {"analysis": "REVIEW"}
+    assert impacts("COM007") == {"replay": "REVIEW", "simulator": "REVIEW", "analysis": "REVIEW"}
 
 
 def test_every_gap_rule_is_read_by_at_least_one_use_case() -> None:
@@ -74,7 +77,9 @@ def test_info_and_pass_hits_lower_no_use_case_level(tmp_path, severity) -> None:
     path = write_trace(tmp_path / "t.et", [node(i) for i in (1, 2, 3)])
     assert linter.lint_trace(path).gaps  # the bare trace has gaps to ignore
     settings = [f"{rule.id}.severity={severity}" for rule in shipped_rules().values() if not rule.required]
-    result = linter.lint_trace(path, rules=rule_config.apply_overrides(shipped_rules(), settings))
+    # A use case severity map regrades a rule on purpose, so the test drops the shipped maps
+    plain = {k: replace(v, severity={}) for k, v in shipped_use_cases().items()}
+    result = linter.lint_trace(path, rules=rule_config.apply_overrides(shipped_rules(), settings), use_cases=plain)
     assert not result.gaps
     assert all(result.status(c)[0] == grading.READY for c in result.use_cases)
     assert bool(result.findings) == (severity == "info")

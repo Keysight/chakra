@@ -63,11 +63,11 @@ def test_met007_flags_reversed_timestamps(tmp_path) -> None:
 
 
 def test_att001_reports_one_gap_per_missing_attribute(tmp_path) -> None:
-    attrs = [a for a in cpu_attrs() if a.name not in ("rf_id", "op_schema")]
+    attrs = [a for a in cpu_attrs() if a.name not in ("rf_id", "scope")]
     result = linter.lint_trace(write(tmp_path / "a.et", list(META.values()), attrs))
     found = [g.message for g in result.gaps if g.rule == "ATT001"]
     assert len(found) == 2
-    assert any("rf_id" in m for m in found) and any("op_schema" in m for m in found)
+    assert any("rf_id" in m for m in found) and any("scope" in m for m in found)
 
 
 def test_att001_exempts_device_nodes_but_not_is_cpu_op(tmp_path) -> None:

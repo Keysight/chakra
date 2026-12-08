@@ -14,12 +14,13 @@ from . import (
     metadata_rules,  # noqa: F401  (registers its family)
     replay_rules,  # noqa: F401  (registers its family)
     storage_rules,  # noqa: F401  (registers its family)
+    timing_rules,  # noqa: F401  (registers its family)
 )
 from .rule_config import Rule, RuleConfigError
 from .rule_family import FAMILIES
 
 # Rule ID prefixes in report order; integrity leads
-GROUP_ORDER = ("MET", "DAG", "KIN", "COM", "STO", "OPS", "ATT")
+GROUP_ORDER = ("MET", "DAG", "KIN", "TIM", "COM", "STO", "OPS", "ATT")
 
 
 @cache

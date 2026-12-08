@@ -94,11 +94,11 @@ def test_config_file_settings_apply_and_command_line_wins(tmp_path, capsys) -> N
     path = tmp_path / "linter.toml"
     path.write_text('[rules.STO007]\nseverity = "info"\n[rules.DAG005]\nenabled = false\n[replay]\n' + HEAD)
     assert linter.main(["--list-rules", "--config", str(path)]) == 0
-    lines = {ln.split()[0]: ln.split() for ln in capsys.readouterr().out.splitlines()}
+    lines = {ln.split()[0]: ln.split() for ln in capsys.readouterr().out.splitlines() if ln.startswith("  ")}
     assert lines["STO007"][2] == "info" and lines["DAG005"][3] == "disabled"
     argv = ["--list-rules", "--config", str(path), "--set", "STO007.severity=error"]
     assert linter.main(argv) == 0
-    line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("STO007"))
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("  STO007"))
     assert line.split()[2] == "error"
 
 
@@ -108,7 +108,7 @@ def test_a_required_rule_stays_enabled_in_the_config_file(tmp_path, capsys) -> N
     assert linter.main(["--list-rules", "--config", str(path)]) == 0
     captured = capsys.readouterr()
     assert "required" in captured.err
-    line = next(ln for ln in captured.out.splitlines() if ln.startswith("MET009"))
+    line = next(ln for ln in captured.out.splitlines() if ln.startswith("  MET009"))
     assert line.split()[3] == "enabled"
 
 
@@ -117,7 +117,7 @@ def test_unsupported_setting_does_not_stop_a_run(capsys) -> None:
     assert linter.main(argv) == 0
     captured = capsys.readouterr()
     assert "WARNING: ignored setting 'STO007.severity=loud'" in captured.err
-    line = next(ln for ln in captured.out.splitlines() if ln.startswith("DAG005"))
+    line = next(ln for ln in captured.out.splitlines() if ln.startswith("  DAG005"))
     assert line.split()[3] == "disabled"  # the valid setting still applied
 
 

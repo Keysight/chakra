@@ -124,4 +124,3 @@ def test_forward_dependency_flags(tmp_path: Path) -> None:
     ascending[0].ctrl_deps.append(3)
     index = read(write_trace(tmp_path / "b.et", ascending), 1).index
     assert index.forward_ctrl and not index.forward_data
-
