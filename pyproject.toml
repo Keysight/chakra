@@ -25,7 +25,7 @@ Documentation = "https://github.com/mlcommons/chakra/README.md"
 Repository = "https://github.com/mlcommons/chakra.git"
 
 [project.optional-dependencies]
-capture = ["torch>=2.1"]
+capture = ["torch>=2.4"]
 
 # The version comes from the newest git tag vX.Y.Z (see .github/workflows/tag_version.yml).
 [tool.setuptools_scm]
@@ -131,7 +131,7 @@ dev = [
     "twine==7.0.0",
     "hypothesis==6.170.17",
 ]
-capture = ["torch>=2.1"]
+capture = ["torch>=2.4"]
 
 [tool.uv]
 default-groups = ["dev", "capture"]

@@ -1614,13 +1614,13 @@ requires-dist = [
     { name = "networkx", specifier = "!=3.6.0" },
     { name = "protobuf", specifier = ">=6.31.1,<8" },
     { name = "pydot" },
-    { name = "torch", marker = "extra == 'capture'", specifier = ">=2.1" },
+    { name = "torch", marker = "extra == 'capture'", specifier = ">=2.4" },
     { name = "traceinsight", specifier = ">=0.6.1,<1.0" },
 ]
 provides-extras = ["capture"]
 
 [package.metadata.requires-dev]
-capture = [{ name = "torch", specifier = ">=2.1" }]
+capture = [{ name = "torch", specifier = ">=2.4" }]
 dev = [
     { name = "build", specifier = "==1.6.1" },
     { name = "hypothesis", specifier = "==6.170.17" },

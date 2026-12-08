@@ -130,7 +130,9 @@ def enable_storage_capture(
     like `dataset_root`. Defaults to the CHAKRA_CAPTURE_STORAGE_CHECKPOINT_ROOT environment
     variable when not passed.
 
-    Limits: DataLoader workers must use the ``fork`` start method. With ``spawn`` or
+    Limits: PyTorch 2.4 or later. Older versions lack ``torch.distributed.checkpoint.save``, the
+    ``execution_trace_observer`` argument of the profiler, or the time base in the trace.
+    DataLoader workers must use the ``fork`` start method. With ``spawn`` or
     ``forkserver`` the worker fails, because the worker-loop patch is not active in the child.
     """
     # Reset the metadata-emission guard so a new enable cycle re-emits.
