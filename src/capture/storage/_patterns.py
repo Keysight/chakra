@@ -21,7 +21,7 @@ KIND_GLOBAL_METADATA = "chakra_global_metadata"
 _KNOWN_KINDS = (KIND_STORAGE, KIND_BATCH, KIND_CHECKPOINT, KIND_GLOBAL_METADATA)
 
 
-def encode(kind: str, **fields: Any) -> str:
+def encode(kind: str, /, **fields: Any) -> str:
     """
     Encode a structured record_function name.
 
