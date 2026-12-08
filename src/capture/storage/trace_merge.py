@@ -327,8 +327,11 @@ def _recipes_from_nodes(nodes: list[dict]) -> dict[int, dict]:
     """
     recipes: dict[int, dict] = {}
     for n in nodes:
-        parsed = parse(n.get("name", ""))
-        if parsed is None or parsed[0] != "batch" or parsed[1].get("dl_kind") != "recipe":
+        name = n.get("name", "")
+        if not name.startswith("batch|"):
+            continue
+        parsed = parse(name)
+        if parsed is None or parsed[1].get("dl_kind") != "recipe":
             continue
         fields = parsed[1]
         if "recipe_b64" in fields:
@@ -434,8 +437,10 @@ def _batch_marks_by_key(
     found: dict[str, dict] = {"iter": {}, "consume": {}, "produce": {}}
     duplicates: set[tuple[str, tuple[int, ...]]] = set()
     for n in nodes:
+        if not n["name"].startswith("batch|"):
+            continue
         parsed = parse(n["name"])
-        if parsed is None or parsed[0] != "batch":
+        if parsed is None:
             continue
         fields = parsed[1]
         dl_kind = fields.get("dl_kind")
@@ -600,6 +605,8 @@ def _pair_batch_sync_edges(
     Returns the number of edges set.
     """
     iter_by_key, consume_by_key, produce_by_key = _batch_marks_by_key(nodes)
+    if not produce_by_key:
+        return 0
 
     def window_of(loader: int) -> int:
         recipe = recipes.get(loader) or {}

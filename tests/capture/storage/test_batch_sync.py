@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import chakra.src.capture.storage.batch_sync as batch_sync
 import pytest
 import torch
+from chakra.src.capture.storage._state import batch_position
 from chakra.src.capture.storage.dataset_wrapper import _WrappedDataset, wrap_dataset
 from torch.utils.data import DataLoader, Dataset, IterableDataset
 
@@ -27,34 +28,23 @@ class _FakeWorkerInfo:
 def test_produce_marker_carries_the_iterator_number_and_the_task_index(monkeypatch):
     # Worker 1 of 4. The state is the one the index queue wrapper keeps: loader 3, iterator 2, task 6.
     monkeypatch.setattr(batch_sync, "get_worker_info", lambda: _FakeWorkerInfo(1, 4))
-    batch_sync.set_loader_number(3)
-    batch_sync.set_iterator_number(2)
-    batch_sync.set_task_index(6)
+    batch_position.loader = 3
+    batch_position.iterator = 2
+    batch_position.task = 6
     assert batch_sync._produce_marker() == "batch|dl_kind=produce|loader=3|iterator=2|seq=6|worker_id=1"
     # The marker reads the state. It does not count the fetches itself.
     assert batch_sync._produce_marker() == "batch|dl_kind=produce|loader=3|iterator=2|seq=6|worker_id=1"
-    batch_sync.set_task_index(7)
+    batch_position.task = 7
     assert batch_sync._produce_marker() == "batch|dl_kind=produce|loader=3|iterator=2|seq=7|worker_id=1"
 
 
 def test_produce_marker_in_the_main_process_uses_worker_minus_one(monkeypatch):
     # No worker info (num_workers=0): the main process fetches. Its state sets the numbers.
     monkeypatch.setattr(batch_sync, "get_worker_info", lambda: None)
-    batch_sync.set_loader_number(1)
-    batch_sync.set_iterator_number(1)
-    batch_sync.set_task_index(3)
+    batch_position.loader = 1
+    batch_position.iterator = 1
+    batch_position.task = 3
     assert batch_sync._produce_marker() == "batch|dl_kind=produce|loader=1|iterator=1|seq=3|worker_id=-1"
-
-
-def test_the_loader_number_is_set_and_read_back():
-    batch_sync.set_loader_number(2)
-    assert batch_sync.get_loader_number() == 2
-
-
-def test_next_iterator_number_adds_one():
-    batch_sync.set_iterator_number(4)
-    batch_sync.next_iterator_number()
-    assert batch_sync.get_iterator_number() == 5
 
 
 class _Toy(Dataset):

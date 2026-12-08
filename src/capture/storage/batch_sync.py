@@ -16,7 +16,7 @@ with a batch_produce region
 ``<L>`` is the loader number: the order in which this process first called ``iter()``
 on its loaders, from 0. ``<I>`` is the iterator number: the count of ``iter()`` calls
 on that loader, from 0. ``<S>`` is the task index in that iterator. The worker does
-not count or guess these numbers. It reads them from the process state below. The index queue wrapper of
+not count or guess these numbers. It reads them from ``_state.batch_position``. The index queue wrapper of
 dataloader_tracker sets the state from each task that the worker takes from its queue.
 In the main process (``num_workers=0``), the main side sets the state.
 
@@ -38,6 +38,7 @@ from torch.profiler import record_function
 from torch.utils.data import get_worker_info
 
 from ._patterns import KIND_BATCH, encode
+from ._state import batch_position
 
 
 def _maybe_wrap_fetcher_dataset(fetcher) -> None:
@@ -68,55 +69,6 @@ _INSTALLED = False
 _ORIG_MAP_FETCH: Any = None
 _ORIG_ITER_FETCH: Any = None
 
-# Process-local numbers of the batch that this process fetches now. A worker gets
-# the iterator number and the task index from its index queue wrapper. Main sets
-# all three before each ``next()`` of a loader without workers. Main also sets the
-# loader number and the iterator number before ``iter()``: torch forks the workers
-# inside ``iter()``, and a forked worker inherits them. A worker serves one loader
-# for its whole life, so it keeps the loader number.
-_LOADER_NUMBER = 0
-_ITERATOR_NUMBER = 0
-_TASK_INDEX = 0
-
-
-def set_loader_number(number: int) -> None:
-    """Set the number of the current loader."""
-    global _LOADER_NUMBER
-    _LOADER_NUMBER = number
-
-
-def get_loader_number() -> int:
-    """Return the number of the current loader."""
-    return _LOADER_NUMBER
-
-
-def set_iterator_number(number: int) -> None:
-    """Set the number of the current iterator of the loader."""
-    global _ITERATOR_NUMBER
-    _ITERATOR_NUMBER = number
-
-
-def get_iterator_number() -> int:
-    """Return the number of the current iterator."""
-    return _ITERATOR_NUMBER
-
-
-def next_iterator_number() -> None:
-    """Add 1 to the iterator number. A persistent worker does this when its loader starts a new iterator."""
-    global _ITERATOR_NUMBER
-    _ITERATOR_NUMBER += 1
-
-
-def set_task_index(index: int) -> None:
-    """Set the index of the current task in the current iterator."""
-    global _TASK_INDEX
-    _TASK_INDEX = index
-
-
-def get_task_index() -> int:
-    """Return the index of the current task in the current iterator."""
-    return _TASK_INDEX
-
 
 def _produce_marker() -> str:
     """
@@ -132,9 +84,9 @@ def _produce_marker() -> str:
     return encode(
         KIND_BATCH,
         dl_kind="produce",
-        loader=_LOADER_NUMBER,
-        iterator=_ITERATOR_NUMBER,
-        seq=_TASK_INDEX,
+        loader=batch_position.loader,
+        iterator=batch_position.iterator,
+        seq=batch_position.task,
         worker_id=wid,
     )
 

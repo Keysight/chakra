@@ -5,12 +5,10 @@
 from __future__ import annotations
 
 import importlib.util
-import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
-from chakra.src.capture.storage import _state
+from chakra.src.capture.storage import _state, marks
 from chakra.src.capture.storage.fs_op_result import fold_fs_op_results
 
 # torch is the optional ``capture`` extra. Without it, collect none of these tests, except the storage pass tests:
@@ -28,16 +26,27 @@ def _reset_capture_state():
     _state.set_rank(None)
     _state.set_world_size(None)
     _state.set_batch_id(None)
-    # batch_sync needs torch, so do not import it here. Reset it only when a test loaded it.
-    batch_sync = sys.modules.get("chakra.src.capture.storage.batch_sync")
-    if batch_sync is not None:
-        batch_sync.set_loader_number(0)
-        batch_sync.set_iterator_number(0)
-        batch_sync.set_task_index(0)
-    # The same for the loader counter of the tracker.
-    tracker: Any = sys.modules.get("chakra.src.capture.storage.dataloader_tracker")
-    if tracker is not None:
-        tracker._LOADER_COUNT = 0
+    _state.batch_position.reset()
+
+
+class _MarkRecorder(marks.Listener):
+    def __init__(self):
+        self.seen: list[tuple] = []
+
+    def on_enter(self, kind, ident, fields):
+        self.seen.append(("enter", kind, ident))
+
+    def on_exit(self, kind, ident, fields):
+        self.seen.append(("exit", kind, ident))
+
+
+@pytest.fixture
+def recorder():
+    """Record the mark events that the test sends."""
+    recorder = _MarkRecorder()
+    marks.subscribe(recorder)
+    yield recorder
+    marks.unsubscribe(recorder)
 
 
 class CapturedNames:
@@ -105,36 +114,9 @@ def capture_record_function():
 
 def _patched_symbols() -> dict[str, object]:
     """Return every symbol that the capture patches, by name. ``os.fdatasync`` is there only where it exists."""
-    import builtins
-    import io
-    import os
+    import _capture_child  # needs torch, so import it here and not at module level
 
-    import torch
-    import torch.distributed.checkpoint as dcp
-    from torch.distributed.checkpoint import state_dict_saver
-    from torch.utils.data import DataLoader
-    from torch.utils.data._utils import fetch, worker
-
-    symbols = {
-        "builtins.open": builtins.open,
-        "io.open": io.open,
-        "os.open": os.open,
-        "os.fsync": os.fsync,
-        "os.pread": os.pread,
-        "os.pwrite": os.pwrite,
-        "torch.save": torch.save,
-        "torch.load": torch.load,
-        "dcp.save": dcp.save,
-        "state_dict_saver.save": state_dict_saver.save,
-        "DataLoader.__iter__": DataLoader.__iter__,
-        "worker._worker_loop": worker._worker_loop,
-        "_MapDatasetFetcher.fetch": fetch._MapDatasetFetcher.fetch,
-        "_IterableDatasetFetcher.fetch": fetch._IterableDatasetFetcher.fetch,
-    }
-    fdatasync = getattr(os, "fdatasync", None)
-    if fdatasync is not None:
-        symbols["os.fdatasync"] = fdatasync
-    return symbols
+    return _capture_child._symbols()
 
 
 @pytest.fixture

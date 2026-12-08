@@ -36,7 +36,16 @@ from ._patterns import (
     KIND_STORAGE,
     encode,
 )
-from ._state import capture_suppressed, get_backend_hint, get_rank, get_target, get_worker_id, get_world_size
+from ._state import (
+    capture_suppressed,
+    checkpoint_scope,
+    get_backend_hint,
+    get_rank,
+    get_target,
+    get_worker_id,
+    get_world_size,
+    next_op_id,
+)
 from .fs_op_result import RESULT_FS_OP
 
 _local = threading.local()
@@ -184,11 +193,6 @@ def storage_op_region(**fields) -> Iterator[None]:
     if capture_suppressed():
         yield
         return
-    # Lazy import to avoid the import cycle (enable.py imports the hook
-    # modules, which import this module). ``marks`` is a leaf, imported at
-    # module level.
-    from ._state import next_op_id
-
     _ensure_global_metadata_emitted()
     op_id = next_op_id()
     marks.enter("op", op_id)
@@ -217,8 +221,6 @@ def batch_region(**fields) -> Iterator[None]:
     if capture_suppressed():
         yield
         return
-    from ._state import next_op_id
-
     _ensure_global_metadata_emitted()
     op_id = next_op_id()
     marks.enter("op", op_id)
@@ -243,8 +245,6 @@ def checkpoint_region(**fields) -> Iterator[None]:
     if capture_suppressed():
         yield
         return
-    from ._state import checkpoint_scope, next_op_id
-
     _ensure_global_metadata_emitted()
     op_id = next_op_id()
     marks.enter("op", op_id)

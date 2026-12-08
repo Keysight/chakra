@@ -18,7 +18,7 @@ Two coupled monkey-patches are installed by ``install_dataloader_tracker``:
    two loaders in one process do not share keys.
 2. ``torch.utils.data._utils.worker._worker_loop`` — wraps the worker
    loop function. It replaces the index queue of the worker with a thin
-   wrapper (``_IndexQueueSpy``) that tells ``batch_sync`` the iterator number and
+   wrapper (``_IndexQueueSpy``) that records in ``_state`` the iterator number and
    the task index of each task, so that the ``produce`` marker carries the
    same numbers as the ``consume`` marker of main. The index queue wrapper only
    reports these numbers. The worker-loop wrapper flushes the worker's ETObserver
@@ -58,9 +58,10 @@ from torch.profiler.profiler import (
 )
 from torch.utils.data import DataLoader
 
-from . import batch_sync, marks
+from . import marks
 from ._emit import emit_batch
 from ._state import (
+    batch_position,
     get_rank,
     set_batch_id,
     set_worker_id,
@@ -77,10 +78,6 @@ _INSTALLED = False
 # chrome trace.
 _WORKER_PROFILE: object | None = None
 _WORKER_DEVICE_PATH: str | None = None
-
-# Main-process count of the loaders that have called iter(). The first iter() call
-# on a loader gives it the next number.
-_LOADER_COUNT = 0
 
 
 def _current_epoch(loader: DataLoader) -> int:
@@ -101,11 +98,10 @@ def _current_epoch(loader: DataLoader) -> int:
 
 def _loader_number(loader: DataLoader) -> int:
     """Return the number of the loader in this process. The first call on a loader gives it the next number."""
-    global _LOADER_COUNT
     number = getattr(loader, "_chakra_capture_loader_number", None)
     if number is None:
-        number = _LOADER_COUNT
-        _LOADER_COUNT += 1
+        number = batch_position.loader_count
+        batch_position.loader_count += 1
         loader._chakra_capture_loader_number = number
     return number
 
@@ -118,8 +114,8 @@ def _wrapped_iter(self: DataLoader):
     loader_number = _loader_number(self)
     iterator_number = getattr(self, "_chakra_capture_iterator_count", -1) + 1
     self._chakra_capture_iterator_count = iterator_number
-    batch_sync.set_loader_number(loader_number)
-    batch_sync.set_iterator_number(iterator_number)
+    batch_position.loader = loader_number
+    batch_position.iterator = iterator_number
     base = _ORIG_ITER(self)
 
     class _BatchedIter:
@@ -129,6 +125,8 @@ def _wrapped_iter(self: DataLoader):
             self._loader_number = loader_number
             self._iterator_number = iterator_number
             self._epoch_seq = -1  # per-epoch batch counter; drives the iter trigger
+            # A multi-process loader that is not in order can return any task: its consume mark has no seq.
+            self._unordered = loader.num_workers > 0 and not getattr(loader, "in_order", True)
 
         def __iter__(self):
             return self
@@ -138,9 +136,9 @@ def _wrapped_iter(self: DataLoader):
             set_batch_id(self._epoch_seq)
             # A loader without workers fetches inside next(): its produce marker reads
             # these numbers, so set them for this iterator each time (loaders can be used in turn).
-            batch_sync.set_loader_number(self._loader_number)
-            batch_sync.set_iterator_number(self._iterator_number)
-            batch_sync.set_task_index(self._epoch_seq)
+            batch_position.loader = self._loader_number
+            batch_position.iterator = self._iterator_number
+            batch_position.task = self._epoch_seq
             if self._epoch_seq == 0:
                 # Recipe + iter markers ride the first __next__ rather than loader
                 # construction or iter(): the loader is typically built (and its
@@ -174,12 +172,11 @@ def _wrapped_iter(self: DataLoader):
             # task indexes). Without an integer _rcvd_idx, the batch count is the task index.
             # A multi-process loader that is not in order can return any task, and
             # _rcvd_idx does not tell which one: the mark then has no seq.
-            if self._loader.num_workers > 0 and not getattr(self._loader, "in_order", True):
-                emit_batch(dl_kind="consume", loader=self._loader_number, iterator=self._iterator_number)
-                return item
-            rcvd_idx = getattr(self._inner, "_rcvd_idx", None)
-            seq = rcvd_idx - 1 if isinstance(rcvd_idx, int) else self._epoch_seq
-            emit_batch(dl_kind="consume", loader=self._loader_number, iterator=self._iterator_number, seq=seq)
+            seq: dict[str, int] = {}
+            if not self._unordered:
+                rcvd_idx = getattr(self._inner, "_rcvd_idx", None)
+                seq["seq"] = rcvd_idx - 1 if isinstance(rcvd_idx, int) else self._epoch_seq
+            emit_batch(dl_kind="consume", loader=self._loader_number, iterator=self._iterator_number, **seq)
             return item
 
     return _BatchedIter(base, self)
@@ -187,7 +184,7 @@ def _wrapped_iter(self: DataLoader):
 
 class _IndexQueueSpy:
     """
-    Wrap the index queue of a worker. Tell batch_sync the numbers of each task that the worker takes.
+    Wrap the index queue of a worker. Record in ``_state.batch_position`` the numbers of each task.
 
     The worker loop only calls ``index_queue.get(timeout=...)``. An item is ``None``
     (stop), a ``_ResumeIteration`` (a persistent worker starts a new iterator), or a
@@ -203,9 +200,9 @@ class _IndexQueueSpy:
     def get(self, *args: Any, **kwargs: Any) -> Any:
         item = self._queue.get(*args, **kwargs)
         if isinstance(item, _torch_worker_mod._ResumeIteration):
-            batch_sync.next_iterator_number()
+            batch_position.iterator += 1
         elif isinstance(item, tuple):
-            batch_sync.set_task_index(item[0])
+            batch_position.task = item[0]
         return item
 
     def __getattr__(self, name: str) -> Any:

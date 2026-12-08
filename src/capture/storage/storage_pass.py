@@ -48,6 +48,8 @@ from chakra.schema.protobuf.storage_pb2 import (
     PageOp,
 )
 
+from ._patterns import decode_value
+
 # Stamped into GlobalMetadata by apply_storage_pass. Bump on contract changes.
 STORAGE_SCHEMA_VERSION = "typed-storage-v1"
 
@@ -120,8 +122,7 @@ def _parse(name: str) -> tuple[str, dict[str, str]] | None:
         if "=" not in part:
             return None
         k, _, v = part.partition("=")
-        # Undo the escape of _patterns.encode: '%7C' is '|', then '%25' is '%'.
-        fields[k] = v.replace("%7C", "|").replace("%25", "%")
+        fields[k] = decode_value(v)
     return head, fields
 
 
