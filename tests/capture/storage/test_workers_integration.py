@@ -62,6 +62,11 @@ def _mark_fields(node: dict, dl_kind: str) -> dict[str, str] | None:
     return None
 
 
+def _marks_with_nodes(nodes: list[dict], dl_kind: str) -> list[tuple[dict, dict[str, str]]]:
+    """Return each ``batch|dl_kind=<dl_kind>`` node with its fields, in node order."""
+    return [(node, fields) for node in nodes if (fields := _mark_fields(node, dl_kind)) is not None]
+
+
 def _process_ids(nodes: list[dict]) -> set[int]:
     """Return the worker_id of every process that has a node: from the name, or from the stamped attr."""
     ids = set()
@@ -91,6 +96,62 @@ def _storage_ops(nodes: list[dict]) -> list[tuple[dict, dict[str, str]]]:
         if parsed is not None and parsed[0] == "storage_op":
             found.append((node, parsed[1]))
     return found
+
+
+_Key = tuple[int, int]  # (iterator, seq)
+_PREFETCH_WINDOW = 4  # prefetch_factor 2 * 2 workers
+
+
+def _by_key(nodes: list[dict], dl_kind: str, loader: int = 0) -> dict[_Key, dict]:
+    """Return the ``produce`` or ``consume`` node of each (iterator, seq) key of a loader. A key has one node."""
+    found: dict[_Key, dict] = {}
+    for node in nodes:
+        mark = _mark_fields(node, dl_kind)
+        if mark is not None and int(mark["loader"]) == loader:
+            key = (int(mark["iterator"]), int(mark["seq"]))
+            assert key not in found, f"two {dl_kind} nodes with the key {key}"
+            found[key] = node
+    return found
+
+
+def _iter_nodes(nodes: list[dict], loader: int = 0) -> dict[int, dict]:
+    """Return the ``iter`` node of each iterator of one loader."""
+    return {
+        int(m["iterator"]): node
+        for node in nodes
+        if (m := _mark_fields(node, "iter")) is not None and int(m["loader"]) == loader
+    }
+
+
+def _subtree_ids(nodes: list[dict], root_id: int) -> set[int]:
+    """Return the id of the node and the ids of all its descendants."""
+    children: dict[int, list[int]] = {}
+    for node in nodes:
+        children.setdefault(node["ctrl_deps"], []).append(node["id"])
+    found, stack = set(), [root_id]
+    while stack:
+        current = stack.pop()
+        found.add(current)
+        stack.extend(children.get(current, []))
+    return found
+
+
+def _assert_data_edge(nodes: list[dict], consume: dict, produce: dict) -> None:
+    """The consume depends on the last node (the highest id) of the subtree of its produce."""
+    subtree = _subtree_ids(nodes, produce["id"])
+    assert consume["inter_thread_dep"] == max(subtree)
+    assert len(subtree) > 1  # the produce has nodes under it: the edge is not on the mark itself
+
+
+def _assert_prefetch_edges(nodes: list[dict], loader: int = 0) -> None:
+    """Every produce of the loader, also one without a consume, has the prefetch edge that the window rule gives."""
+    consumes = _by_key(nodes, "consume", loader)
+    iters = _iter_nodes(nodes, loader)
+    for (iterator, seq), produce in _by_key(nodes, "produce", loader).items():
+        expected = iters[iterator]
+        if seq >= _PREFETCH_WINDOW and (iterator, seq - _PREFETCH_WINDOW) in consumes:
+            expected = consumes[(iterator, seq - _PREFETCH_WINDOW)]
+        assert produce["inter_thread_dep"] == expected["id"], (iterator, seq)
 
 
 def _assert_worker_files_parse(out: Path) -> None:
@@ -126,9 +187,16 @@ def test_normal_run_merges_both_workers(tmp_path):
     assert sorted(int(m["idx"]) for m in getitems) == list(range(_NUM_ITEMS))
     # Round robin: batch K goes to worker K mod 2, and a batch has 2 items.
     assert {int(m["idx"]): int(m["worker_id"]) for m in getitems} == {idx: (idx // 2) % 2 for idx in range(_NUM_ITEMS)}
-    assert [int(m["seq"]) for m in _marks(nodes, "consume")] == list(range(_NUM_BATCHES))
-    assert sorted(int(m["seq"]) for m in _marks(nodes, "produce")) == list(range(_NUM_BATCHES))
-    assert [int(m["epoch"]) for m in _marks(nodes, "iter")] == [0]
+    # One loader in the process: every mark has loader number 0.
+    for dl_kind in ("recipe", "iter", "consume", "produce"):
+        assert {m["loader"] for m in _marks(nodes, dl_kind)} == {"0"}, dl_kind
+    assert [(int(m["iterator"]), int(m["seq"])) for m in _marks(nodes, "consume")] == [
+        (0, seq) for seq in range(_NUM_BATCHES)
+    ]
+    assert sorted((int(m["iterator"]), int(m["seq"])) for m in _marks(nodes, "produce")) == [
+        (0, seq) for seq in range(_NUM_BATCHES)
+    ]
+    assert [(int(m["epoch"]), int(m["iterator"])) for m in _marks(nodes, "iter")] == [(0, 0)]
     assert len(_marks(nodes, "recipe")) == 1
 
     # Each item is read in its worker: one open, one read and one close of its file. Each worker
@@ -150,20 +218,16 @@ def test_normal_run_merges_both_workers(tmp_path):
 
     # Each consume mark depends on the last node under its produce: the same batch, in the worker
     # that made it. Its id is not below the id of the produce mark.
-    produce_by_seq = {int(m["seq"]): node for node in nodes if (m := _mark_fields(node, "produce")) is not None}
+    produces = _by_key(nodes, "produce")
     node_by_id = {node["id"]: node for node in nodes}
-    for node in nodes:
-        mark = _mark_fields(node, "consume")
-        if mark is None:
-            continue
-        produce = produce_by_seq[int(mark["seq"])]
-        dependency = node_by_id[node["inter_thread_dep"]]
-        assert dependency["id"] >= produce["id"]
-        assert _worker_id(dependency) == _worker_id(produce) == int(mark["seq"]) % 2
+    for key, consume in _by_key(nodes, "consume").items():
+        _assert_data_edge(nodes, consume, produces[key])
+        assert _worker_id(node_by_id[consume["inter_thread_dep"]]) == _worker_id(produces[key]) == key[1] % 2
+    _assert_prefetch_edges(nodes)
 
 
 @pytest.mark.integration
-def test_early_stop_keeps_the_worker_files_valid(tmp_path):
+def test_early_stop_merges_and_keeps_the_batches_that_main_never_consumed(tmp_path):
     seen = _run_scenario("early_stop", tmp_path)
 
     assert seen["error"] is None
@@ -172,15 +236,26 @@ def test_early_stop_keeps_the_worker_files_valid(tmp_path):
     assert seen["not_restored"] == []
     _assert_worker_files_parse(tmp_path)
     main_nodes = _load(tmp_path / "host_rank0.json")["nodes"]
-    assert [int(m["seq"]) for m in _marks(main_nodes, "consume")] == [0]
+    assert [(int(m["iterator"]), int(m["seq"])) for m in _marks(main_nodes, "consume")] == [(0, 0)]
 
-    # This assert records the observed behaviour. The workers have fetched batches that main never
-    # consumed, so the merge refuses the trace. This is a known limit of the product: the error
-    # text of the merge names the case ("left early"). A product fix must change this test.
-    assert seen["merged"] is None
-    assert seen["merge_error"]["type"] == "ValueError"
-    assert "batch produce and consume seqs do not match" in seen["merge_error"]["text"]
-    assert not (tmp_path / "host_rank0_merged.json").exists()
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    assert seen["merged"] == ["host_rank0_merged.json"]
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    consumes = _by_key(nodes, "consume")
+    produces = _by_key(nodes, "produce")
+    # Consume 0 has a data-return edge into its produce subtree. The workers also fetched the
+    # batches that main never consumed: their produces are in the trace. How many they fetched
+    # before main stopped them depends on timing: the queue holds 4 tasks, and main queues one more
+    # after batch 0. So the count is a range, and the rest of the asserts hold for any count.
+    assert list(consumes) == [(0, 0)]
+    assert (0, 0) in produces
+    _assert_data_edge(nodes, consumes[(0, 0)], produces[(0, 0)])
+    assert 1 <= len(produces) <= _PREFETCH_WINDOW + 1
+    assert all(iterator == 0 for iterator, _ in produces)
+    for (_, seq), produce in produces.items():
+        assert _worker_id(produce) == seq % 2
+    _assert_prefetch_edges(nodes)
 
 
 @pytest.mark.integration
@@ -205,9 +280,17 @@ def test_persistent_workers_keep_one_set_of_files_over_two_epochs(tmp_path):
     assert _process_ids(nodes) == {_MAIN_PROCESS, 0, 1}
     getitems = _marks(nodes, "getitem")
     assert sorted(int(m["idx"]) for m in getitems) == sorted(list(range(_NUM_ITEMS)) * 2)
-    assert [int(m["epoch"]) for m in _marks(nodes, "iter")] == [0, 1]
-    assert [int(m["seq"]) for m in _marks(nodes, "consume")] == list(range(2 * _NUM_BATCHES))
+    assert [(int(m["epoch"]), int(m["iterator"])) for m in _marks(nodes, "iter")] == [(0, 0), (1, 1)]
+    # The numbers restart in each iterator.
+    keys = [(iterator, seq) for iterator in range(2) for seq in range(_NUM_BATCHES)]
+    assert [(int(m["iterator"]), int(m["seq"])) for m in _marks(nodes, "consume")] == keys
+    assert sorted(_by_key(nodes, "produce")) == keys
     assert len(_marks(nodes, "recipe")) == 1
+    produces = _by_key(nodes, "produce")
+    for key, consume in _by_key(nodes, "consume").items():
+        _assert_data_edge(nodes, consume, produces[key])
+        assert _worker_id(produces[key]) == key[1] % 2
+    _assert_prefetch_edges(nodes)
 
 
 @pytest.mark.integration
@@ -221,15 +304,24 @@ def test_getitem_error_in_a_worker_reaches_main(tmp_path):
     assert seen["items"] == [0, 1, 2, 3]
     assert seen["not_restored"] == []
 
-    # These asserts record the observed behaviour. The worker that raised goes on and
-    # finalizes its files, so every file parses. The merge refuses the trace, because
-    # the workers fetched batches that main never consumed. This is a known limit of the
-    # product: the error text of the merge names the case. A product fix must change this test.
+    # The worker that raised goes on and finalizes its files, so every file parses.
     _assert_worker_files_parse(tmp_path)
     _load(tmp_path / "host_rank0.json")
-    assert seen["merged"] is None
-    assert seen["merge_error"]["type"] == "ValueError"
-    assert "batch produce and consume seqs do not match" in seen["merge_error"]["text"]
+
+    # The merge passes. All 4 tasks were queued at the start, so the workers fetched all 4 batches,
+    # also batch 2 that raised and batch 3 behind it. Main consumed batches 0 and 1 only.
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    assert seen["merged"] == ["host_rank0_merged.json"]
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    consumes = _by_key(nodes, "consume")
+    produces = _by_key(nodes, "produce")
+    assert list(consumes) == [(0, 0), (0, 1)]
+    assert sorted(produces) == [(0, seq) for seq in range(_NUM_BATCHES)]
+    for key, consume in consumes.items():
+        _assert_data_edge(nodes, consume, produces[key])
+        assert _worker_id(produces[key]) == key[1] % 2
+    _assert_prefetch_edges(nodes)
 
 
 @pytest.mark.integration
@@ -248,23 +340,43 @@ def test_worker_that_dies_raises_in_main_and_does_not_hang(tmp_path):
     assert seen["items"] == [0, 1, 2, 3][: 2 * seen["batches"]]
     assert seen["not_restored"] == []
 
-    # These asserts record the observed behaviour. Index 5 is in batch 2, and worker 0 fetches
-    # it, so worker 0 dies. Its host file has no closing brackets and does not parse, and it
-    # wrote no device file. Worker 1 and main finish their files. The merge fails on the host
-    # file of worker 0: one broken worker file stops the merge of the whole rank. This is the
-    # observed behaviour.
+    # Index 5 is in batch 2, and worker 0 fetches it, so worker 0 dies. Its host file has no
+    # closing brackets and does not parse, and it wrote no device file. Worker 1 and main finish
+    # their files.
     assert "device_rank0_w0.json" not in seen["files"]
     with pytest.raises(json.JSONDecodeError):
         _load(tmp_path / "host_rank0_w0.json")
     _load(tmp_path / "host_rank0_w1.json")
     _load(tmp_path / "device_rank0_w1.json")
     _load(tmp_path / "host_rank0.json")
-    assert seen["merged"] is None
-    assert seen["merge_error"]["type"] == "JSONDecodeError"
+
+    # The merge skips the file of worker 0 and says so. The rest of the rank is merged.
+    assert seen["merge_error"] is None
+    assert seen["merged"] == ["host_rank0_merged.json"]
+    (warning,) = seen["merge_warnings"]
+    assert "host_rank0_w0.json" in warning
+    assert "worker trace is skipped" in warning
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    assert _process_ids(nodes) == {_MAIN_PROCESS, 1}
+    produces = _by_key(nodes, "produce")
+    # Worker 1 fetches the odd seqs. It has fetched seq 1 for sure when main is in the loop and
+    # seq 3 unless main stopped the workers first, so the set is a range.
+    assert (0, 1) in produces
+    assert {seq for _, seq in produces} <= {1, 3}
+    assert all(_worker_id(node) == 1 for node in produces.values())
+    # A consume of worker 1 has its data-return edge. A consume of the dead worker 0 has no produce, so no edge.
+    consumes = _by_key(nodes, "consume")
+    assert len(consumes) == seen["batches"]
+    for key, consume in consumes.items():
+        if key[1] % 2 == 1:
+            _assert_data_edge(nodes, consume, produces[key])
+        else:
+            assert "inter_thread_dep" not in consume
+    _assert_prefetch_edges(nodes)
 
 
 @pytest.mark.integration
-def test_iterable_dataset_reaches_main_once_per_item_but_the_merge_fails(tmp_path):
+def test_iterable_dataset_pairs_each_consume_with_the_produce_of_its_worker(tmp_path):
     seen = _run_scenario("iterable", tmp_path)
 
     assert seen["error"] is None
@@ -274,13 +386,159 @@ def test_iterable_dataset_reaches_main_once_per_item_but_the_merge_fails(tmp_pat
     _assert_worker_files_parse(tmp_path)
     _load(tmp_path / "host_rank0.json")
 
-    # This assert records a KNOWN BUG of the product. With workers, an IterableDataset run can
-    # never be merged, also when the run is clean. The last fetch of each worker ends with
-    # StopIteration, and the fetch patch marks it as a produce. Main never consumes it, so the
-    # merge refuses the trace (produce seqs 4 and 5). A product fix must change this test.
-    assert seen["merged"] is None
-    assert seen["merge_error"]["type"] == "ValueError"
-    assert "2 produce seqs have no consume (first [4, 5])" in seen["merge_error"]["text"]
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    assert seen["merged"] == ["host_rank0_merged.json"]
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    consumes = _by_key(nodes, "consume")
+    produces = _by_key(nodes, "produce")
+    assert len(consumes) == _NUM_BATCHES
+    # Each worker fetches its 2 batches, then fetches once more and gets StopIteration. The fetch
+    # patch marks that fetch as a produce, and main never consumes it: 2 produces without a consume.
+    assert len(produces) == _NUM_BATCHES + 2
+    assert len(set(produces) - set(consumes)) == 2
+    assert set(consumes) <= set(produces)
+    # Worker w holds the items w, w + 2, ...: an even item came from worker 0 and an odd item from worker 1.
+    # Main got the batches in the order of the consume marks, 2 items in each.
+    for index, (key, consume) in enumerate(consumes.items()):
+        batch_items = seen["items"][2 * index : 2 * index + 2]
+        assert len({item % 2 for item in batch_items}) == 1
+        assert _worker_id(produces[key]) == batch_items[0] % 2
+        _assert_data_edge(nodes, consume, produces[key])
+    _assert_prefetch_edges(nodes)
+
+
+@pytest.mark.integration
+def test_odd_epochs_of_persistent_workers_pair_by_iterator_and_seq(tmp_path):
+    seen = _run_scenario("odd_epoch", tmp_path)
+
+    assert seen["error"] is None
+    assert seen["not_restored"] == []
+    assert seen["batches"] == 6
+    assert sorted(seen["items"]) == sorted(list(range(6)) * 2)
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    keys = [(iterator, seq) for iterator in range(2) for seq in range(3)]
+    consumes = _by_key(nodes, "consume")
+    produces = _by_key(nodes, "produce")
+    assert sorted(consumes) == sorted(produces) == keys
+    # A guess that counts over the life of the worker would give worker 0 the seqs 0, 2, 4, 6 in
+    # a row, and so would number the second epoch wrong. The numbers restart in each iterator:
+    # task seq goes to worker seq % 2 in both epochs, and a batch has the items 2 * seq and 2 * seq + 1.
+    getitems = _marks_with_nodes(nodes, "getitem")
+    for key, consume in consumes.items():
+        _assert_data_edge(nodes, consume, produces[key])
+        assert _worker_id(produces[key]) == key[1] % 2
+        subtree = _subtree_ids(nodes, produces[key]["id"])
+        assert sorted(int(m["idx"]) for node, m in getitems if node["id"] in subtree) == [2 * key[1], 2 * key[1] + 1]
+    _assert_prefetch_edges(nodes)
+
+
+@pytest.mark.integration
+def test_unbalanced_iterable_pairs_each_consume_with_the_worker_that_made_its_items(tmp_path):
+    seen = _run_scenario("unbalanced_iterable", tmp_path)
+
+    assert seen["error"] is None
+    assert seen["not_restored"] == []
+    assert sorted(seen["items"]) == list(range(_capture_child.UNBALANCED_NUM_ITEMS))
+    assert seen["batches"] == 6
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    consumes = _by_key(nodes, "consume")
+    produces = _by_key(nodes, "produce")
+    assert len(consumes) == 6
+    assert set(consumes) <= set(produces)
+    # Worker 0 has the items 0 and 1: 1 batch. Worker 1 has the items 2 to 11: 5 batches. After
+    # worker 0 ends, it gets no more tasks, so the task indexes that worker 1 gets after that are
+    # not the indexes of a round robin (a count of the fetches of each worker would number the
+    # last batches of worker 1 wrong). The test does not fix the seqs, because they depend on
+    # when main sees the end of worker 0. It checks the owner of each batch through its
+    # items instead: the item values that main received (2 in each batch, in the order of the consume
+    # marks) and the worker_id that the produce carries.
+    for index, (key, consume) in enumerate(consumes.items()):
+        batch_items = seen["items"][2 * index : 2 * index + 2]
+        owner = 0 if batch_items[0] < 2 else 1
+        assert [item < 2 for item in batch_items] == [owner == 0] * 2
+        assert _worker_id(produces[key]) == owner
+        _assert_data_edge(nodes, consume, produces[key])
+    assert sorted(_worker_id(produces[key]) for key in consumes) == [0, 1, 1, 1, 1, 1]
+    _assert_prefetch_edges(nodes)
+
+
+@pytest.mark.integration
+def test_a_loader_that_is_not_in_order_has_no_data_edge_on_its_consumes(tmp_path):
+    seen = _run_scenario("out_of_order", tmp_path)
+
+    assert seen["error"] is None
+    assert seen["not_restored"] == []
+    assert seen["batches"] == _NUM_BATCHES
+    assert sorted(seen["items"]) == list(range(_NUM_ITEMS))  # every item reaches main once
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    consumes = _marks_with_nodes(nodes, "consume")
+    assert len(consumes) == _NUM_BATCHES
+    produces = _by_key(nodes, "produce")
+    assert sorted(produces) == [(0, seq) for seq in range(_NUM_BATCHES)]
+    if seen["out_of_order"]:
+        # A torch with in_order=False: the loader returns batches as they arrive, so a consume has no seq.
+        assert all("seq" not in fields for _, fields in consumes)
+        assert all("inter_thread_dep" not in node for node, _ in consumes)
+        # The 4 batches fit in the prefetch window: each produce waits for the iter marker.
+        iter_id = _iter_nodes(nodes)[0]["id"]
+        assert all(produce["inter_thread_dep"] == iter_id for produce in produces.values())
+    else:
+        # A torch without the argument always returns batches in order: the normal rules hold.
+        by_key = _by_key(nodes, "consume")
+        assert sorted(by_key) == sorted(produces)
+        for key, consume in by_key.items():
+            _assert_data_edge(nodes, consume, produces[key])
+        _assert_prefetch_edges(nodes)
+
+
+@pytest.mark.integration
+def test_two_loaders_in_one_process_keep_their_own_edges(tmp_path):
+    seen = _run_scenario("two_loaders", tmp_path)
+
+    assert seen["error"] is None
+    assert seen["not_restored"] == []
+    assert sorted(seen["eval_items"]) == sorted(seen["items"]) == list(range(_NUM_ITEMS))
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    assert seen["merged"] == ["host_rank0_merged.json"]
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    # Loader 0 is the eval loader (no workers), loader 1 is the train loader (2 workers). Both
+    # write the keys (0, 0) to (0, 3). The eval marks come first in the trace.
+    assert sorted(int(m["loader"]) for m in _marks(nodes, "recipe")) == [0, 1]
+    keys = [(0, seq) for seq in range(_NUM_BATCHES)]
+    for dl_kind in ("consume", "produce"):
+        for loader in (0, 1):
+            assert sorted(_by_key(nodes, dl_kind, loader)) == keys, (dl_kind, loader)
+    eval_consumes = _by_key(nodes, "consume", 0)
+    eval_produces = _by_key(nodes, "produce", 0)
+    train_consumes = _by_key(nodes, "consume", 1)
+    train_produces = _by_key(nodes, "produce", 1)
+    assert [_worker_id(node) for node in eval_produces.values()] == [_MAIN_PROCESS] * _NUM_BATCHES
+
+    # Every train consume has its data-return edge into the produce subtree of the train loader,
+    # in the worker that made the batch.
+    node_by_id = {node["id"]: node for node in nodes}
+    for key, consume in train_consumes.items():
+        _assert_data_edge(nodes, consume, train_produces[key])
+        assert _worker_id(node_by_id[consume["inter_thread_dep"]]) == _worker_id(train_produces[key]) == key[1] % 2
+    _assert_prefetch_edges(nodes, loader=1)
+
+    # The eval loader has no workers: none of its nodes has an edge, and no edge points at one of them.
+    eval_ids = {
+        node["id"] for node in (*eval_consumes.values(), *eval_produces.values(), *_iter_nodes(nodes, 0).values())
+    }
+    assert all("inter_thread_dep" not in node_by_id[i] for i in eval_ids)
+    edges = {node["id"]: node["inter_thread_dep"] for node in nodes if "inter_thread_dep" in node}
+    train_ids = {node["id"] for node in (*train_consumes.values(), *train_produces.values())}
+    assert set(edges) == train_ids
+    assert not set(edges.values()) & eval_ids
 
 
 def test_child_symbol_list_equals_the_patched_symbols_fixture(patched_symbols):

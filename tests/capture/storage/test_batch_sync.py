@@ -3,8 +3,8 @@
 """Tests for the worker-side batch_produce marker (chakra.src.capture.storage.batch_sync).
 
 The worker fetch region is emitted canonical at its source: a batch_produce marker
-carrying the GLOBAL round-robin batch index and the owning worker_id (no rename at
-merge time).
+carrying the loader number, the iterator number, the task index in that iterator and the owning worker_id
+(no rename at merge time).
 """
 
 from __future__ import annotations
@@ -24,27 +24,37 @@ class _FakeWorkerInfo:
         self.num_workers = num_workers
 
 
-def test_produce_marker_encodes_global_round_robin_seq(monkeypatch):
-    # Worker 1 of 4: its wseq-th fetch is global batch wseq*4 + 1.
+def test_produce_marker_carries_the_iterator_number_and_the_task_index(monkeypatch):
+    # Worker 1 of 4. The state is the one the index queue wrapper keeps: loader 3, iterator 2, task 6.
     monkeypatch.setattr(batch_sync, "get_worker_info", lambda: _FakeWorkerInfo(1, 4))
-    monkeypatch.setattr(batch_sync, "_WORKER_SEQ", 0)
-    names = [batch_sync._produce_marker() for _ in range(3)]
-    assert names == [
-        "batch|dl_kind=produce|seq=1|worker_id=1",
-        "batch|dl_kind=produce|seq=5|worker_id=1",
-        "batch|dl_kind=produce|seq=9|worker_id=1",
-    ]
+    batch_sync.set_loader_number(3)
+    batch_sync.set_iterator_number(2)
+    batch_sync.set_task_index(6)
+    assert batch_sync._produce_marker() == "batch|dl_kind=produce|loader=3|iterator=2|seq=6|worker_id=1"
+    # The marker reads the state. It does not count the fetches itself.
+    assert batch_sync._produce_marker() == "batch|dl_kind=produce|loader=3|iterator=2|seq=6|worker_id=1"
+    batch_sync.set_task_index(7)
+    assert batch_sync._produce_marker() == "batch|dl_kind=produce|loader=3|iterator=2|seq=7|worker_id=1"
 
 
-def test_produce_marker_single_process(monkeypatch):
-    # No worker info (num_workers=0): the main process fetches -> worker -1, seq == counter.
+def test_produce_marker_in_the_main_process_uses_worker_minus_one(monkeypatch):
+    # No worker info (num_workers=0): the main process fetches. Its state sets the numbers.
     monkeypatch.setattr(batch_sync, "get_worker_info", lambda: None)
-    monkeypatch.setattr(batch_sync, "_WORKER_SEQ", 0)
-    names = [batch_sync._produce_marker() for _ in range(2)]
-    assert names == [
-        "batch|dl_kind=produce|seq=0|worker_id=-1",
-        "batch|dl_kind=produce|seq=1|worker_id=-1",
-    ]
+    batch_sync.set_loader_number(1)
+    batch_sync.set_iterator_number(1)
+    batch_sync.set_task_index(3)
+    assert batch_sync._produce_marker() == "batch|dl_kind=produce|loader=1|iterator=1|seq=3|worker_id=-1"
+
+
+def test_the_loader_number_is_set_and_read_back():
+    batch_sync.set_loader_number(2)
+    assert batch_sync.get_loader_number() == 2
+
+
+def test_next_iterator_number_adds_one():
+    batch_sync.set_iterator_number(4)
+    batch_sync.next_iterator_number()
+    assert batch_sync.get_iterator_number() == 5
 
 
 class _Toy(Dataset):
@@ -81,7 +91,6 @@ class _Names:
 def installed(monkeypatch):
     names = _Names()
     monkeypatch.setattr(batch_sync, "record_function", names)
-    monkeypatch.setattr(batch_sync, "_WORKER_SEQ", 0)
     assert batch_sync.install() is True
     try:
         yield names
@@ -98,7 +107,8 @@ def installed(monkeypatch):
 def test_a_loader_without_workers_fetches_inside_a_produce_region(installed, dataset, fetches):
     loader = DataLoader(dataset, batch_size=2, num_workers=0)
     assert [batch.flatten().tolist() for batch in loader] == [[0, 1], [2, 3]]
-    assert installed.names == [f"batch|dl_kind=produce|seq={seq}|worker_id=-1" for seq in range(fetches)]
+    # The tracker is not installed here, so the state stays at loader 0, iterator 0, task 0.
+    assert installed.names == ["batch|dl_kind=produce|loader=0|iterator=0|seq=0|worker_id=-1"] * fetches
 
 
 def test_install_twice_returns_false_and_uninstall_twice_restores_once():
@@ -165,4 +175,4 @@ def test_the_iterable_fetch_wraps_the_fetcher_dataset_when_the_opt_in_variable_i
     assert batch.flatten().tolist() == [0, 1]
     assert isinstance(fetcher.dataset, _WrappedDataset)
     assert fetcher.dataset._inner is inner
-    assert installed.names == ["batch|dl_kind=produce|seq=0|worker_id=-1"]
+    assert installed.names == ["batch|dl_kind=produce|loader=0|iterator=0|seq=0|worker_id=-1"]

@@ -97,6 +97,19 @@ def test_two_ranks_write_and_merge_their_own_traces(tmp_path):
         assert merged.name == f"host_rank{rank}_merged.json"
         # The trace of rank r holds the items of its own shard, and nothing else.
         assert sorted(int(m["idx"]) for m in _batch_marks(merged, "getitem")) == seen[rank]["items"]
+        # A rank has 4 items: 2 batches, one for each worker. Each consume pairs with the produce of
+        # the same (loader, iterator, seq), and the numbers start at 0 on each rank.
+        assert {m["loader"] for m in _batch_marks(merged, "consume") + _batch_marks(merged, "produce")} == {"0"}
+        keys = [("0", "0"), ("0", "1")]
+        assert [(m["iterator"], m["seq"]) for m in _batch_marks(merged, "consume")] == keys
+        assert sorted((m["iterator"], m["seq"], m["worker_id"]) for m in _batch_marks(merged, "produce")) == [
+            ("0", "0", "0"),
+            ("0", "1", "1"),
+        ]
+        nodes = json.loads(merged.read_text())["nodes"]
+        consumes = [n for n in nodes if "dl_kind=consume|" in n["name"]]
+        assert len(consumes) == 2
+        assert all("inter_thread_dep" in n for n in consumes)
         assert _recipe(merged) == {
             "batch_size": 2,
             "num_workers": 2,

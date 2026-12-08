@@ -10,14 +10,30 @@ architecture (each worker gets its own host trace + chrome trace).
 Two coupled monkey-patches are installed by ``install_dataloader_tracker``:
 
 1. ``DataLoader.__iter__`` — wraps the iterator so each ``__next__`` sets
-   the thread-local ``batch_id``.
+   the thread-local ``batch_id``. It also numbers the batches for the
+   ``iter`` and ``consume`` markers: the loader number is the order in which
+   this process first called ``iter()`` on its loaders, the iterator number counts
+   the ``iter()`` calls on the loader, and the seq is the task index that torch
+   gave to the batch in that iterator. Every mark carries the loader number, so
+   two loaders in one process do not share keys.
 2. ``torch.utils.data._utils.worker._worker_loop`` — wraps the worker
-   loop function so we can flush the worker's ETObserver via the C
-   primitives ``_disable_..._observer`` + ``_remove_..._observer`` BEFORE
+   loop function. It replaces the index queue of the worker with a thin
+   wrapper (``_IndexQueueSpy``) that tells ``batch_sync`` the iterator number and
+   the task index of each task, so that the ``produce`` marker carries the
+   same numbers as the ``consume`` marker of main. The index queue wrapper only
+   reports these numbers. The worker-loop wrapper flushes the worker's ETObserver
+   via the C primitives ``_disable_..._observer`` + ``_remove_..._observer`` BEFORE
    the worker process exits. This is necessary because PyTorch's
    DataLoader worker harness calls ``os._exit()`` after ``_worker_loop``
    returns, which bypasses Python's ``atexit`` handlers — so we can't
    use ``atexit`` for finalization.
+
+Limit: a multi-process loader with ``in_order=False`` returns batches in the order they arrive.
+Its ``consume`` marker has no ``seq``, and the merge sets no data-return edge on it.
+
+Limit: the capture can be disabled and enabled again while persistent workers of a loader
+are alive. Main and the workers then no longer count the same iterators, so the batches
+of that loader get no data-return edge.
 
 The worker_loop monkey-patch must be installed in the parent process
 BEFORE DataLoader spawns its Process objects, because the workers'
@@ -28,6 +44,7 @@ time (pre-fork).
 from __future__ import annotations
 
 import os
+import warnings
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -41,7 +58,7 @@ from torch.profiler.profiler import (
 )
 from torch.utils.data import DataLoader
 
-from . import marks
+from . import batch_sync, marks
 from ._emit import emit_batch
 from ._state import (
     get_rank,
@@ -61,6 +78,10 @@ _INSTALLED = False
 _WORKER_PROFILE: object | None = None
 _WORKER_DEVICE_PATH: str | None = None
 
+# Main-process count of the loaders that have called iter(). The first iter() call
+# on a loader gives it the next number.
+_LOADER_COUNT = 0
+
 
 def _current_epoch(loader: DataLoader) -> int:
     """
@@ -78,13 +99,35 @@ def _current_epoch(loader: DataLoader) -> int:
     return idx
 
 
+def _loader_number(loader: DataLoader) -> int:
+    """Return the number of the loader in this process. The first call on a loader gives it the next number."""
+    global _LOADER_COUNT
+    number = getattr(loader, "_chakra_capture_loader_number", None)
+    if number is None:
+        number = _LOADER_COUNT
+        _LOADER_COUNT += 1
+        loader._chakra_capture_loader_number = number
+    return number
+
+
 def _wrapped_iter(self: DataLoader):
+    # Number the loader (0 for the first) and count the iter() calls of this loader (0 for
+    # the first). Set both numbers BEFORE the original __iter__ runs. Torch forks the workers
+    # inside it, and a forked worker inherits them. A persistent worker adds 1 to the iterator
+    # number on each resume (see _IndexQueueSpy), which matches this count.
+    loader_number = _loader_number(self)
+    iterator_number = getattr(self, "_chakra_capture_iterator_count", -1) + 1
+    self._chakra_capture_iterator_count = iterator_number
+    batch_sync.set_loader_number(loader_number)
+    batch_sync.set_iterator_number(iterator_number)
     base = _ORIG_ITER(self)
 
     class _BatchedIter:
         def __init__(self, inner, loader):
             self._inner = inner
             self._loader = loader
+            self._loader_number = loader_number
+            self._iterator_number = iterator_number
             self._epoch_seq = -1  # per-epoch batch counter; drives the iter trigger
 
         def __iter__(self):
@@ -93,6 +136,11 @@ def _wrapped_iter(self: DataLoader):
         def __next__(self):
             self._epoch_seq += 1
             set_batch_id(self._epoch_seq)
+            # A loader without workers fetches inside next(): its produce marker reads
+            # these numbers, so set them for this iterator each time (loaders can be used in turn).
+            batch_sync.set_loader_number(self._loader_number)
+            batch_sync.set_iterator_number(self._iterator_number)
+            batch_sync.set_task_index(self._epoch_seq)
             if self._epoch_seq == 0:
                 # Recipe + iter markers ride the first __next__ rather than loader
                 # construction or iter(): the loader is typically built (and its
@@ -106,23 +154,62 @@ def _wrapped_iter(self: DataLoader):
                     # recipe_b64 returns base64 (not raw JSON): the name is serialized
                     # unescaped into the host/chrome trace JSON, and JSON's '"' would
                     # corrupt them.
-                    emit_batch(dl_kind="recipe", recipe_b64=recipe_b64(self._loader))
+                    emit_batch(dl_kind="recipe", loader=self._loader_number, recipe_b64=recipe_b64(self._loader))
                     self._loader._chakra_capture_recipe_emitted = True
-                emit_batch(dl_kind="iter", epoch=_current_epoch(self._loader))
+                emit_batch(
+                    dl_kind="iter",
+                    loader=self._loader_number,
+                    epoch=_current_epoch(self._loader),
+                    iterator=self._iterator_number,
+                )
             try:
                 item = next(self._inner)
             except StopIteration:
                 set_batch_id(None)
                 raise
-            # consume seq is the GLOBAL batch index: cumulative across epochs on
-            # this loader, the same index batch_produce carries, so the merge pairs
-            # consume[K] with produce[K].
-            global_seq = getattr(self._loader, "_chakra_capture_consume_seq", 0)
-            self._loader._chakra_capture_consume_seq = global_seq + 1
-            emit_batch(dl_kind="consume", seq=global_seq)
+            # The consume seq is the task index of the batch that next() returned, the
+            # same index the worker read from its queue. A multi-process iterator
+            # increases _rcvd_idx by 1 when it returns an in-order task, so the task
+            # is _rcvd_idx - 1 (an iterable dataset that ended in a worker can skip
+            # task indexes). Without an integer _rcvd_idx, the batch count is the task index.
+            # A multi-process loader that is not in order can return any task, and
+            # _rcvd_idx does not tell which one: the mark then has no seq.
+            if self._loader.num_workers > 0 and not getattr(self._loader, "in_order", True):
+                emit_batch(dl_kind="consume", loader=self._loader_number, iterator=self._iterator_number)
+                return item
+            rcvd_idx = getattr(self._inner, "_rcvd_idx", None)
+            seq = rcvd_idx - 1 if isinstance(rcvd_idx, int) else self._epoch_seq
+            emit_batch(dl_kind="consume", loader=self._loader_number, iterator=self._iterator_number, seq=seq)
             return item
 
     return _BatchedIter(base, self)
+
+
+class _IndexQueueSpy:
+    """
+    Wrap the index queue of a worker. Tell batch_sync the numbers of each task that the worker takes.
+
+    The worker loop only calls ``index_queue.get(timeout=...)``. An item is ``None``
+    (stop), a ``_ResumeIteration`` (a persistent worker starts a new iterator), or a
+    tuple ``(task index, batch indexes)``. ``get`` returns the item as it is. Every
+    other attribute goes to the real queue.
+    """
+
+    __slots__ = ("_queue",)
+
+    def __init__(self, queue: Any) -> None:
+        self._queue = queue
+
+    def get(self, *args: Any, **kwargs: Any) -> Any:
+        item = self._queue.get(*args, **kwargs)
+        if isinstance(item, _torch_worker_mod._ResumeIteration):
+            batch_sync.next_iterator_number()
+        elif isinstance(item, tuple):
+            batch_sync.set_task_index(item[0])
+        return item
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._queue, name)
 
 
 def _patched_worker_loop(*args, **kwargs):
@@ -136,11 +223,12 @@ def _patched_worker_loop(*args, **kwargs):
     flush the host JSON and export the kineto chrome trace.
 
     Order:
-      1. ``prof.export_chrome_trace`` — kineto-side dump to
+      1. ``prof.stop_trace`` — finalizes kineto and disables the ET observer.
+      2. ``prof.export_chrome_trace`` — kineto-side dump to
          ``device_rank<R>_w<W>.json``. C-level; doesn't import
          inductor.
-      2. ``_disable_execution_trace_observer`` — flips C state.
-      3. ``_remove_execution_trace_observer`` — closes the host JSON
+      3. ``_disable_execution_trace_observer`` — flips C state.
+      4. ``_remove_execution_trace_observer`` — closes the host JSON
          (writes process-root node + finish_ts + closing brackets).
 
     We deliberately DO NOT call ``prof.__exit__`` here because that
@@ -152,8 +240,17 @@ def _patched_worker_loop(*args, **kwargs):
     inductor side-effects we don't need.
 
     Each step is independently try/excepted so a failure in one
-    doesn't stop the others.
+    doesn't stop the others. A failure in ``stop_trace`` or ``export_chrome_trace``
+    (steps 1 and 2) is a warning that names the step, the device file and the error.
+    A failure in the disable or remove step (3 and 4) stays silent.
+
+    Before the loop runs, the index queue argument (the third positional argument
+    ``index_queue``, or the keyword) is replaced by an ``_IndexQueueSpy``.
     """
+    if len(args) > 2:
+        args = (*args[:2], _IndexQueueSpy(args[2]), *args[3:])
+    elif "index_queue" in kwargs:
+        kwargs = {**kwargs, "index_queue": _IndexQueueSpy(kwargs["index_queue"])}
     try:
         return _ORIG_WORKER_LOOP(*args, **kwargs)
     finally:
@@ -165,14 +262,22 @@ def _patched_worker_loop(*args, **kwargs):
         try:
             if _WORKER_PROFILE is not None:
                 _WORKER_PROFILE.stop_trace()  # type: ignore[attr-defined]
-        except Exception:
-            pass
+        except Exception as exc:
+            warnings.warn(
+                f"stop_trace of the worker profile failed for {_WORKER_DEVICE_PATH}: {exc!r}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         # 2) Now kineto_results is set; export_chrome_trace can save it.
         try:
             if _WORKER_PROFILE is not None and _WORKER_DEVICE_PATH is not None:
                 _WORKER_PROFILE.export_chrome_trace(_WORKER_DEVICE_PATH)  # type: ignore[attr-defined]
-        except Exception:
-            pass
+        except Exception as exc:
+            warnings.warn(
+                f"export_chrome_trace failed for {_WORKER_DEVICE_PATH}: {exc!r}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         # 3) Finalize the host JSON via C primitives (writes closing
         #    brackets, releases ObserverManager singleton) — ONLY when this
         #    worker registered its OWN observer (make_worker_init_fn ran).

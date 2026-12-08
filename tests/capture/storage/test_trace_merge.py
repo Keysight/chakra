@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import json
+import warnings
 from pathlib import Path
 
 import pytest
@@ -174,25 +175,17 @@ def test_merge_rejects_a_main_marker_named_worker_zero(tmp_path):
         trace_merge.merge_per_rank(str(tmp_path), 0)
 
 
-def _main_with_sync(path: Path, epoch_sizes: list[int], recipe: dict | None = None):
-    """Main host JSON: process+thread roots, an optional recipe marker, then per
-    epoch an iter marker followed by that epoch's consume markers (the main-side
-    batch nodes the merge pairs each produce against; seq is global, cumulative
-    across epochs), the order dataloader_tracker emits them in."""
+def _recipe_name(recipe: dict, loader: int = 0) -> str:
+    return f"batch|dl_kind=recipe|loader={loader}|recipe_b64={base64.b64encode(json.dumps(recipe).encode()).decode()}"
+
+
+def _main_with_marks(path: Path, names: list[str]):
+    """Main host JSON: process+thread roots, then one node under the thread root for each name."""
     path.parent.mkdir(parents=True, exist_ok=True)
     nodes = [
         {"id": 1, "name": _PROC_NAME, "ctrl_deps": -1, "inputs": {}, "outputs": {}, "attrs": []},
         {"id": 2, "name": _THREAD_NAME, "ctrl_deps": 1, "inputs": {}, "outputs": {}, "attrs": []},
     ]
-    names = []
-    if recipe is not None:
-        names.append(f"batch|dl_kind=recipe|recipe_b64={base64.b64encode(json.dumps(recipe).encode()).decode()}")
-    seq = 0
-    for epoch, size in enumerate(epoch_sizes):
-        names.append(f"batch|dl_kind=iter|epoch={epoch}")
-        for _ in range(size):
-            names.append(f"batch|dl_kind=consume|seq={seq}")
-            seq += 1
     for i, name in enumerate(names):
         nodes.append({"id": 3 + i, "name": name, "ctrl_deps": 2, "inputs": {}, "outputs": {}, "attrs": []})
     path.write_text(
@@ -209,28 +202,51 @@ def _main_with_sync(path: Path, epoch_sizes: list[int], recipe: dict | None = No
     )
 
 
-def _worker_with_sync(path: Path, wid: int, n_fetches: int, num_workers: int = 2):
-    """Worker host JSON: process+thread roots + n_fetches batch_produce regions,
-    each containing two storage_op descendants (open + close) to model the
+def _main_with_sync(path: Path, epoch_sizes: list[int], recipe: dict | None = None):
+    """Main host JSON: process+thread roots, an optional recipe marker, then per
+    epoch an iter marker followed by that epoch's consume markers (the main-side
+    batch nodes the merge pairs each produce against), the order dataloader_tracker
+    emits them in. Epoch ``i`` is iterator ``i`` of loader 0, and its seq counts from 0."""
+    names = []
+    if recipe is not None:
+        names.append(_recipe_name(recipe))
+    for iterator, size in enumerate(epoch_sizes):
+        names.append(_iter(iterator))
+        for seq in range(size):
+            names.append(_consume(iterator, seq))
+    _main_with_marks(path, names)
+
+
+def _round_robin(wid: int, num_workers: int, produced_sizes: list[int]) -> list[tuple[int, int]]:
+    """Return the (iterator, seq) keys of worker ``wid``: task ``seq`` goes to worker ``seq % num_workers``."""
+    return [
+        (iterator, seq)
+        for iterator, size in enumerate(produced_sizes)
+        for seq in range(size)
+        if seq % num_workers == wid
+    ]
+
+
+def _worker_with_sync(path: Path, wid: int, produces: list[tuple[int, int]], loader: int = 0):
+    """Worker host JSON: process+thread roots + one batch_produce region for each
+    (iterator, seq) key of one loader, each containing two storage_op descendants (open + close) to model the
     open/read/close + transform subtree the real ETObserver produces. The
     test asserts the pairing edge lands on the LAST descendant of each
     batch_produce, not on the produce node itself.
 
-    Mirrors batch_sync._produce_marker: worker W's nth fetch is global batch
-    ``n*num_workers + W``, emitted canonical as ``batch|dl_kind=produce|seq=..``."""
+    Mirrors batch_sync._produce_marker: ``batch|dl_kind=produce|loader=..|iterator=..|seq=..|worker_id=..``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     nodes = [
         {"id": 1, "name": _PROC_NAME, "ctrl_deps": -1, "inputs": {}, "outputs": {}, "attrs": []},
         {"id": 2, "name": _THREAD_NAME, "ctrl_deps": 1, "inputs": {}, "outputs": {}, "attrs": []},
     ]
     next_id = 3
-    for n in range(n_fetches):
+    for iterator, seq in produces:
         bs_id = next_id
-        global_seq = n * num_workers + wid
         nodes.append(
             {
                 "id": bs_id,
-                "name": f"batch|dl_kind=produce|seq={global_seq}|worker_id={wid}",
+                "name": _produce(iterator, seq, wid, loader),
                 "ctrl_deps": 2,
                 "inputs": {},
                 "outputs": {},
@@ -270,6 +286,33 @@ def _worker_with_sync(path: Path, wid: int, n_fetches: int, num_workers: int = 2
             }
         )
     )
+
+
+def _iter(iterator: int, loader: int = 0) -> str:
+    return f"batch|dl_kind=iter|loader={loader}|epoch={iterator}|iterator={iterator}"
+
+
+def _consume(iterator: int, seq: int, loader: int = 0) -> str:
+    return f"batch|dl_kind=consume|loader={loader}|iterator={iterator}|seq={seq}"
+
+
+def _produce(iterator: int, seq: int, wid: int, loader: int = 0) -> str:
+    return f"batch|dl_kind=produce|loader={loader}|iterator={iterator}|seq={seq}|worker_id={wid}"
+
+
+def _write_sync_rank(
+    tmp_path: Path,
+    epoch_sizes: list[int],
+    num_workers: int,
+    recipe: dict | None = None,
+    produced_sizes: list[int] | None = None,
+) -> None:
+    """Write a main file and one round robin file for each worker. ``produced_sizes`` is how many batches each
+    iterator produced: it is ``epoch_sizes`` unless the epoch ended early."""
+    _main_with_sync(tmp_path / "host_rank0.json", epoch_sizes=epoch_sizes, recipe=recipe)
+    for wid in range(num_workers):
+        produces = _round_robin(wid, num_workers, produced_sizes or epoch_sizes)
+        _worker_with_sync(tmp_path / f"host_rank0_w{wid}.json", wid=wid, produces=produces)
 
 
 def _node_with_rf_id(nid: int, name: str, ctrl: int, rf_id: int) -> dict:
@@ -413,6 +456,15 @@ def test_merge_rejects_a_kineto_trace_without_a_base(tmp_path):
         trace_merge.merge_per_rank(str(tmp_path), 0)
 
 
+@pytest.mark.parametrize("name", ["device_rank0.json", "device_rank0_w0.json"])
+def test_merge_names_a_device_file_that_is_not_valid_json(tmp_path, name):
+    _write_sync_rank(tmp_path, epoch_sizes=[2], num_workers=2)
+    (tmp_path / name).write_text('{"traceEvents": [')
+    with pytest.raises(ValueError, match=name) as raised:
+        trace_merge.merge_per_rank(str(tmp_path), 0)
+    assert isinstance(raised.value.__cause__, json.JSONDecodeError)
+
+
 def test_merge_no_chrome_trace_keeps_nodes_untimed(tmp_path):
     """When the per-process kineto chrome trace is missing, enrichment
     is a no-op — no exclusive_dur is added, merge still succeeds."""
@@ -457,125 +509,103 @@ def test_merge_times_workers_without_a_main_kineto_trace(tmp_path):
     assert "ts" not in main_node and "exclusive_dur" not in main_node
 
 
+def _named(nodes: list[dict], prefix: str, loader: int = 0) -> dict[tuple[int, int], dict]:
+    """Return the marker nodes of one loader whose name starts with ``prefix``, by (iterator, seq)."""
+    found = {}
+    for n in nodes:
+        if n["name"].startswith(prefix):
+            fields = dict(p.split("=", 1) for p in n["name"].split("|")[1:])
+            if int(fields["loader"]) == loader:
+                found[(int(fields["iterator"]), int(fields["seq"]))] = n
+    return found
+
+
+def _last_descendant(nodes: list[dict], start_id: int) -> int:
+    max_id = start_id
+    stack = [c["id"] for c in nodes if c.get("ctrl_deps") == start_id]
+    while stack:
+        x = stack.pop()
+        if x > max_id:
+            max_id = x
+        stack.extend(c["id"] for c in nodes if c.get("ctrl_deps") == x)
+    return max_id
+
+
 def test_merge_pairs_batch_sync_round_robin(tmp_path):
-    """With 2 workers and 6 batches, each main-side consume[K] pairs with the
-    batch_produce whose global seq is K (both carry the global batch index, so the
-    pairing is a direct seq match -- worker 0 produces even batches, worker 1 odd).
+    """With 2 workers and 6 batches, each main-side consume pairs with the
+    batch_produce of the same (iterator, seq) -- worker 0 produces even seqs, worker 1 odd.
     The pairing is encoded as inter_thread_dep on each consume node pointing to the
     LAST descendant of its batch_produce -- the data-return direction (consume
     cannot complete until open+read+close+transforms in the produce subtree have
     finished).  chakra_converter promotes inter_thread_dep into data_deps; the
     resulting edge points worker -> main."""
-    _main_with_sync(tmp_path / "host_rank0.json", epoch_sizes=[6])
-    _worker_with_sync(tmp_path / "host_rank0_w0.json", wid=0, n_fetches=3)
-    _worker_with_sync(tmp_path / "host_rank0_w1.json", wid=1, n_fetches=3)
+    _write_sync_rank(tmp_path, epoch_sizes=[6], num_workers=2)
     out = trace_merge.merge_per_rank(str(tmp_path), 0)
-    merged = json.loads(Path(out).read_text())
-    nodes = merged["nodes"]
+    nodes = json.loads(Path(out).read_text())["nodes"]
+    produces = _named(nodes, "batch|dl_kind=produce|")
+    consumes = _named(nodes, "batch|dl_kind=consume|")
 
-    # batch_produce carries the global batch index as its seq, so the pairing is a
-    # direct seq lookup (no round-robin (wid, wseq) reconstruction).
-    produce_by_seq: dict[int, dict] = {}
-    for n in nodes:
-        nm = n["name"]
-        if nm.startswith("batch|dl_kind=produce|"):
-            kv = dict(p.split("=") for p in nm.split("|")[1:])
-            produce_by_seq[int(kv["seq"])] = n
-
-    def _last_descendant(start_id: int) -> int:
-        max_id = start_id
-        stack = [c["id"] for c in nodes if c.get("ctrl_deps") == start_id]
-        while stack:
-            x = stack.pop()
-            if x > max_id:
-                max_id = x
-            stack.extend(c["id"] for c in nodes if c.get("ctrl_deps") == x)
-        return max_id
-
-    for n in nodes:
-        nm = n["name"]
-        if not nm.startswith("batch|dl_kind=consume|"):
-            continue
-        seq = int(nm.split("seq=", 1)[1])
-        produce = produce_by_seq[seq]
-        expected_end_marker = _last_descendant(produce["id"])
+    assert sorted(consumes) == [(0, seq) for seq in range(6)]
+    for key, consume in consumes.items():
+        produce = produces[key]
+        expected_end_marker = _last_descendant(nodes, produce["id"])
         # Must NOT just be the produce node id itself -- that would mean "consume
         # waits only for the wrapper to open", missing the open/read/close subtree.
-        assert expected_end_marker != produce["id"], (
-            f"test fixture should give produce {produce['id']} descendants; "
-            f"_last_descendant returned {expected_end_marker}"
-        )
-        assert n.get("inter_thread_dep") == expected_end_marker, (
-            f"consume seq={seq} expected inter_thread_dep={expected_end_marker} "
-            f"(last descendant of batch_produce[{seq}] id={produce['id']}), got "
-            f"inter_thread_dep={n.get('inter_thread_dep')!r}"
-        )
-
-    # Every consume is paired.
-    paired = sum(1 for n in nodes if n["name"].startswith("batch|dl_kind=consume|") and "inter_thread_dep" in n)
-    assert paired == 6, [(n["id"], n["name"], n.get("inter_thread_dep")) for n in nodes]
+        assert expected_end_marker != produce["id"]
+        assert consume.get("inter_thread_dep") == expected_end_marker, (key, consume)
+        assert f"worker_id={key[1] % 2}" in produce["name"]
 
 
 def _prefetch_deps(
-    tmp_path: Path, epoch_sizes: list[int], num_workers: int, fetches_per_worker: list[int], recipe: dict | None = None
-) -> dict[int, str]:
-    """Merge a synthetic rank and return each produce seq's prefetch dependency as the
-    name of the main-side marker it points at (an iter or a consume marker)."""
-    _main_with_sync(tmp_path / "host_rank0.json", epoch_sizes=epoch_sizes, recipe=recipe)
-    for wid, n_fetches in enumerate(fetches_per_worker):
-        _worker_with_sync(tmp_path / f"host_rank0_w{wid}.json", wid=wid, n_fetches=n_fetches, num_workers=num_workers)
+    tmp_path: Path,
+    epoch_sizes: list[int],
+    num_workers: int,
+    recipe: dict | None = None,
+    produced_sizes: list[int] | None = None,
+) -> dict[tuple[int, int], str | None]:
+    """Merge a synthetic rank and return each produce's prefetch dependency as the
+    name of the main-side marker it points at (an iter or a consume marker), by (iterator, seq)."""
+    _write_sync_rank(tmp_path, epoch_sizes, num_workers, recipe=recipe, produced_sizes=produced_sizes)
     nodes = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())["nodes"]
     name_by_id = {n["id"]: n["name"] for n in nodes}
-    deps = {}
-    for n in nodes:
-        if n["name"].startswith("batch|dl_kind=produce|"):
-            seq = int(n["name"].split("seq=", 1)[1].split("|", 1)[0])
-            deps[seq] = name_by_id.get(n.get("inter_thread_dep"))
-    return deps
-
-
-def _iter(epoch: int) -> str:
-    return f"batch|dl_kind=iter|epoch={epoch}"
-
-
-def _consume(seq: int) -> str:
-    return f"batch|dl_kind=consume|seq={seq}"
+    return {
+        key: name_by_id.get(n.get("inter_thread_dep")) for key, n in _named(nodes, "batch|dl_kind=produce|").items()
+    }
 
 
 def test_merge_prefetch_edges_single_epoch(tmp_path):
     """2 workers, default prefetch_factor=2 -> window 4, one epoch of 6 batches.
     The iterator queues batches 0-3 when it opens; consuming batch K queues K+4."""
-    deps = _prefetch_deps(tmp_path, epoch_sizes=[6], num_workers=2, fetches_per_worker=[3, 3])
+    deps = _prefetch_deps(tmp_path, epoch_sizes=[6], num_workers=2)
     assert deps == {
-        0: _iter(0),
-        1: _iter(0),
-        2: _iter(0),
-        3: _iter(0),
-        4: _consume(0),
-        5: _consume(1),
+        (0, 0): _iter(0),
+        (0, 1): _iter(0),
+        (0, 2): _iter(0),
+        (0, 3): _iter(0),
+        (0, 4): _consume(0, 0),
+        (0, 5): _consume(0, 1),
     }
 
 
 def test_merge_prefetch_window_restarts_each_epoch(tmp_path):
     """Window smaller than an epoch: 2 workers, prefetch_factor=1 -> window 2, two
     epochs of 4 batches. Each epoch's iterator queues its own first 2 batches, so
-    epoch 1's batches 4, 5 wait for epoch 1's iter, not for epoch 0's consumes 2, 3."""
+    epoch 1's batches 2, 3 wait for epoch 1's consumes 0, 1, and its first two for epoch 1's iter."""
     deps = _prefetch_deps(
         tmp_path,
         epoch_sizes=[4, 4],
         num_workers=2,
-        fetches_per_worker=[4, 4],
         recipe={"prefetch_factor": 1, "num_workers": 2},
     )
     assert deps == {
-        0: _iter(0),
-        1: _iter(0),
-        2: _consume(0),
-        3: _consume(1),
-        4: _iter(1),
-        5: _iter(1),
-        6: _consume(4),
-        7: _consume(5),
+        (0, 0): _iter(0),
+        (0, 1): _iter(0),
+        (0, 2): _consume(0, 0),
+        (0, 3): _consume(0, 1),
+        (1, 0): _iter(1),
+        (1, 1): _iter(1),
+        (1, 2): _consume(1, 0),
+        (1, 3): _consume(1, 1),
     }
 
 
@@ -587,52 +617,117 @@ def test_merge_prefetch_window_larger_than_an_epoch(tmp_path):
         tmp_path,
         epoch_sizes=[4, 4, 4],
         num_workers=2,
-        fetches_per_worker=[6, 6],
         recipe={"prefetch_factor": 4, "num_workers": 2},
     )
-    assert deps == {
-        0: _iter(0),
-        1: _iter(0),
-        2: _iter(0),
-        3: _iter(0),
-        4: _iter(1),
-        5: _iter(1),
-        6: _iter(1),
-        7: _iter(1),
-        8: _iter(2),
-        9: _iter(2),
-        10: _iter(2),
-        11: _iter(2),
+    assert deps == {(i, seq): _iter(i) for i in range(3) for seq in range(4)}
+
+
+def test_merge_pairs_an_odd_epoch_by_iterator_and_seq(tmp_path):
+    """3 batches on 2 workers, 2 epochs: worker 0 fetches tasks 0 and 2 of each epoch, worker 1 task 1.
+    The numbers restart in each iterator, so every consume still finds its produce, and
+    the window of 2 gives each epoch its own prefetch edges."""
+    recipe = {"prefetch_factor": 1, "num_workers": 2}
+    _write_sync_rank(tmp_path, epoch_sizes=[3, 3], num_workers=2, recipe=recipe)
+    nodes = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())["nodes"]
+    consumes = _named(nodes, "batch|dl_kind=consume|")
+    produces = _named(nodes, "batch|dl_kind=produce|")
+    assert sorted(consumes) == sorted(produces) == [(i, seq) for i in range(2) for seq in range(3)]
+    for key, consume in consumes.items():
+        assert consume["inter_thread_dep"] == _last_descendant(nodes, produces[key]["id"])
+    name_by_id = {n["id"]: n["name"] for n in nodes}
+    assert {k: name_by_id[p["inter_thread_dep"]] for k, p in produces.items()} == {
+        (0, 0): _iter(0),
+        (0, 1): _iter(0),
+        (0, 2): _consume(0, 0),
+        (1, 0): _iter(1),
+        (1, 1): _iter(1),
+        (1, 2): _consume(1, 0),
     }
 
 
-@pytest.mark.parametrize(
-    "epoch_sizes, fetches_per_worker",
-    [
-        # Uneven epochs of 3 on 2 workers: worker 0 fetches tasks 0 and 2 of each
-        # epoch, worker 1 task 1, so worker 0 numbers its epoch-1 fetches 4 and 6
-        # while they are batches 3 and 5.
-        ([3, 3], [4, 2]),
-        # An epoch left after 2 batches: the workers still fetch the other 2 queued
-        # batches, which main never consumes.
-        ([2], [2, 2]),
-    ],
-)
-def test_merge_rejects_produce_seqs_that_do_not_match_consumes(tmp_path, epoch_sizes, fetches_per_worker):
-    with pytest.raises(ValueError, match="batch produce and consume seqs do not match"):
-        _prefetch_deps(tmp_path, epoch_sizes=epoch_sizes, num_workers=2, fetches_per_worker=fetches_per_worker)
+def test_merge_keeps_the_prefetch_edge_of_a_produce_that_no_consume_matches(tmp_path):
+    """An epoch left early: main consumed 1 batch, the workers fetched 6. The merge passes.
+    A produce whose consume slot is missing waits for the iter marker instead."""
+    deps = _prefetch_deps(
+        tmp_path,
+        epoch_sizes=[1],
+        produced_sizes=[6],
+        num_workers=2,
+        recipe={"prefetch_factor": 1, "num_workers": 2},
+    )
+    assert deps == {
+        (0, 0): _iter(0),
+        (0, 1): _iter(0),
+        (0, 2): _consume(0, 0),
+        (0, 3): _iter(0),  # consume (0, 1) does not exist
+        (0, 4): _iter(0),
+        (0, 5): _iter(0),
+    }
 
 
-def test_merge_rejects_a_consume_before_any_iter_marker(tmp_path):
-    main = tmp_path / "host_rank0.json"
-    _main_with_sync(main, epoch_sizes=[2])
-    doc = json.loads(main.read_text())
-    doc["nodes"] = [n for n in doc["nodes"] if "dl_kind=iter" not in n["name"]]
-    main.write_text(json.dumps(doc))
-    _worker_with_sync(tmp_path / "host_rank0_w0.json", wid=0, n_fetches=1)
-    _worker_with_sync(tmp_path / "host_rank0_w1.json", wid=1, n_fetches=1)
-    with pytest.raises(ValueError, match="before any iter marker"):
-        trace_merge.merge_per_rank(str(tmp_path), 0)
+def test_merge_gives_no_data_edge_to_a_consume_without_a_produce(tmp_path):
+    _main_with_sync(tmp_path / "host_rank0.json", epoch_sizes=[2], recipe={"num_workers": 2, "prefetch_factor": 2})
+    _worker_with_sync(tmp_path / "host_rank0_w0.json", wid=0, produces=[(0, 0)])
+    _worker_with_sync(tmp_path / "host_rank0_w1.json", wid=1, produces=[])
+    nodes = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())["nodes"]
+    consumes = _named(nodes, "batch|dl_kind=consume|")
+    assert "inter_thread_dep" in consumes[(0, 0)]
+    assert "inter_thread_dep" not in consumes[(0, 1)]
+
+
+def test_merge_gives_no_prefetch_edge_without_an_iter_marker(tmp_path):
+    _write_sync_rank(tmp_path, epoch_sizes=[2], num_workers=2)
+    _rewrite(
+        tmp_path / "host_rank0.json",
+        lambda doc: doc.update(nodes=[n for n in doc["nodes"] if "dl_kind=iter" not in n["name"]]),
+    )
+    nodes = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())["nodes"]
+    assert [n.get("inter_thread_dep") for n in _named(nodes, "batch|dl_kind=produce|").values()] == [None, None]
+    assert all("inter_thread_dep" in n for n in _named(nodes, "batch|dl_kind=consume|").values())
+
+
+def test_the_edge_count_is_the_number_of_edges_set():
+    def node(node_id, name, parent):
+        return {"id": node_id, "name": name, "ctrl_deps": parent}
+
+    nodes = [
+        node(1, _iter(0), -1),
+        node(2, _consume(0, 0), -1),
+        node(3, _consume(0, 1), -1),  # no produce: no data edge
+        node(4, _produce(0, 0, 0), -1),
+        node(5, "storage_op|op=read", 4),
+        node(6, _produce(0, 5, 1), -1),  # no consume of its own: its prefetch edge stays
+    ]
+    assert trace_merge._pair_batch_sync_edges(nodes, {0: {"num_workers": 2, "prefetch_factor": 2}}, 0) == 3
+    by_id = {n["id"]: n for n in nodes}
+    assert by_id[2]["inter_thread_dep"] == 5
+    assert "inter_thread_dep" not in by_id[3]
+    assert by_id[4]["inter_thread_dep"] == 1
+    assert by_id[6]["inter_thread_dep"] == 3  # window 4: it waits for consume (0, 1)
+
+
+def test_a_consume_without_a_seq_gets_no_edge_and_the_merge_passes():
+    """A loader that returns batches out of order marks its consume with no seq. A produce keeps its prefetch edge."""
+
+    def node(node_id, name, parent):
+        return {"id": node_id, "name": name, "ctrl_deps": parent}
+
+    nodes = [
+        node(1, _iter(0), -1),
+        node(2, "batch|dl_kind=consume|loader=0|iterator=0", -1),
+        node(3, _produce(0, 0, 0), -1),
+        node(4, "storage_op|op=read", 3),
+    ]
+    assert trace_merge._pair_batch_sync_edges(nodes, {0: {"num_workers": 2, "prefetch_factor": 2}}, 0) == 1
+    by_id = {n["id"]: n for n in nodes}
+    assert "inter_thread_dep" not in by_id[2]
+    assert by_id[3]["inter_thread_dep"] == 1
+
+
+def test_the_edge_count_is_zero_for_a_loader_without_workers():
+    nodes = [{"id": 1, "name": _iter(0), "ctrl_deps": -1}, {"id": 2, "name": _produce(0, 0, -1), "ctrl_deps": -1}]
+    assert trace_merge._pair_batch_sync_edges(nodes, {0: {"num_workers": 0, "prefetch_factor": None}}, 2) == 0
+    assert "inter_thread_dep" not in nodes[1]
 
 
 def test_merge_keeps_primary_thread_root_and_folds_handoff(tmp_path):
@@ -721,9 +816,7 @@ def test_merge_preserves_batch_produce_markers(tmp_path):
     so the merge carries them through unchanged (ids rebased, names/attrs intact) --
     there is no batch-grouping rename at merge time.  With 2 workers x 3 fetches the
     global seqs are the round-robin 0..5, worker 0 producing the even ones."""
-    _main_with_sync(tmp_path / "host_rank0.json", epoch_sizes=[6])
-    _worker_with_sync(tmp_path / "host_rank0_w0.json", wid=0, n_fetches=3)
-    _worker_with_sync(tmp_path / "host_rank0_w1.json", wid=1, n_fetches=3)
+    _write_sync_rank(tmp_path, epoch_sizes=[6], num_workers=2)
     out = trace_merge.merge_per_rank(str(tmp_path), 0)
     nodes = json.loads(Path(out).read_text())["nodes"]
 
@@ -731,9 +824,10 @@ def test_merge_preserves_batch_produce_markers(tmp_path):
     for n in nodes:
         if n["name"].startswith("batch|dl_kind=produce|"):
             kv = dict(p.split("=") for p in n["name"].split("|")[1:])
-            produce[(int(kv["worker_id"]), int(kv["seq"]))] = n
-    # global seq = wseq*num_workers + wid; worker 0 -> even, worker 1 -> odd.
-    assert set(produce) == {(0, 0), (1, 1), (0, 2), (1, 3), (0, 4), (1, 5)}
+            assert kv["loader"] == "0"
+            produce[(int(kv["worker_id"]), int(kv["iterator"]), int(kv["seq"]))] = n
+    # Task seq goes to worker seq % 2: worker 0 -> even, worker 1 -> odd.
+    assert set(produce) == {(0, 0, 0), (1, 0, 1), (0, 0, 2), (1, 0, 3), (0, 0, 4), (1, 0, 5)}
 
 
 def test_merge_prefetch_uses_recipe_prefetch_factor(tmp_path):
@@ -744,17 +838,33 @@ def test_merge_prefetch_uses_recipe_prefetch_factor(tmp_path):
         tmp_path,
         epoch_sizes=[6],
         num_workers=2,
-        fetches_per_worker=[3, 3],
         recipe={"prefetch_factor": 1, "num_workers": 2},
     )
     assert deps == {
-        0: _iter(0),
-        1: _iter(0),
-        2: _consume(0),
-        3: _consume(1),
-        4: _consume(2),
-        5: _consume(3),
+        (0, 0): _iter(0),
+        (0, 1): _iter(0),
+        (0, 2): _consume(0, 0),
+        (0, 3): _consume(0, 1),
+        (0, 4): _consume(0, 2),
+        (0, 5): _consume(0, 3),
     }
+
+
+def test_merge_prefetch_window_uses_the_recipe_workers_when_a_worker_file_is_missing(tmp_path):
+    """The recipe says 2 workers, and only worker 0 left a file. The window stays 1 * 2 = 2, not 1 * 1."""
+    _write_sync_rank(tmp_path, epoch_sizes=[4], num_workers=2, recipe={"prefetch_factor": 1, "num_workers": 2})
+    (tmp_path / "host_rank0_w1.json").unlink()
+    nodes = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())["nodes"]
+    name_by_id = {n["id"]: n["name"] for n in nodes}
+    deps = {k: name_by_id[n["inter_thread_dep"]] for k, n in _named(nodes, "batch|dl_kind=produce|").items()}
+    assert deps == {(0, 0): _iter(0), (0, 2): _consume(0, 0)}
+
+
+def test_merge_prefetch_window_counts_the_worker_files_without_a_recipe(tmp_path):
+    """Without a recipe the window is 2 * the number of merged worker files: 4 for 2 files."""
+    deps = _prefetch_deps(tmp_path, epoch_sizes=[5], num_workers=2)
+    assert deps[(0, 3)] == _iter(0)
+    assert deps[(0, 4)] == _consume(0, 0)
 
 
 @pytest.mark.parametrize(
@@ -836,20 +946,35 @@ def test_merge_all_merges_only_the_ranks_that_have_a_main_file(tmp_path):
     assert not (tmp_path / "host_rank1_merged.json").exists()
 
 
-@pytest.mark.parametrize("which", ["main", "worker"])
-def test_merge_of_a_truncated_json_file_raises_a_decode_error(tmp_path, which):
-    # The error comes from json.loads as it is: it does not name the file today. The test does not require that.
+def test_merge_raises_a_value_error_that_names_a_main_file_that_is_not_json(tmp_path):
+    _empty_main(tmp_path / "host_rank0.json")
+    main = tmp_path / "host_rank0.json"
+    main.write_text(main.read_text()[:60])
+    with pytest.raises(ValueError, match=r"host_rank0\.json") as raised:
+        trace_merge.merge_per_rank(str(tmp_path), 0)
+    assert isinstance(raised.value.__cause__, json.JSONDecodeError)
+
+
+def test_merge_skips_a_worker_file_that_is_not_json_and_warns(tmp_path):
+    # A worker that died leaves a host file without its closing brackets.
     _empty_main(tmp_path / "host_rank0.json")
     _worker_with_events(tmp_path / "host_rank0_w0.json")
-    victim = tmp_path / ("host_rank0.json" if which == "main" else "host_rank0_w0.json")
-    victim.write_text(victim.read_text()[:60])
-    with pytest.raises(ValueError):  # json.JSONDecodeError is a ValueError
-        trace_merge.merge_per_rank(str(tmp_path), 0)
+    _worker_with_events(tmp_path / "host_rank0_w1.json", n_events=1)
+    broken = tmp_path / "host_rank0_w0.json"
+    broken.write_text(broken.read_text()[:60])
+
+    with pytest.warns(UserWarning, match=r"host_rank0_w0\.json.*worker trace is skipped"):
+        merged = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())
+
+    assert [n["name"] for n in merged["nodes"] if n["name"].startswith("[chakra_capture|worker_proc|")] == [
+        "[chakra_capture|worker_proc|wid=1]"
+    ]
+    assert len(merged["nodes"]) == 2 + 3  # main, and the roots and the event of worker 1
 
 
 def test_recipe_marker_without_a_recipe_field_gives_no_recipe():
-    nodes = [{"name": "batch|dl_kind=recipe|other=1"}, {"name": "aten::add"}]
-    assert trace_merge._recipe_from_nodes(nodes) is None
+    nodes = [{"name": "batch|dl_kind=recipe|loader=0|other=1"}, {"name": "aten::add"}]
+    assert trace_merge._recipes_from_nodes(nodes) == {}
 
 
 def test_merge_times_only_the_complete_events_that_carry_a_record_function_id(tmp_path):
@@ -879,10 +1004,141 @@ def test_merge_times_only_the_complete_events_that_carry_a_record_function_id(tm
 def test_merge_pairs_a_consume_with_the_deepest_descendant_of_its_produce(tmp_path):
     _main_with_sync(tmp_path / "host_rank0.json", epoch_sizes=[1])
     worker = tmp_path / "host_rank0_w0.json"
-    _worker_with_sync(worker, wid=0, n_fetches=1, num_workers=1)
+    _worker_with_sync(worker, wid=0, produces=[(0, 0)])
     # Ids are 3 produce, 4 open, 5 close. Node 6 is a child of open, so it is a grandchild of the produce.
     _rewrite(worker, lambda doc: doc["nodes"].append(_node(6, "storage_op|op=read", 4)))
     merged = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())
     by_name = {n["name"]: n for n in merged["nodes"]}
-    consume = by_name["batch|dl_kind=consume|seq=0"]
+    consume = by_name[_consume(0, 0)]
     assert consume["inter_thread_dep"] == by_name["storage_op|op=read"]["id"]
+
+
+# --- two loaders in one process ----------------------------------------------------------
+
+
+def _loader_nodes(loader: int, first_id: int, consumes: int, produces: int, worker_id: int) -> list[dict]:
+    """The marks of one loader's single iterator 0: iter, consumes, and produces that have one child each."""
+    nodes = [{"id": first_id, "name": _iter(0, loader), "ctrl_deps": -1}]
+    for seq in range(consumes):
+        nodes.append({"id": first_id + 1 + seq, "name": _consume(0, seq, loader), "ctrl_deps": -1})
+    for seq in range(produces):
+        produce_id = first_id + 20 + 2 * seq
+        nodes.append({"id": produce_id, "name": _produce(0, seq, worker_id, loader), "ctrl_deps": -1})
+        nodes.append({"id": produce_id + 1, "name": "storage_op|op=read", "ctrl_deps": produce_id})
+    return nodes
+
+
+def test_two_loaders_with_the_same_iterator_and_seq_pair_with_their_own_marks():
+    """Loader 0 has window 2 (2 workers, prefetch_factor 1). Loader 1 has window 4 (2 workers, prefetch_factor 2)."""
+    nodes = _loader_nodes(0, 100, consumes=4, produces=4, worker_id=0) + _loader_nodes(
+        1, 200, consumes=4, produces=4, worker_id=1
+    )
+    recipes = {0: {"num_workers": 2, "prefetch_factor": 1}, 1: {"num_workers": 2, "prefetch_factor": 2}}
+    assert trace_merge._pair_batch_sync_edges(nodes, recipes, 0) == 16
+    by_id = {n["id"]: n for n in nodes}
+    for loader, first_id in ((0, 100), (1, 200)):
+        for seq in range(4):
+            produce_id = first_id + 20 + 2 * seq
+            assert by_id[first_id + 1 + seq]["inter_thread_dep"] == produce_id + 1, (loader, seq)
+    # Window 2: produce 2 waits for consume 0 of loader 0. Window 4: produce 2 waits for the iter of loader 1.
+    assert by_id[124]["inter_thread_dep"] == 101
+    assert by_id[224]["inter_thread_dep"] == 200
+    assert by_id[120]["inter_thread_dep"] == 100
+    assert by_id[220]["inter_thread_dep"] == 200
+    # No edge crosses loaders.
+    for node in nodes:
+        dependency = node.get("inter_thread_dep")
+        if dependency is not None:
+            assert dependency // 100 == node["id"] // 100, node
+
+
+def test_the_first_loader_without_workers_does_not_take_the_edges_of_the_second_loader(tmp_path):
+    """The eval loader (loader 0, no workers) runs first. The train loader (loader 1, 2 workers) keeps its edges."""
+    eval_recipe = {"num_workers": 0, "prefetch_factor": None}
+    train_recipe = {"num_workers": 2, "prefetch_factor": 2}
+    names = [_recipe_name(eval_recipe, 0), _iter(0, 0)]
+    for seq in range(2):
+        names += [_produce(0, seq, -1, 0), _consume(0, seq, 0)]
+    names += [_recipe_name(train_recipe, 1), _iter(0, 1)]
+    names += [_consume(0, seq, 1) for seq in range(6)]
+    _main_with_marks(tmp_path / "host_rank0.json", names)
+    for wid in range(2):
+        produces = [(0, seq) for seq in range(6) if seq % 2 == wid]
+        _worker_with_sync(tmp_path / f"host_rank0_w{wid}.json", wid=wid, produces=produces, loader=1)
+    nodes = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())["nodes"]
+    name_by_id = {n["id"]: n["name"] for n in nodes}
+
+    train_produces = _named(nodes, "batch|dl_kind=produce|", loader=1)
+    train_consumes = _named(nodes, "batch|dl_kind=consume|", loader=1)
+    assert len(train_consumes) == 6
+    for key, consume in train_consumes.items():
+        assert consume["inter_thread_dep"] == _last_descendant(nodes, train_produces[key]["id"]), key
+    assert {k: name_by_id[n["inter_thread_dep"]] for k, n in train_produces.items()} == {
+        (0, 0): _iter(0, 1),
+        (0, 1): _iter(0, 1),
+        (0, 2): _iter(0, 1),
+        (0, 3): _iter(0, 1),
+        (0, 4): _consume(0, 0, 1),
+        (0, 5): _consume(0, 1, 1),
+    }
+    for mark in ("consume", "produce", "iter"):
+        for n in nodes:
+            if n["name"].startswith(f"batch|dl_kind={mark}|loader=0|"):
+                assert "inter_thread_dep" not in n, n["name"]
+
+
+def test_a_loader_without_a_recipe_uses_the_count_of_worker_files():
+    # Loader 1 has no recipe: the recipe of loader 0 does not apply to it.
+    recipes = {0: {"num_workers": 0, "prefetch_factor": None}}
+    assert trace_merge._pair_batch_sync_edges(_loader_nodes(1, 200, 1, 1, 0), recipes, 2) == 2
+    assert trace_merge._pair_batch_sync_edges(_loader_nodes(1, 200, 1, 1, 0), recipes, 0) == 0
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "batch|dl_kind=iter|epoch=0|iterator=0",
+        "batch|dl_kind=consume|iterator=0|seq=0",
+        "batch|dl_kind=consume|iterator=0",
+        "batch|dl_kind=produce|iterator=0|seq=0|worker_id=0",
+        "batch|dl_kind=consume|loader=0|seq=0",
+        "batch|dl_kind=produce|loader=0|seq=0|worker_id=0",
+    ],
+)
+def test_a_batch_mark_without_loader_or_iterator_raises_a_value_error_that_names_it(name):
+    nodes = [{"id": 1, "name": name, "ctrl_deps": -1}]
+    with pytest.raises(ValueError, match="older than") as excinfo:
+        trace_merge._pair_batch_sync_edges(nodes, {}, 2)
+    assert name in str(excinfo.value)
+    assert "Make the capture again" in str(excinfo.value)
+
+
+def test_a_recipe_mark_without_a_loader_raises_a_value_error_that_names_it():
+    name = "batch|dl_kind=recipe|recipe_b64=e30="
+    with pytest.raises(ValueError, match="older than") as excinfo:
+        trace_merge._recipes_from_nodes([{"id": 1, "name": name, "ctrl_deps": -1}])
+    assert name in str(excinfo.value)
+
+
+def test_the_merge_raises_a_value_error_for_a_capture_made_before_the_loader_field(tmp_path):
+    _write_sync_rank(tmp_path, epoch_sizes=[2], num_workers=2)
+    _rewrite(
+        tmp_path / "host_rank0.json",
+        lambda doc: doc["nodes"].append(_node(99, "batch|dl_kind=consume|iterator=0|seq=0", 2)),
+    )
+    with pytest.raises(ValueError, match="older than"):
+        trace_merge.merge_per_rank(str(tmp_path), 0)
+
+
+def test_two_marks_with_the_same_key_get_no_edge_and_one_warning_names_the_key():
+    nodes = _loader_nodes(0, 100, consumes=2, produces=2, worker_id=0)
+    nodes.append({"id": 300, "name": _consume(0, 0, 0), "ctrl_deps": -1})  # a second consume with the key (0, 0, 0)
+    nodes.append({"id": 301, "name": _consume(0, 0, 0), "ctrl_deps": -1})  # and a third
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        added = trace_merge._pair_batch_sync_edges(nodes, {0: {"num_workers": 2, "prefetch_factor": 2}}, 0)
+    assert [str(w.message) for w in caught] == ["two consume markers have the key (0, 0, 0): the key gets no edge"]
+    by_id = {n["id"]: n for n in nodes}
+    assert all("inter_thread_dep" not in by_id[i] for i in (101, 300, 301))
+    assert by_id[102]["inter_thread_dep"] == 123  # the other consume keeps its edge
+    assert added == 3  # the data-return edge of consume 1, and the prefetch edges of the 2 produces

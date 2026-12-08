@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import builtins
+import inspect
 import io
 import json
 import os
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import time
 import traceback
+import warnings
 from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
@@ -50,6 +52,8 @@ BAD_INDEX = 5
 DEAD_INDEX = 5
 ERROR_TEXT = "chakra test error at index 5"
 ITEM_BYTES = 16
+# The items of the unbalanced iterable: worker 0 has the first 2, worker 1 has the rest.
+UNBALANCED_NUM_ITEMS = 12
 # Main creates this file in the output folder when it is inside the consume loop.
 SENTINEL_NAME = "main_in_loop"
 SENTINEL_WAIT_SECONDS = 30
@@ -58,11 +62,12 @@ SENTINEL_WAIT_SECONDS = 30
 class ItemDataset(Dataset):
     """Read the small file of the index from the ``data`` folder. Return the index as a tensor."""
 
-    def __init__(self, out: Path) -> None:
+    def __init__(self, out: Path, num_items: int = NUM_ITEMS) -> None:
         self._data = out / "data"
+        self._num_items = num_items
 
     def __len__(self) -> int:
-        return NUM_ITEMS
+        return self._num_items
 
     def __getitem__(self, idx: int) -> torch.Tensor:
         with open(self._data / f"{idx}.bin", "rb") as handle:
@@ -105,6 +110,16 @@ class ShardedIterable(IterableDataset):
         info = get_worker_info()
         assert info is not None
         for idx in range(info.id, NUM_ITEMS, info.num_workers):
+            yield torch.tensor([idx])
+
+
+class UnbalancedIterable(IterableDataset):
+    """Give worker 0 the items 0 and 1 (1 batch), and worker 1 the items 2 to 11 (5 batches)."""
+
+    def __iter__(self):
+        info = get_worker_info()
+        assert info is not None
+        for idx in range(0, 2) if info.id == 0 else range(2, UNBALANCED_NUM_ITEMS):
             yield torch.tensor([idx])
 
 
@@ -179,10 +194,27 @@ def _capture(
     sampler: Any = None,
     wrap: bool = True,
     sentinel: Path | None = None,
+    in_order: bool = True,
 ) -> dict[str, Any]:
-    """Run the capture flow for one process. Return what it observed."""
+    """Run the capture flow for one process. Return what it observed.
+
+    ``in_order=False`` is passed to the loader only when this torch has the argument.
+    The child reports in ``out_of_order`` whether the loader returns batches as they arrive.
+    """
     rank = _rank()
-    observed: dict[str, Any] = {"items": [], "batches": 0, "error": None, "merge_error": None, "merged": None}
+    observed: dict[str, Any] = {
+        "items": [],
+        "batches": 0,
+        "error": None,
+        "merge_error": None,
+        "merge_warnings": [],
+        "merged": None,
+        "out_of_order": False,
+    }
+    loader_options: dict[str, Any] = {}
+    if not in_order and "in_order" in inspect.signature(DataLoader.__init__).parameters:
+        loader_options["in_order"] = False
+        observed["out_of_order"] = True
     _write_items(out)
     before = _symbols()
     enable_storage_capture(backend_hint="local_tmpfs")
@@ -195,6 +227,7 @@ def _capture(
             multiprocessing_context="fork",
             persistent_workers=persistent,
             worker_init_fn=make_worker_init_fn(str(out)),
+            **loader_options,
         )
         # Pre-spawn the workers BEFORE the main observer is registered.
         it = iter(loader)
@@ -221,11 +254,68 @@ def _capture(
     return observed
 
 
-def _merge(out: Path, observed: dict[str, Any]) -> None:
+def _two_loaders(out: Path) -> dict[str, Any]:
+    """Run an eval loader without workers, then a train loader with 2 workers, in one process.
+
+    Both loaders read the same items, so their marks have the same (iterator, seq) keys. The eval
+    loader gets loader number 0 and the train loader gets 1. Main calls ``iter()`` on the eval
+    loader first, then on the train loader (it forks the workers) before the main observer exists.
+    The eval loader runs a full pass first, then the train loader.
+    """
+    rank = _rank()
+    observed: dict[str, Any] = {
+        "items": [],
+        "batches": 0,
+        "error": None,
+        "merge_error": None,
+        "merge_warnings": [],
+        "merged": None,
+        "out_of_order": False,
+        "eval_items": [],
+    }
+    eval_seen: dict[str, Any] = {"items": [], "batches": 0, "error": None}
+    _write_items(out)
+    before = _symbols()
+    enable_storage_capture(backend_hint="local_tmpfs")
     try:
-        observed["merged"] = [Path(p).name for p in merge_all(str(out))]
-    except Exception as exc:
-        observed["merge_error"] = {"type": type(exc).__name__, "text": str(exc)}
+        eval_loader = DataLoader(wrap_dataset(ItemDataset(out)), batch_size=BATCH_SIZE, num_workers=0)
+        train_loader = DataLoader(
+            wrap_dataset(ItemDataset(out)),
+            batch_size=BATCH_SIZE,
+            num_workers=NUM_WORKERS,
+            multiprocessing_context="fork",
+            worker_init_fn=make_worker_init_fn(str(out)),
+        )
+        eval_it = iter(eval_loader)
+        # Pre-spawn the workers BEFORE the main observer is registered.
+        train_it = iter(train_loader)
+        et = ExecutionTraceObserver()
+        et.register_callback(str(out / f"host_rank{rank}.json"))
+        prof = torch.profiler.profile(activities=[ProfilerActivity.CPU], execution_trace_observer=et)
+        with prof:
+            _consume(eval_it, eval_seen)
+            _consume(train_it, observed)
+        prof.export_chrome_trace(str(out / f"device_rank{rank}.json"))
+        # Make the workers exit now, so that each one finalizes its files before the merge.
+        train_it._inner._shutdown_workers()
+    finally:
+        disable_storage_capture()
+    after = _symbols()
+    observed["not_restored"] = sorted(name for name, symbol in before.items() if after[name] is not symbol)
+    observed["eval_items"] = eval_seen["items"]
+    observed["error"] = observed["error"] or eval_seen["error"]
+    return observed
+
+
+def _merge(out: Path, observed: dict[str, Any]) -> None:
+    """Merge the traces. Report the merged files, the error if any, and the text of each warning."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            observed["merged"] = [Path(p).name for p in merge_all(str(out))]
+        except Exception as exc:
+            observed["merge_error"] = {"type": type(exc).__name__, "text": str(exc)}
+    observed["merge_warnings"] = [str(w.message) for w in caught]
 
 
 def _ddp_capture(out: Path) -> dict[str, Any]:
@@ -244,6 +334,11 @@ _SCENARIOS: dict[str, Callable[[Path], dict[str, Any]]] = {
     "getitem_error": lambda out: _capture(out, FailingDataset(out)),
     "worker_dies": lambda out: _capture(out, DyingDataset(out), sentinel=_sentinel(out)),
     "iterable": lambda out: _capture(out, ShardedIterable(), wrap=False),
+    # 3 batches on 2 workers, so the second epoch starts on the other worker if the numbers do not restart.
+    "odd_epoch": lambda out: _capture(out, ItemDataset(out, num_items=6), persistent=True, epochs=2),
+    "unbalanced_iterable": lambda out: _capture(out, UnbalancedIterable(), wrap=False),
+    "out_of_order": lambda out: _capture(out, ItemDataset(out), in_order=False),
+    "two_loaders": _two_loaders,
     "ddp": _ddp_capture,
 }
 

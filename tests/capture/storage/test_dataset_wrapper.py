@@ -164,7 +164,6 @@ def test_an_iterable_dataset_passes_through_a_loader_without_workers(monkeypatch
 
     captured = _captured_record_function_names(monkeypatch)
     monkeypatch.setattr(batch_sync, "record_function", lambda name: contextlib.nullcontext(captured.append(name)))
-    monkeypatch.setattr(batch_sync, "_WORKER_SEQ", 0)
     install_dataloader_tracker()
     assert batch_sync.install() is True
     try:
@@ -176,7 +175,7 @@ def test_an_iterable_dataset_passes_through_a_loader_without_workers(monkeypatch
     assert batches == [[0, 1], [2, 3]]
     # The loader fetches once more to find the end of the stream: 3 produce markers for 2 batches.
     produce = [n for n in captured if "dl_kind=produce" in n]
-    assert produce == [f"batch|dl_kind=produce|seq={seq}|worker_id=-1" for seq in range(3)]
+    assert produce == [f"batch|dl_kind=produce|loader=0|iterator=0|seq={seq}|worker_id=-1" for seq in range(3)]
     assert len([n for n in captured if "dl_kind=consume" in n]) == 2, captured
 
 

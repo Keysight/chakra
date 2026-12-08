@@ -48,10 +48,11 @@ from __future__ import annotations
 import base64
 import json
 import re
+import warnings
 from pathlib import Path
 from typing import Any
 
-from ._patterns import decode_value, name_worker_id
+from ._patterns import name_worker_id, parse
 from .checkpoint_total import fold_checkpoint_totals
 from .fs_op_result import fold_fs_op_results
 
@@ -91,6 +92,11 @@ def _infer_chakra_attr_type(value: Any) -> str:
 _MAIN_RE = re.compile(r"^host_rank(\d+)\.json$")
 _WORKER_RE = re.compile(r"^host_rank(\d+)_w(\d+)\.json$")
 _MERGED_RE = re.compile(r"^host_rank(\d+)_merged\.json$")
+
+# The key of an ``iter`` marker is (loader, iterator).
+# The key of a ``consume`` or ``produce`` marker is (loader, iterator, seq).
+_Key2 = tuple[int, int]
+_Key3 = tuple[int, int, int]
 
 # Node names ExecutionTraceObserver writes for the synthetic process /
 # thread roots at the top of every host JSON.
@@ -166,14 +172,18 @@ def merge_per_rank(output_dir: str, rank: int) -> str:  # noqa: C901 (copied as 
     with main's. Returns the merged file path.
 
     Raises ``FileNotFoundError`` if the main host JSON for ``rank`` is
-    missing.
+    missing, and ``ValueError`` if it is not valid JSON. A worker host JSON that is
+    not valid JSON (a worker that died leaves one) is skipped with a warning.
     """
     d = Path(output_dir)
     main_path = d / f"host_rank{rank}.json"
     if not main_path.exists():
         raise FileNotFoundError(f"main trace missing: {main_path}")
 
-    main = json.loads(main_path.read_text())
+    try:
+        main = json.loads(main_path.read_text())
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"main trace {main_path} is not valid JSON: {exc}") from exc
     main_nodes: list[dict] = main["nodes"]
     for n in main_nodes:
         _stamp_worker_id(n, MAIN_PROCESS_WORKER_ID)
@@ -201,7 +211,15 @@ def merge_per_rank(output_dir: str, rank: int) -> str:  # noqa: C901 (copied as 
             continue
         wid = int(m.group(2))
 
-        worker = json.loads(worker_path.read_text())
+        try:
+            worker = json.loads(worker_path.read_text())
+        except json.JSONDecodeError as exc:
+            warnings.warn(
+                f"{worker_path} is not valid JSON ({exc}): the worker trace is skipped. "
+                "A worker that died leaves such a file.",
+                stacklevel=2,
+            )
+            continue
         worker_nodes: list[dict] = worker["nodes"]
         if not worker_nodes:
             continue
@@ -266,15 +284,14 @@ def merge_per_rank(output_dir: str, rank: int) -> str:  # noqa: C901 (copied as 
     fold_checkpoint_totals(main_nodes)
     fold_fs_op_results(main_nodes)
 
-    # Per-batch IPC sync: pair each main-side consume[K] with the worker
-    # batch_produce[K] that produced it (matched by global seq) and set
+    # Per-batch IPC sync: pair each main-side consume with the worker
+    # batch_produce of the same (loader, iterator, seq) and set
     # inter_thread_dep so chakra_converter emits the edges as data_deps, and anchor
-    # each produce to its epoch's iterator or prefetch slot.  The prefetch window
-    # uses the loader's prefetch_factor from the recipe marker (default 2 only if
-    # absent).
-    recipe = _recipe_from_nodes(main_nodes)
-    prefetch_factor = (recipe or {}).get("prefetch_factor") or 2
-    _pair_batch_sync_edges(main_nodes, num_workers_seen, prefetch_factor)
+    # each produce to its iterator or prefetch slot.  The prefetch window of a loader
+    # uses its own prefetch_factor and num_workers from its recipe marker
+    # (prefetch_factor 2 if absent; the count of merged worker files only when
+    # that loader has no recipe: a worker that left no usable file is still a worker).
+    _pair_batch_sync_edges(main_nodes, _recipes_from_nodes(main_nodes), num_workers_seen)
 
     # chakra_converter keeps a node's ctrl_deps only if its parent comes earlier
     # in the node list. ExecutionTraceObserver writes a node when its op ends, so
@@ -288,26 +305,37 @@ def merge_per_rank(output_dir: str, rank: int) -> str:  # noqa: C901 (copied as 
     return str(merged_path)
 
 
-def _recipe_from_nodes(nodes: list[dict]) -> dict | None:
-    """
-    Decode the DataLoader recipe from its marker, if present.
+def _mark_number(node: dict, fields: dict[str, str], key: str) -> int:
+    """Return the number in the field ``key`` of a batch mark. Raise ``ValueError`` when an older capture has none."""
+    if key not in fields:
+        raise ValueError(
+            f"batch mark {node['name']!r} has no {key} field: the capture is older than the loader and "
+            "iterator fields. Make the capture again."
+        )
+    return int(fields[key])
 
-    The marker is ``batch|dl_kind=recipe|recipe_b64=...``. The dataloader_tracker
-    emits it on the first ``__next__``.
 
-    The recipe carries ``num_workers`` and ``prefetch_factor`` -- what the
-    prefetch-window pairing needs.  Returns the recipe dict, or None when no
-    recipe marker is in the trace.
+def _recipes_from_nodes(nodes: list[dict]) -> dict[int, dict]:
     """
+    Decode the DataLoader recipe of each loader from its marker, by loader number.
+
+    The marker is ``batch|dl_kind=recipe|loader=<L>|recipe_b64=...``. The dataloader_tracker
+    emits it on the first ``__next__`` of each loader.
+
+    A recipe carries ``num_workers`` and ``prefetch_factor`` -- what the
+    prefetch-window pairing needs.  A loader with no recipe marker is not in the result.
+    """
+    recipes: dict[int, dict] = {}
     for n in nodes:
-        name = n.get("name", "")
-        if not name.startswith("batch|") or "dl_kind=recipe" not in name:
+        parsed = parse(n.get("name", ""))
+        if parsed is None or parsed[0] != "batch" or parsed[1].get("dl_kind") != "recipe":
             continue
-        for part in name.split("|")[1:]:
-            key, _, value = part.partition("=")
-            if key == "recipe_b64":
-                return json.loads(base64.b64decode(decode_value(value)).decode())
-    return None
+        fields = parsed[1]
+        if "recipe_b64" in fields:
+            recipes.setdefault(
+                _mark_number(n, fields, "loader"), json.loads(base64.b64decode(fields["recipe_b64"]).decode())
+            )
+    return recipes
 
 
 def _kineto_base_time_ns(chrome: dict, chrome_path: Path) -> int:
@@ -316,6 +344,14 @@ def _kineto_base_time_ns(chrome: dict, chrome_path: Path) -> int:
     if base_time_ns is None:
         raise ValueError(f"{chrome_path} has no baseTimeNanoseconds, so its ts values have no known origin")
     return base_time_ns
+
+
+def _read_device_trace(chrome_path: Path) -> dict:
+    """Read a kineto chrome trace. Raise ``ValueError`` with the file name when it is not valid JSON."""
+    try:
+        return json.loads(chrome_path.read_text())
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"device trace {chrome_path} is not valid JSON: {exc}") from exc
 
 
 def _enrich_with_kineto_timing(
@@ -356,7 +392,7 @@ def _enrich_with_kineto_timing(
     """
     if not chrome_path.exists():
         return None
-    chrome = json.loads(chrome_path.read_text())
+    chrome = _read_device_trace(chrome_path)
     file_base_time_ns = _kineto_base_time_ns(chrome, chrome_path)
     shift_us = 0 if base_time_ns is None else (file_base_time_ns - base_time_ns) / 1000
     rf_to_timing: dict[int, tuple[float, float]] = {}
@@ -384,26 +420,104 @@ def _enrich_with_kineto_timing(
     return file_base_time_ns
 
 
-def _pair_batch_sync_edges(  # noqa: C901 (copied as is: several pairing rules)
+def _batch_marks_by_key(
     nodes: list[dict],
-    num_workers: int,
-    prefetch_factor: int = 2,
+) -> tuple[dict[_Key2, dict], dict[_Key3, dict], dict[_Key3, dict]]:
+    """
+    Return the ``iter`` markers by (loader, iterator).
+
+    Return the ``consume`` and ``produce`` markers by (loader, iterator, seq).
+
+    A ``consume`` with no ``seq`` is left out. Two markers of one kind should never have the same
+    key. When they do, the key gets no edge and one warning names it.
+    """
+    found: dict[str, dict] = {"iter": {}, "consume": {}, "produce": {}}
+    duplicates: set[tuple[str, tuple[int, ...]]] = set()
+    for n in nodes:
+        parsed = parse(n["name"])
+        if parsed is None or parsed[0] != "batch":
+            continue
+        fields = parsed[1]
+        dl_kind = fields.get("dl_kind")
+        if dl_kind not in found:
+            continue
+        key = (_mark_number(n, fields, "loader"), _mark_number(n, fields, "iterator"))
+        if dl_kind != "iter":
+            if dl_kind == "consume" and "seq" not in fields:
+                continue
+            key = (*key, _mark_number(n, fields, "seq"))
+        if key in found[dl_kind]:
+            duplicates.add((dl_kind, key))
+        else:
+            found[dl_kind][key] = n
+    for dl_kind, key in sorted(duplicates):
+        warnings.warn(
+            f"two {dl_kind} markers have the key {key}: the key gets no edge",
+            stacklevel=2,
+        )
+        del found[dl_kind][key]
+    return found["iter"], found["consume"], found["produce"]
+
+
+def _children_by_parent(nodes: list[dict]) -> dict[int, list[int]]:
+    """Return the ids of the children of each node, through ``ctrl_deps``."""
+    children: dict[int, list[int]] = {}
+    for n in nodes:
+        p = n.get("ctrl_deps")
+        if p is not None and p >= 0 and p != n["id"]:
+            children.setdefault(p, []).append(n["id"])
+    return children
+
+
+def _last_descendant_id(children: dict[int, list[int]], start_id: int) -> int:
+    """
+    Return the highest-id transitive descendant of ``start_id``.
+
+    Highest-id transitive descendant of ``start_id`` via the
+    ctrl_deps tree, or ``start_id`` itself if it has no children.
+    """
+    max_id = start_id
+    stack = list(children.get(start_id, []))
+    while stack:
+        x = stack.pop()
+        if x > max_id:
+            max_id = x
+        kids = children.get(x)
+        if kids:
+            stack.extend(kids)
+    return max_id
+
+
+def _pair_batch_sync_edges(
+    nodes: list[dict],
+    recipes: dict[int, dict],
+    default_num_workers: int,
 ) -> int:
     """
     Connect DataLoader batch production and consumption across threads.
 
     Each batch has a ``batch_produce`` marker on the worker side and a
-    ``consume`` marker on the main side. Both carry the same global batch
-    sequence number K (see batch_sync._produce_marker and
-    dataloader_tracker).
+    ``consume`` marker on the main side. Both carry the same key: the loader
+    number ``loader`` (the order in which the process first called ``iter()`` on its
+    loaders, from 0), the iterator number ``iterator`` (the count of ``iter()`` calls
+    on that loader, from 0) and ``seq`` (the task index of the batch in that iterator).
+    See batch_sync and dataloader_tracker. The two sides do not need the same number of marks:
+
+    - A ``produce`` with no ``consume`` is a fetch that main never used. The
+      epoch ended early, a fetch raised, or an ``IterableDataset`` ended.
+    - A ``consume`` with no ``produce`` is a batch whose worker left no trace
+      (for example a worker that died).
+    - A ``consume`` with no ``seq`` comes from a loader that is not in order
+      (``in_order=False``). It has no key, so it gets no edge, and no prefetch
+      edge uses it. A ``produce`` of that loader keeps its prefetch edge.
 
     We create two cross-thread dependencies for each batch:
 
     1. **Data-return**: The main process cannot consume a batch until the
        worker has finished producing it.
 
-       We make ``consume[K]`` depend on the last descendant of
-       ``batch_produce[K]``, rather than on the produce marker itself.
+       We make ``consume`` depend on the last descendant of its
+       ``batch_produce``, rather than on the produce marker itself.
        After ``convert_ctrl_dep_to_data_dep``, the produce marker represents
        the start of a subtree containing open, read, close, and transform
        operations. Depending on the marker alone would not ensure those
@@ -417,7 +531,9 @@ def _pair_batch_sync_edges(  # noqa: C901 (copied as is: several pairing rules)
        are assigned in start order. Nodes added later under that last node
        would not be covered.
 
-           last_descendant(produce[K]) --> consume[K]
+           last_descendant(produce[L, I, K]) --> consume[L, I, K]
+
+       A ``consume`` with no ``produce`` gets no data-return edge.
 
     2. **Prefetch**: A worker cannot start producing a batch until the
        DataLoader has scheduled it.
@@ -427,12 +543,17 @@ def _pair_batch_sync_edges(  # noqa: C901 (copied as is: several pairing rules)
        each batch consumed by the main process allows one additional batch
        to be scheduled.
 
-       We model these scheduling constraints as dependencies on ``produce``:
+       We model these scheduling constraints as dependencies on ``produce``,
+       for every ``produce``, also one that has no ``consume``:
 
        - The first ``prefetch_window`` batches of each iterator depend on
          that iterator's ``iter`` marker.
        - Every subsequent batch depends on the ``consume`` marker for the
          batch ``prefetch_window`` positions earlier in the same iterator.
+         When that ``consume`` does not exist, the batch depends on the
+         ``iter`` marker of its iterator.
+       - When the iterator has no ``iter`` marker either, the batch has no
+         prefetch edge.
 
        The ``iter`` marker is emitted on the first ``__next__`` call, not
        when the iterator is created. We use it as a proxy for iterator
@@ -440,34 +561,30 @@ def _pair_batch_sync_edges(  # noqa: C901 (copied as is: several pairing rules)
        this dependency is approximate: prefetching may actually begin
        before the ``iter`` marker.
 
-    The prefetch window is ``prefetch_factor * num_workers`` (PyTorch's
-    default prefetch_factor is 2).
+    The prefetch window of a loader is ``prefetch_factor * num_workers`` (PyTorch's
+    default prefetch_factor is 2). Both come from the recipe of that loader
+    (``recipes`` by loader number). A loader with no recipe uses prefetch_factor 2 and
+    ``default_num_workers``. A loader without workers (``num_workers`` 0) has no
+    hand-off, so this function sets no edge for it.
+
+    Two markers of one kind with the same key get no edge, and one warning names the key.
+    A mark with no ``loader`` or ``iterator`` field comes from an older capture and
+    raises ``ValueError``.
 
     For example, with 2 workers, prefetch_factor=2, and two epochs of
     6 batches each, the window is 4:
 
-        Epoch 0:
+        Epoch 0 (iterator 0):
             produce 0-3   <-- iter 0
             produce 4-5   <-- consume 0-1
 
-        Epoch 1:
-            produce 6-9   <-- iter 1
-            produce 10-11 <-- consume 6-7
+        Epoch 1 (iterator 1):
+            produce 0-3   <-- iter 1
+            produce 4-5   <-- consume 0-1 of iterator 1
 
     Notice that prefetching restarts with each iterator, even when workers
     persist across epochs. The first batches of epoch 1 do not depend on
     consumption from epoch 0.
-
-    **Identifying iterators**
-
-    We assign each consume to the most recent ``iter`` marker on the main
-    thread, using node IDs to determine event-start order. Each produce
-    inherits the iterator assignment of its matching consume.
-
-    This requires produce and consume sequence numbers to match exactly.
-    If either side has unmatched batches, we raise ValueError rather than
-    construct potentially incorrect dependencies. See the error message
-    for the limitations of the current sequence numbering scheme.
 
     **Edge representation**
 
@@ -482,104 +599,35 @@ def _pair_batch_sync_edges(  # noqa: C901 (copied as is: several pairing rules)
 
     Returns the number of edges set.
     """
-    if num_workers == 0:
-        return 0
-    consume_by_seq: dict[int, dict] = {}
-    produce_by_seq: dict[int, dict] = {}
-    # (node id, consume seq or None for an iter marker), the main-thread markers.
-    iter_and_consume: list[tuple[int, int | None]] = []
-    for n in nodes:
-        nm = n["name"]
-        if not nm.startswith("batch|"):
-            continue
-        fields = {k: decode_value(v) for k, v in (part.split("=", 1) for part in nm.split("|")[1:])}
-        dl_kind = fields.get("dl_kind")
-        if dl_kind == "consume":
-            consume_by_seq[int(fields["seq"])] = n
-            iter_and_consume.append((n["id"], int(fields["seq"])))
-        elif dl_kind == "iter":
-            iter_and_consume.append((n["id"], None))
-        elif dl_kind == "produce":
-            produce_by_seq[int(fields["seq"])] = n
+    iter_by_key, consume_by_key, produce_by_key = _batch_marks_by_key(nodes)
 
-    produce_only = sorted(set(produce_by_seq) - set(consume_by_seq))
-    consume_only = sorted(set(consume_by_seq) - set(produce_by_seq))
-    if produce_only or consume_only:
-        # Keeping this error verbose so that a developer can start work on a fix
-        # when this error is hit.
-        raise ValueError(
-            f"batch produce and consume seqs do not match: {len(produce_only)} produce seqs have no consume "
-            f"(first {produce_only[:8]}), {len(consume_only)} consume seqs have no produce (first {consume_only[:8]}). "
-            "batch_sync numbers a worker's fetches wseq * num_workers + worker_id, counted over the whole "
-            "loader, which equals the consume seq only when every epoch runs to its end and its batch count "
-            "is a multiple of num_workers. An uneven epoch shifts every later seq of the workers that did one "
-            "fetch more, and an epoch left early (e.g. --max_steps) leaves queued batches the workers still "
-            "fetch and main never consumes. To support those, number fetches per iterator at capture time: "
-            "torch's worker loop builds a new fetcher on every _ResumeIteration (one per iterator), so "
-            "batch_sync's fetch patch can start a new iterator count when it sees a new fetcher, and stamp "
-            "the iterator and its task index (fetch_in_iterator * num_workers + worker_id, round robin "
-            "restarts at worker 0 each iterator) on the produce marker; consume carries its iterator and "
-            "position (dataloader_tracker's _epoch_seq); then pair on (iterator, index) here. A produce with "
-            "no consume then keeps only its prefetch edge."
-        )
+    def window_of(loader: int) -> int:
+        recipe = recipes.get(loader) or {}
+        return (recipe.get("prefetch_factor") or 2) * recipe.get("num_workers", default_num_workers)
 
-    # Consume seq -> (its iterator's iter marker id, its iterator's first consume seq).
-    iterator_of_seq: dict[int, tuple[int, int]] = {}
-    iter_id = first_seq = None
-    for node_id, seq in sorted(iter_and_consume):
-        if seq is None:
-            iter_id, first_seq = node_id, None
-            continue
-        if iter_id is None:
-            raise ValueError(f"consume seq={seq} (node {node_id}) comes before any iter marker")
-        if first_seq is None:
-            first_seq = seq
-        iterator_of_seq[seq] = (iter_id, first_seq)
-
-    # Build ctrl_deps children map once.
-    children: dict[int, list[int]] = {}
-    for n in nodes:
-        p = n.get("ctrl_deps")
-        if p is not None and p >= 0 and p != n["id"]:
-            children.setdefault(p, []).append(n["id"])
-
-    def _last_descendant_id(start_id: int) -> int:
-        """
-        Return the highest-id transitive descendant of ``start_id``.
-
-        Highest-id transitive descendant of ``start_id`` via the
-        ctrl_deps tree, or ``start_id`` itself if it has no children.
-        """
-        max_id = start_id
-        stack = list(children.get(start_id, []))
-        while stack:
-            x = stack.pop()
-            if x > max_id:
-                max_id = x
-            kids = children.get(x)
-            if kids:
-                stack.extend(kids)
-        return max_id
+    children = _children_by_parent(nodes)
 
     added = 0
-    # Data-return: consume[K] cannot complete until the last op of the
-    # batch_produce[K] subtree (open + read + close + transforms) has finished.
-    # Both carry the global batch index as seq, so the pairing is a direct lookup.
-    for k, consume_node in consume_by_seq.items():
-        consume_node["inter_thread_dep"] = _last_descendant_id(produce_by_seq[k]["id"])
-        added += 1
+    # Data-return: consume cannot complete until the last op of the
+    # batch_produce subtree (open + read + close + transforms) has finished.
+    for key, consume_node in consume_by_key.items():
+        produce_node = produce_by_key.get(key)
+        if produce_node is not None and window_of(key[0]) > 0:
+            consume_node["inter_thread_dep"] = _last_descendant_id(children, produce_node["id"])
+            added += 1
 
     # Prefetch edges: the iterator's first window waits for the iterator to open,
-    # each later batch for the consume that freed its slot (same iterator, since
-    # consume seqs are consecutive within one).
-    prefetch_window = prefetch_factor * num_workers
-    for k, produce in produce_by_seq.items():
-        iter_id, first_seq = iterator_of_seq[k]
-        if k - first_seq < prefetch_window:
-            produce["inter_thread_dep"] = iter_id
-        else:
-            produce["inter_thread_dep"] = consume_by_seq[k - prefetch_window]["id"]
-        added += 1
+    # each later batch for the consume that freed its slot (same iterator).
+    for (loader, iterator, seq), produce_node in produce_by_key.items():
+        prefetch_window = window_of(loader)
+        if prefetch_window == 0:
+            continue
+        dependency = iter_by_key.get((loader, iterator))
+        if seq >= prefetch_window:
+            dependency = consume_by_key.get((loader, iterator, seq - prefetch_window), dependency)
+        if dependency is not None:
+            produce_node["inter_thread_dep"] = dependency["id"]
+            added += 1
     return added
 
 
