@@ -22,7 +22,6 @@ import pytest
 from chakra.src.capture.storage._patterns import name_worker_id, parse
 from chakra.src.capture.storage.trace_merge import MAIN_PROCESS_WORKER_ID
 
-_CHILD = Path(__file__).with_name("_capture_child.py")
 _TIMEOUT_SECONDS = 120
 _NUM_ITEMS = 8
 _NUM_BATCHES = 4
@@ -36,13 +35,13 @@ pytestmark = pytest.mark.skipif(
 
 def _run_scenario(scenario: str, out: Path) -> dict[str, Any]:
     """Run one scenario in a child interpreter. Return what the child printed on its last line."""
-    command = [sys.executable, str(_CHILD), scenario, str(out)]
+    command = [sys.executable, str(_capture_child.CHILD_PATH), scenario, str(out)]
     try:
         (done,) = _capture_child.run_children([command], timeout=_TIMEOUT_SECONDS)
     except _capture_child.ChildHang as hang:
         pytest.fail(f"scenario {scenario!r} hung\n{hang}")
     assert done.returncode == 0, f"scenario {scenario!r} exited with {done.returncode}\nstderr:\n{done.stderr}"
-    return json.loads(done.stdout.strip().splitlines()[-1])
+    return _capture_child.last_json_line(done.stdout)
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -539,7 +538,3 @@ def test_two_loaders_in_one_process_keep_their_own_edges(tmp_path):
     train_ids = {node["id"] for node in (*train_consumes.values(), *train_produces.values())}
     assert set(edges) == train_ids
     assert not set(edges.values()) & eval_ids
-
-
-def test_child_symbol_list_equals_the_patched_symbols_fixture(patched_symbols):
-    assert _capture_child._symbols().keys() == patched_symbols().keys()

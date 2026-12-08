@@ -57,6 +57,13 @@ UNBALANCED_NUM_ITEMS = 12
 # Main creates this file in the output folder when it is inside the consume loop.
 SENTINEL_NAME = "main_in_loop"
 SENTINEL_WAIT_SECONDS = 30
+# The path of this file, for the tests that start it in a child interpreter.
+CHILD_PATH = Path(__file__)
+
+
+def last_json_line(stdout: str) -> Any:
+    """Return the JSON value that a child printed on the last line of its output."""
+    return json.loads(stdout.strip().splitlines()[-1])
 
 
 class ItemDataset(Dataset):
@@ -138,7 +145,7 @@ def _write_items(out: Path) -> None:
 
 
 def _symbols() -> dict[str, object]:
-    """Return every symbol that the capture patches. The list equals the patched_symbols fixture."""
+    """Return every symbol that the capture patches. The patched_symbols fixture of conftest calls this function."""
     symbols = {
         "builtins.open": builtins.open,
         "io.open": io.open,
