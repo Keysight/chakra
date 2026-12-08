@@ -12,7 +12,7 @@ import pytest
 import torch
 import torch.utils.data._utils.worker as torch_worker
 from chakra.src.capture.storage._patterns import KIND_BATCH, encode
-from chakra.src.capture.storage._state import get_batch_id
+from chakra.src.capture.storage._state import batch_position, get_batch_id
 from chakra.src.capture.storage.dataloader_tracker import (
     install_dataloader_tracker,
     uninstall_dataloader_tracker,
@@ -353,28 +353,28 @@ def test_the_queue_wrapper_sets_the_task_index_from_a_task_tuple():
     task = (7, [1, 2])
     wrapper = dt._IndexQueueSpy(_FakeQueue(task))
     assert wrapper.get(timeout=5.0) is task
-    assert batch_sync.get_task_index() == 7
-    assert batch_sync.get_iterator_number() == 0
+    assert batch_position.task == 7
+    assert batch_position.iterator == 0
 
 
 def test_the_queue_wrapper_adds_one_to_the_iterator_number_on_a_resume():
     resume = torch_worker._ResumeIteration(123)
     wrapper = dt._IndexQueueSpy(_FakeQueue(resume, (0, [0]), resume))
-    batch_sync.set_task_index(9)
+    batch_position.task = 9
     assert wrapper.get() is resume
-    assert batch_sync.get_iterator_number() == 1
-    assert batch_sync.get_task_index() == 9  # a resume has no task
+    assert batch_position.iterator == 1
+    assert batch_position.task == 9  # a resume has no task
     wrapper.get()
     assert wrapper.get() is resume
-    assert batch_sync.get_iterator_number() == 2
+    assert batch_position.iterator == 2
 
 
 def test_the_queue_wrapper_ignores_the_stop_signal():
-    batch_sync.set_iterator_number(3)
-    batch_sync.set_task_index(4)
+    batch_position.iterator = 3
+    batch_position.task = 4
     wrapper = dt._IndexQueueSpy(_FakeQueue(None))
     assert wrapper.get() is None
-    assert (batch_sync.get_iterator_number(), batch_sync.get_task_index()) == (3, 4)
+    assert (batch_position.iterator, batch_position.task) == (3, 4)
 
 
 def test_the_queue_wrapper_passes_the_arguments_the_errors_and_the_attributes_on():
@@ -385,7 +385,7 @@ def test_the_queue_wrapper_passes_the_arguments_the_errors_and_the_attributes_on
     wrapper.get(True, timeout=1.0)
     assert real.get_calls == [((), {"timeout": 5.0}), ((True,), {"timeout": 1.0})]
     assert wrapper.custom == "from the real queue"
-    assert batch_sync.get_task_index() == 1
+    assert batch_position.task == 1
 
 
 def test_index_queue_is_the_third_parameter_of_the_installed_worker_loop():
@@ -492,7 +492,7 @@ def test_two_loaders_get_the_numbers_0_and_1_and_a_second_iter_keeps_the_number(
     dt._wrapped_iter(loader_a)
     assert (loader_a._chakra_capture_loader_number, loader_b._chakra_capture_loader_number) == (0, 1)
     dt._wrapped_iter(DataLoader(_Toy(), batch_size=4, num_workers=0))
-    assert batch_sync.get_loader_number() == 2
+    assert batch_position.loader == 2
 
 
 class _FakeInner:
@@ -574,7 +574,7 @@ def test_the_loader_and_iterator_numbers_are_set_before_the_original_iter_runs(m
     seen = []
 
     def orig_iter(loader):
-        seen.append((batch_sync.get_loader_number(), batch_sync.get_iterator_number()))
+        seen.append((batch_position.loader, batch_position.iterator))
         return _NoRcvd()
 
     monkeypatch.setattr(dt, "_ORIG_ITER", orig_iter)

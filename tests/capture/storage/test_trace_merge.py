@@ -1130,6 +1130,11 @@ def test_the_merge_raises_a_value_error_for_a_capture_made_before_the_loader_fie
         trace_merge.merge_per_rank(str(tmp_path), 0)
 
 
+def test_a_batch_name_that_is_not_a_mark_is_ignored():
+    nodes = [_node(1, "batch|not a mark", 0)]
+    assert trace_merge._batch_marks_by_key(nodes) == ({}, {}, {})
+
+
 def test_two_marks_with_the_same_key_get_no_edge_and_one_warning_names_the_key():
     nodes = _loader_nodes(0, 100, consumes=2, produces=2, worker_id=0)
     nodes.append({"id": 300, "name": _consume(0, 0, 0), "ctrl_deps": -1})  # a second consume with the key (0, 0, 0)

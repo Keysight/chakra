@@ -147,3 +147,30 @@ def get_backend_hint() -> str | None:
 
 def get_target() -> str | None:
     return _target
+
+
+class BatchPosition:
+    """
+    The process-local numbers of the batch that this process fetches now.
+
+    A worker gets the iterator number and the task index from its index queue wrapper.
+    Main sets all three before each ``next()`` of a loader without workers. Main also sets
+    the loader number and the iterator number before ``iter()``: torch forks the workers
+    inside ``iter()``, and a forked worker inherits them. A worker serves one loader for
+    its whole life, so it keeps the loader number. ``loader_count`` is the count of loaders
+    that called ``iter()`` in this process. Not thread-local.
+    """
+
+    __slots__ = ("loader", "iterator", "task", "loader_count")
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.loader = 0
+        self.iterator = 0
+        self.task = 0
+        self.loader_count = 0
+
+
+batch_position = BatchPosition()
