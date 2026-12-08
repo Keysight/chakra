@@ -480,8 +480,7 @@ def install_posix_fallback(
     _ORIG_OS_OPEN = _os_module.open
     _ORIG_OS_FSYNC = _os_module.fsync
     fdatasync = getattr(_os_module, "fdatasync", None)
-    if fdatasync is not None:
-        _ORIG_OS_FDATASYNC = fdatasync
+    _ORIG_OS_FDATASYNC = fdatasync  # None where the symbol is missing, so an earlier value cannot come back
     _ORIG_OS_PREAD = _os_module.pread
     _ORIG_OS_PWRITE = _os_module.pwrite
     builtins.open = _patched_open  # type: ignore[assignment]
