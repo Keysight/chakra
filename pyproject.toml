@@ -113,7 +113,7 @@ branch = true
 show_missing = true
 # A namespace package has no __init__.py. Without this, coverage skips a module that no test imports.
 include_namespace_packages = true
-fail_under = 88
+fail_under = 95
 
 [tool.vulture]
 ignore_names = ["mock_process_thread"]

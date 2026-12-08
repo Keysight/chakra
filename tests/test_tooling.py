@@ -615,8 +615,8 @@ def test_gate_summary_lists_the_steps_that_the_gate_runs() -> None:
 
 
 def test_coverage_limit_does_not_go_down() -> None:
-    # A later task raises the limit and this number together. It must not go down.
-    assert _pyproject()["tool"]["coverage"]["report"]["fail_under"] == 88
+    # The limit is 95. Raise this number together with the limit. It must not go down.
+    assert _pyproject()["tool"]["coverage"]["report"]["fail_under"] == 95
     assert "--cov-fail-under" not in _recipe_body("coverage")
 
 

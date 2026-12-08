@@ -36,7 +36,7 @@ types:
 test *args:
     CHAKRA_TOOLING_TESTS=1 uv run python -m pytest -vv tests "$@"
 
-# The limit (fail_under) is in pyproject.toml. A later task raises it. It must not go down.
+# The limit (fail_under) is in pyproject.toml. The limit is 95. It must not go down.
 # It is not part of `test`, so that `just test -k name` does not fail on partial coverage.
 # Run the capture tests with branch coverage. Fail when coverage is below the limit.
 coverage:
