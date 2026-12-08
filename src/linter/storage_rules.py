@@ -80,7 +80,7 @@ class StorageRules(RuleFamily):
     def merge(self, later: "StorageRules") -> None:  # type: ignore[override]
         """Fold in the counters of the next span of nodes."""
         self.counts.update(later.counts)
-        merge_sample_dict(self.ids, later.ids)  # type: ignore[arg-type]
+        merge_sample_dict(self.ids, later.ids)
 
     def add(self, node: Node) -> None:
         """Record the storage defects of one node."""

@@ -105,13 +105,13 @@ class CommRules(RuleFamily):
             missing.append("unknown_type")
         self.missing[node_type].update(missing)
         for name in missing:
-            add_sample(self.ids, (node_type, name), node_id)  # type: ignore[arg-type]
+            add_sample(self.ids, (node_type, name), node_id)
 
     def merge(self, later: "CommRules") -> None:  # type: ignore[override]
         """Fold in the counters of the next span of nodes."""
         for node_type, counts in later.missing.items():
             self.missing[node_type].update(counts)
-        merge_sample_dict(self.ids, later.ids)  # type: ignore[arg-type]
+        merge_sample_dict(self.ids, later.ids)
         self.device_comm += later.device_comm
         self.host_comm += later.host_comm
         merge_samples(self.host_ids, later.host_ids)
@@ -283,4 +283,4 @@ class CommRules(RuleFamily):
         hits = super().finish(index)
         # Host-side operators (COMP_NODE) lead; communication types follow
         order = (COMP_NODE, *self.TYPE_ORDER)
-        return sorted(hits, key=lambda h: order.index(h.node_type))  # type: ignore[arg-type]
+        return sorted(hits, key=lambda h: order.index(h.node_type))

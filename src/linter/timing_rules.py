@@ -65,7 +65,7 @@ class TimingRules(RuleFamily):
         self.zero += later.zero
         self.zero_by_type.update(later.zero_by_type)
         merge_samples(self.zero_node_ids, later.zero_node_ids)
-        merge_sample_dict(self.zero_type_ids, later.zero_type_ids)  # type: ignore[arg-type]
+        merge_sample_dict(self.zero_type_ids, later.zero_type_ids)
         self.no_start += later.no_start
         merge_samples(self.no_start_ids, later.no_start_ids)
 
@@ -82,7 +82,7 @@ class TimingRules(RuleFamily):
             self.zero += 1
             self.zero_by_type[node.type] += 1
             keep_sample(self.zero_node_ids, node.id)
-            add_sample(self.zero_type_ids, node.type, node.id)  # type: ignore[arg-type]
+            add_sample(self.zero_type_ids, node.type, node.id)
 
     def absent_types(self, index: TraceIndex) -> list[tuple[int, int]]:
         """List (type, count) of checked types whose nodes all lack duration."""

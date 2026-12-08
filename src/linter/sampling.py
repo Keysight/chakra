@@ -4,7 +4,10 @@ Sample-ID helpers shared by the linter and its rule families.
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
-from collections.abc import Iterable
+from collections.abc import Hashable, Iterable
+from typing import TypeVar
+
+Key = TypeVar("Key", bound=Hashable)
 
 # Node IDs kept per defect so engineers can inspect the trace
 SAMPLE_LIMIT = 3
@@ -18,7 +21,7 @@ def keep_sample(ids: list[int], node_id: int) -> None:
         ids[-1] = node_id
 
 
-def add_sample(samples: dict[object, list[int]], key: object, node_id: int) -> None:
+def add_sample(samples: dict[Key, list[int]], key: Key, node_id: int) -> None:
     """Keep the first few node IDs that show a defect."""
     ids = samples.setdefault(key, [])
     keep_sample(ids, node_id)
@@ -35,7 +38,7 @@ def merge_samples(ids: list[int], other: list[int]) -> None:
         keep_sample(ids, node_id)
 
 
-def merge_sample_dict(samples: dict[object, list[int]], other: dict[object, list[int]]) -> None:
+def merge_sample_dict(samples: dict[Key, list[int]], other: dict[Key, list[int]]) -> None:
     """Fold per-key samples of a later span into those of an earlier span."""
     for key, ids in other.items():
         merge_samples(samples.setdefault(key, []), ids)

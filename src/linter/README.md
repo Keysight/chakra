@@ -375,11 +375,13 @@ Illustrative example (STO013 does not exist): a storage node with an empty name,
 # 1. Constant in the class body, next to STO012
 STO013 = "STO013"  # storage node without a name
 
+
 # 2. Detection in `add`; `flag` counts the node and keeps sample IDs
 def add(self, node: Node) -> None:
     ...
     if node.type == STORAGE_NODE and not node.name:
         self.flag(self.STO013, node)
+
 
 # 3. Declaration and result; `hits` builds one Hit per node type
 @rule(

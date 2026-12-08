@@ -88,11 +88,11 @@ class AttributeRules(RuleFamily):
     def merge(self, later: "AttributeRules") -> None:  # type: ignore[override]
         """Fold in the counters of the next span of nodes."""
         self.missing.update(later.missing)
-        merge_sample_dict(self.missing_ids, later.missing_ids)  # type: ignore[arg-type]
+        merge_sample_dict(self.missing_ids, later.missing_ids)
         self.bad += later.bad
         merge_samples(self.bad_ids, later.bad_ids)
         self.values.update(later.values)
-        merge_sample_dict(self.value_ids, later.value_ids)  # type: ignore[arg-type]
+        merge_sample_dict(self.value_ids, later.value_ids)
 
     def required_masks(self) -> tuple[int, int, bool]:
         """
@@ -123,14 +123,14 @@ class AttributeRules(RuleFamily):
             for name in {"is_cpu_op", *required}:
                 if not index.has_attr(node_id, name):
                     self.missing[name] += 1
-                    add_sample(self.missing_ids, name, node_id)  # type: ignore[arg-type]
+                    add_sample(self.missing_ids, name, node_id)
         # Only attributes with a declared kind can have the wrong one
         if node_id in index.bad_attr:
             self.bad += 1
             keep_sample(self.bad_ids, node_id)
         for rule_id in self.value_rules(node_id):
             self.values[rule_id] += 1
-            add_sample(self.value_ids, rule_id, node_id)  # type: ignore[arg-type]
+            add_sample(self.value_ids, rule_id, node_id)
 
     @rule(
         ATT001,

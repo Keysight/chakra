@@ -46,12 +46,12 @@ class MetadataRules(RuleFamily):
 
     def merge(self, later: "MetadataRules") -> None:  # type: ignore[override]
         """Fold in the counters of the next span of nodes."""
-        merge_sample_dict(self.type_ids, later.type_ids)  # type: ignore[arg-type]
+        merge_sample_dict(self.type_ids, later.type_ids)
 
     def add(self, node: Node) -> None:
         """Sample the nodes of a type that the schema does not define."""
         if node.type not in NodeType.DESCRIPTOR.values_by_number:
-            add_sample(self.type_ids, node.type, node.id)  # type: ignore[arg-type]
+            add_sample(self.type_ids, node.type, node.id)
 
     @staticmethod
     def schema_supported(value: str) -> bool:

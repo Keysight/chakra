@@ -273,7 +273,7 @@ class ReplayRules(RuleFamily):
     def add(self, node: Node) -> None:
         """Record the schema, CPU status, and I/O of one node."""
         index, node_id = self.index, node.id
-        add_sample(self.type_ids, node.type, node_id)  # type: ignore[arg-type]
+        add_sample(self.type_ids, node.type, node_id)
         if node.type != COMP_NODE:
             return
         has_schema = node_id in index.op_schema
@@ -312,7 +312,7 @@ class ReplayRules(RuleFamily):
         self.gpu_comp += later.gpu_comp
         self.idle += later.idle
         merge_samples(self.idle_ids, later.idle_ids)
-        merge_sample_dict(self.type_ids, later.type_ids)  # type: ignore[arg-type]
+        merge_sample_dict(self.type_ids, later.type_ids)
 
     def resolve(self, index: TraceIndex) -> None:
         """Find the replay units: outermost CPU nodes with a schema, or leaves."""
@@ -329,7 +329,7 @@ class ReplayRules(RuleFamily):
                 self.replayable += 1
                 if op_id in self.cpu_io:
                     self.io_hits[self.cpu_io[op_id]] += 1
-                    add_sample(self.io_ids, self.cpu_io[op_id], op_id)  # type: ignore[arg-type]
+                    add_sample(self.io_ids, self.cpu_io[op_id], op_id)
             elif op_id not in self.cpu_parents:
                 # No schema and no children: replay finds nothing to call here
                 name = self.no_schema[op_id]
