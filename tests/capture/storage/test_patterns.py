@@ -7,8 +7,7 @@ from hypothesis import example, given
 from hypothesis import strategies as st
 
 _KINDS = st.sampled_from(_KNOWN_KINDS)
-# "kind" is out: it is the name of the first parameter of encode, so encode(kind, kind=...) raises TypeError.
-_KEYS = st.text(min_size=1).filter(lambda key: "|" not in key and "=" not in key and key != "kind")
+_KEYS = st.text(min_size=1).filter(lambda key: "|" not in key and "=" not in key)
 # st.text() almost never draws an escape. The second branch builds values from the pieces of the escape grammar.
 _VALUES = st.one_of(
     st.text(),
@@ -105,6 +104,10 @@ def test_parse_reads_back_the_value_that_encode_wrote(value):
 
 def test_encode_escapes_a_percent_before_a_pipe():
     assert encode("storage_op", uri="a%7Cb") == "storage_op|uri=a%257Cb"
+
+
+def test_a_field_can_have_the_name_kind():
+    assert parse(encode("batch", kind="x")) == ("batch", {"kind": "x"})
 
 
 @_with_edge_values
