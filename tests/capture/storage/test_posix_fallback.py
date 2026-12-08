@@ -751,6 +751,18 @@ def test_install_and_uninstall_work_on_a_platform_without_fdatasync(monkeypatch)
     assert not hasattr(_os, "fdatasync")
 
 
+def test_uninstall_does_not_put_back_an_fdatasync_that_an_earlier_install_saved(monkeypatch):
+    os_module: Any = _os
+    monkeypatch.setattr(posix_fallback, "_ORIG_OS_FDATASYNC", None)  # the test gives back the real value
+    monkeypatch.setattr(os_module, "fdatasync", lambda fd: None, raising=False)
+    install_posix_fallback()
+    uninstall_posix_fallback()
+    monkeypatch.delattr(os_module, "fdatasync", raising=False)
+    install_posix_fallback()
+    uninstall_posix_fallback()
+    assert not hasattr(os_module, "fdatasync")
+
+
 def test_the_inode_scope_skips_a_file_that_is_not_a_path(monkeypatch, tmp_path):
     fd = _os.open(str(tmp_path / "n.bin"), _os.O_WRONLY | _os.O_CREAT)  # opened before the install: not seeded
     calls = _record_scope_inode_calls(monkeypatch)
