@@ -5,18 +5,19 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
 import ast
-import fnmatch
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import Self
 
 from chakra.schema.protobuf.et_def_pb2 import COMP_NODE, Node
 
+from .exempt import exempt_matcher
 from .index_builder import TraceIndex
-from .rule_config import ERROR, PASSED, WARNING
+from .rule_config import ERROR, PASSED, WARNING, Rule
 from .rule_family import Hit, RuleFamily, register, rule
 from .sampling import add_sample, keep_sample, merge_sample_dict, merge_samples
 
@@ -155,14 +156,6 @@ def has_schema_ancestor(
     return found
 
 
-def exempt_matcher(patterns: Sequence[str]) -> Callable[[str], bool]:
-    """Return a test for names that match any shell-style pattern."""
-    if not patterns:
-        return lambda name: False
-    regex = re.compile("|".join(fnmatch.translate(p) for p in patterns))
-    return lambda name: regex.match(name) is not None
-
-
 @lru_cache(maxsize=65536)
 def schema_arity(op_schema: str) -> int | None:
     """Count op_schema arguments, keyword-only included; None if unparseable."""
@@ -240,12 +233,13 @@ class ReplayRules(RuleFamily):
     OPS005 = "OPS005"  # every CPU operator lacks op_schema
     OPS006 = "OPS006"  # no replayable CPU operators, synthetic trace
 
+    prefix = "OPS"
     order = 50
 
     @classmethod
-    def create(cls, disabled: Iterable[str], skip: Callable[[str], bool]) -> "ReplayRules":
-        """Build the family with the annotation matcher."""
-        return cls(disabled, skip)
+    def create(cls, disabled: Iterable[str], rules: Mapping[str, Rule]) -> Self:
+        """Build the family with the annotation matcher of OPS001."""
+        return cls(disabled, exempt_matcher(rules[cls.OPS001].exempt))
 
     def __init__(self, disabled: Iterable[str] = (), skip: Callable[[str], bool] = lambda name: False) -> None:
         """Start empty; `skip` names childless CPU annotations needing no schema."""
@@ -300,7 +294,7 @@ class ReplayRules(RuleFamily):
             self.idle += 1
             keep_sample(self.idle_ids, node_id)
 
-    def merge(self, later: "ReplayRules") -> None:  # type: ignore[override]
+    def merge(self, later: Self) -> None:
         """Fold in the counters of the next span of nodes."""
         self.comp_schema += later.comp_schema
         self.cpu_ids += later.cpu_ids

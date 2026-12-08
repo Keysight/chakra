@@ -6,6 +6,7 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 
 from collections import Counter
 from collections.abc import Iterable
+from typing import Self
 
 from chakra.schema.protobuf.et_def_pb2 import (
     DATA_OP_NODE,
@@ -44,6 +45,7 @@ BLOCK_DATA_OPS = frozenset((BlockOp.BLOCK_OP_READ, BlockOp.BLOCK_OP_WRITE))
 class StorageRules(RuleFamily):
     """Malformed storage nodes and storage-related data operation nodes."""
 
+    prefix = "STO"
     order = 45
 
     # Rule IDs; each names the `@rule` that declares it
@@ -77,7 +79,7 @@ class StorageRules(RuleFamily):
         self.counts[(rule_id, node.type)] += 1
         add_sample(self.ids, (rule_id, node.type), node.id)
 
-    def merge(self, later: "StorageRules") -> None:  # type: ignore[override]
+    def merge(self, later: Self) -> None:
         """Fold in the counters of the next span of nodes."""
         self.counts.update(later.counts)
         merge_sample_dict(self.ids, later.ids)

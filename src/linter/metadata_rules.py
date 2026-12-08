@@ -5,6 +5,7 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
 from collections.abc import Iterable
+from typing import Self
 
 from chakra.schema.protobuf.et_def_pb2 import Node, NodeType
 from chakra.src.host_trace.errors import HostTraceError
@@ -21,6 +22,7 @@ class MetadataRules(RuleFamily):
     """Unreadable files, empty traces, unknown node types, and capture metadata."""
 
     # Leads the report: the fatal rules MET009 and MET010 run before the others
+    prefix = "MET"
     order = 10
     gate = True
 
@@ -44,7 +46,7 @@ class MetadataRules(RuleFamily):
         super().__init__(disabled)
         self.type_ids: dict[int, list[int]] = {}  # sample node IDs per unknown type
 
-    def merge(self, later: "MetadataRules") -> None:  # type: ignore[override]
+    def merge(self, later: Self) -> None:
         """Fold in the counters of the next span of nodes."""
         merge_sample_dict(self.type_ids, later.type_ids)
 

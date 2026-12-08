@@ -6,17 +6,22 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 
 import re
 from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from chakra.schema.protobuf.et_def_pb2 import NodeType
 
 from .linter_config import UseCase, shipped_use_cases
+from .messages import Message
 from .rule_config import (  # noqa: F401  (names are re-exported)
+    INFO,
     NOT_SUITABLE,
+    PASSED,
     READY,
     REVIEW,
+    Rule,
 )
-from .rule_family import Hit
+from .rule_family import GradedHit, Hit
 
 # Impact value to rank; the worst impact across findings wins
 SEVERITY = {READY: 0, REVIEW: 1, NOT_SUITABLE: 2}
@@ -98,7 +103,7 @@ class Gap(Sampled):
             return f"UNKNOWN({node_type})"
 
     @classmethod
-    def from_hit(cls, hit: Hit, message: str) -> "Gap":
+    def from_hit(cls, hit: GradedHit, message: str) -> "Gap":
         """Turn a family hit and its rendered message into a gap."""
         return cls(message, hit.severity, hit.node_type, ids=hit.ids, rule=hit.rule)
 
@@ -110,7 +115,7 @@ class Gap(Sampled):
 class TraceResult:
     """Outcome of linting one trace."""
 
-    problems: list[str] = field(default_factory=list)
+    problems: list[Message] = field(default_factory=list)
     values: dict[str, object] = field(default_factory=dict)  # trace-wide placeholders
     total: int = 0
     elapsed: float = 0.0
@@ -150,3 +155,53 @@ class TraceResult:
             rules.append(self.fatal_rule)
         rules += [g.rule for g in self.gaps if self.impact_of(use_case, g) == impact]
         return list(dict.fromkeys(rules))
+
+
+# --- Grading -------------------------------------------------------------
+
+
+@dataclass
+class Graded:
+    """What the hits of one trace become: shown findings, notes and gaps."""
+
+    findings: list[Finding] = field(default_factory=list)
+    notes: list[Issue] = field(default_factory=list)
+    gaps: list[Gap] = field(default_factory=list)
+
+
+def assign_severity(hits: Sequence[Hit], rules: Mapping[str, Rule]) -> list[GradedHit]:
+    """Give each hit the severity of its rule in the effective settings."""
+    return [GradedHit.of(hit, rules[hit.rule].severity) for hit in hits]
+
+
+def finding_for(hit: GradedHit, message: Message) -> Finding:
+    """Turn a hit into a CLI finding; a node type prefixes the message."""
+    if hit.node_type is not None:
+        message = Message(f"{Gap.type_name(hit.node_type)}: {message}", message.total, message.noun)
+    return Finding(hit.severity, message, hit.rule, hit.ids)
+
+
+def grade(
+    hits: Sequence[GradedHit],
+    rules: Mapping[str, Rule],
+    use_cases: Mapping[str, UseCase],
+    say: Callable[[GradedHit], Message],
+) -> Graded:
+    """
+    Sort graded hits into findings, notes and gaps; `say` words each hit.
+
+    A use case may grade a rule above its global severity, so its hits
+    stay gaps even when the global severity is not one.
+    """
+    regraded = {rule_id for use_case in use_cases.values() for rule_id in use_case.severity}
+    graded = Graded()
+    for hit in hits:
+        message = say(hit)
+        if hit.severity != PASSED:
+            graded.findings.append(finding_for(hit, message))
+        if hit.severity in (INFO, PASSED):
+            # Info and pass lower no use case impact; they only inform
+            graded.notes.append(Issue(hit.rule, message, hit.ids))
+        if rules[hit.rule].is_gap() or (hit.severity != PASSED and hit.rule in regraded):
+            graded.gaps.append(Gap.from_hit(hit, message))
+    return graded

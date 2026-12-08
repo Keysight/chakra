@@ -11,11 +11,12 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
 from chakra.schema.protobuf.et_def_pb2 import GlobalMetadata, Node
 from chakra.src.third_party.utils.protolib import decodeMessage, openFileRd
 
+from .rule_config import Rule
 from .rule_family import RuleFamily
 
 if TYPE_CHECKING:
@@ -44,6 +45,50 @@ TRACKED_ATTRS = frozenset(("stream", "is_cpu_op", "op_schema", *INT_ATTRS))
 # How the node loop treats an attribute: nothing, or store its value
 ROLE_NONE, ROLE_INT, ROLE_STREAM, ROLE_CPU_OP, ROLE_SCHEMA = range(5)
 ROLES = {"stream": ROLE_STREAM, "is_cpu_op": ROLE_CPU_OP, "op_schema": ROLE_SCHEMA}
+
+
+# Fields that merge does not fold by type: the shard that opens the file owns
+# them, or merge handles them by hand (masks follow `attr_bits`)
+MERGE_SKIP = frozenset(
+    (
+        "path",
+        "file_name",
+        "file_size",
+        "expected_nodes",
+        "header",
+        "error",
+        "attr_bits",
+        "attr_mask",
+        "total",
+        "elapsed",
+    )
+)
+
+
+# Fields that map a key to a dictionary; merge folds the inner dictionaries
+NESTED = frozenset(("int_attrs",))
+
+
+def fold(mine: Any, theirs: Any, nested: bool) -> Any:
+    """Fold the later span's value of one index field into the earlier span's."""
+    if isinstance(mine, Counter):
+        mine.update(theirs)
+    elif isinstance(mine, dict) and nested:
+        for key, values in theirs.items():
+            mine.setdefault(key, {}).update(values)
+    elif isinstance(mine, dict):
+        mine.update(theirs)
+    elif isinstance(mine, set):
+        mine |= theirs
+    elif isinstance(mine, list):
+        mine += theirs
+    elif isinstance(mine, bool):  # before int: a bool is an int
+        return mine or theirs
+    elif isinstance(mine, int):
+        return mine + theirs
+    else:
+        raise TypeError(f"cannot fold index field of type {type(mine).__name__}; add it to MERGE_SKIP")
+    return mine
 
 
 class ShardConflict(Exception):
@@ -114,24 +159,11 @@ class TraceIndex:
                         new |= 1 << bits[name]
                 renumbered[old] = new
             later.attr_mask = {n: renumbered[m] for n, m in later.attr_mask.items()}
-        self.node_type.update(later.node_type)
-        self.duration.update(later.duration)
-        self.name.update(later.name)
-        self.ctrl_deps.update(later.ctrl_deps)
-        self.data_deps.update(later.data_deps)
         self.attr_mask.update(later.attr_mask)
-        self.stream.update(later.stream)
-        self.cpu_op.update(later.cpu_op)
-        self.op_schema.update(later.op_schema)
-        for name, values in later.int_attrs.items():
-            self.int_attrs.setdefault(name, {}).update(values)
-        self.bad_attr |= later.bad_attr
-        self.no_tensor_io |= later.no_tensor_io
-        self.type_counts.update(later.type_counts)
-        self.duplicate_ids += later.duplicate_ids
-        self.forward_ctrl |= later.forward_ctrl
-        self.forward_data |= later.forward_data
-        self.pytorch_nodes += later.pytorch_nodes
+        for item in fields(self):
+            if item.name not in MERGE_SKIP:
+                mine, theirs = getattr(self, item.name), getattr(later, item.name)
+                setattr(self, item.name, fold(mine, theirs, item.name in NESTED))
 
     def has_attr(self, node_id: int, name: str) -> bool:
         """Tell whether the node carries the named attribute."""
@@ -232,18 +264,17 @@ class IndexBuilder:
     def build(
         self,
         jobs: int = 1,
-        disabled: frozenset[str] = frozenset(),
-        patterns: Sequence[str] = (),
+        rules: Mapping[str, Rule] | None = None,
     ) -> TraceIndex:
         """
         Decode every node once; a read failure leaves `error` on the index.
 
         `jobs` above 1 reads large traces with that many processes; each one
-        builds fresh families from `disabled` and the exempt `patterns`.
+        builds fresh families from the `rules` settings.
         Any trouble in the parallel read falls back to one process.
         """
         try:
-            if not (jobs > 1 and self.decode_parallel(jobs, disabled, patterns)):
+            if not (jobs > 1 and self.decode_parallel(jobs, rules or {})):
                 self.decode()
         except SystemExit:  # the protobuf helper exits when a file will not open
             self.index.error = OSError(f"cannot open {self.index.path}")
@@ -261,7 +292,7 @@ class IndexBuilder:
         if metadata.version:
             index.header["version"] = metadata.version
 
-    def decode_parallel(self, jobs: int, disabled: frozenset[str], patterns: Sequence[str]) -> bool:
+    def decode_parallel(self, jobs: int, rules: Mapping[str, Rule]) -> bool:
         """
         Read the nodes with worker processes; return False to read in one.
 
@@ -282,7 +313,7 @@ class IndexBuilder:
             index.expected_nodes = expected
         start = time.perf_counter()
         try:
-            results = scan_shards(index.path, shards, jobs, disabled, patterns, self.attr_kinds)
+            results = scan_shards(index.path, shards, jobs, rules, self.attr_kinds)
             merged = self.merge_shards(results, expected)
         except Exception as exc:  # noqa: BLE001 - the one-pass reader reports real defects
             LOG.debug("parallel read of %s failed (%s); reading in one process", index.path, exc)

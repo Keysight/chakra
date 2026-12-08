@@ -6,14 +6,15 @@ import pytest
 from chakra.src.linter import grading, linter, messages, rule_config
 from chakra.src.linter.catalog import shipped_rules
 from chakra.src.linter.linter_config import shipped_use_cases
-from chakra.src.linter.rule_family import Hit
+from chakra.src.linter.rule_family import GradedHit, Hit
 
 
 def gap(rule: str) -> grading.Gap:
     """Build the gap of a bare hit."""
-    hit = Hit(rule, [1], {"count": 1, "total": 1, "family": "f"})
-    hit = replace(hit, severity=shipped_rules()[rule].severity)
-    return grading.Gap.from_hit(hit, messages.render(messages.default_messages(), rule, **hit.values))
+    hit = GradedHit.of(Hit(rule, [1], {"count": 1, "total": 1, "family": "f"}), shipped_rules()[rule].severity)
+    return grading.Gap.from_hit(
+        hit, messages.render(messages.default_messages(), rule, facts={"schema": 0}, **hit.values)
+    )
 
 
 def impacts(rule: str) -> dict[str, str]:
@@ -95,3 +96,15 @@ def test_suffix_labels_samples_and_skips_a_count_the_message_states() -> None:
     assert text(Message("read 1,234 nodes", 1234), []) == "read 1,234 nodes"
     assert text(Message("1.1 nodes", 1), [4]) == "1.1 nodes (1 node; sample 4)"
     assert text(Message("defect"), [4, 5]) == "defect (samples 4, 5)"
+
+
+def test_grade_sorts_hits_without_a_trace() -> None:
+    rules = shipped_rules()
+    hits = [
+        GradedHit.of(Hit(rule, [1], {"count": 1, "total": 1, "family": "f"}), "info") for rule in ("OPS002", "TIM004")
+    ]
+    say = lambda hit: messages.render(messages.default_messages(), hit.rule, facts={"schema": 0}, **hit.values)  # noqa: E731
+    graded = grading.grade(hits, rules, shipped_use_cases(), say)
+    assert [f.rule for f in graded.findings] == ["OPS002", "TIM004"]
+    assert [n.rule for n in graded.notes] == ["OPS002", "TIM004"]
+    assert [g.rule for g in graded.gaps] == ["TIM004"]  # analysis grades TIM004 as error

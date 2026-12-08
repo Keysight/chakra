@@ -4,7 +4,7 @@ import ast
 from pathlib import Path
 
 import pytest
-from chakra.src.linter import catalog, linter, messages, reports, rule_config, rule_family
+from chakra.src.linter import catalog, cli, grading, linter, messages, reports, rule_config, rule_family
 
 ROOT = Path(__file__).resolve().parents[2] / "src" / "linter"
 
@@ -29,7 +29,7 @@ def test_rule_catalog_matches_code(shipped_rules) -> None:
 
 def test_list_rules_shows_state(shipped_rules, capsys) -> None:
     argv = ["--list-rules", "--set", "DAG005.enabled=false"]
-    assert linter.main(argv) == 0
+    assert cli.main(argv) == 0
     lines = capsys.readouterr().out.splitlines()
     rows = [ln for ln in lines if ln.startswith("  ")]
     assert len(rows) == len(shipped_rules)
@@ -40,7 +40,7 @@ def test_list_rules_shows_state(shipped_rules, capsys) -> None:
 
 
 def test_list_rules_groups_rules_by_family(capsys) -> None:
-    assert linter.main(["--list-rules"]) == 0
+    assert cli.main(["--list-rules"]) == 0
     blocks = capsys.readouterr().out.split("\n\n")
     heads = [b.splitlines()[0] for b in blocks[:-1]]
     assert heads[0].startswith("Metadata:") and heads[1].startswith("Dag:")
@@ -51,7 +51,7 @@ def test_list_rules_groups_rules_by_family(capsys) -> None:
 
 def test_list_rules_shows_effective_settings_and_marks_overrides(capsys) -> None:
     argv = ["--list-rules", "--set", "STO007.severity=info", "--set", "DAG005.enabled=false"]
-    assert linter.main(argv) == 0
+    assert cli.main(argv) == 0
     lines = {ln.split()[0]: ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("  ")}
     assert lines["STO007"].split()[2] == "info" and lines["STO007"].endswith("(set: severity)")
     assert lines["DAG005"].split()[3] == "disabled" and lines["DAG005"].endswith("(set: enabled)")
@@ -59,7 +59,7 @@ def test_list_rules_shows_effective_settings_and_marks_overrides(capsys) -> None
 
 
 def test_list_use_cases_shows_each_case(capsys) -> None:
-    assert linter.main(["--list-use-cases"]) == 0
+    assert cli.main(["--list-use-cases"]) == 0
     out = capsys.readouterr().out
     assert "SUI001  Replay" in out
     assert "Suitable (" in out and "Review (" in out
@@ -68,27 +68,27 @@ def test_list_use_cases_shows_each_case(capsys) -> None:
 
 def test_paths_required_without_list_rules() -> None:
     with pytest.raises(SystemExit) as exc:
-        linter.main([])
+        cli.main([])
     assert exc.value.code == 2
 
 
 def test_report_links_every_rule_to_a_description(shipped_rules) -> None:
     """Rule IDs in both report formats link to a heading in the Rules list."""
     trace = ROOT / "missing.et"
-    result = linter.TraceResult()
+    result = grading.TraceResult()
     result.problems = ["cannot decode"]
     result.fatal_rule = "MET009"
     for as_html in (False, True):
-        text = reports.render_report([(trace, result)], shipped_rules, as_html=as_html)
+        text = reports.markdown.render_report([(trace, result)], shipped_rules, as_html=as_html)
         assert "#### MET009" in text
         assert "#### SUI001" in text
         assert "(#MET009)" in text or 'href="#MET009"' in text
 
 
 def test_set_accepts_name_and_prefix(shipped_rules) -> None:
-    by_name = linter.disabled_rules(rule_config.apply_overrides(shipped_rules, ["dag-cycle.enabled=false"]))
+    by_name = rule_config.disabled_rules(rule_config.apply_overrides(shipped_rules, ["dag-cycle.enabled=false"]))
     assert by_name == {"DAG005"}
-    by_prefix = linter.disabled_rules(rule_config.apply_overrides(shipped_rules, ["DAG.enabled=false"]))
+    by_prefix = rule_config.disabled_rules(rule_config.apply_overrides(shipped_rules, ["DAG.enabled=false"]))
     assert by_prefix == {f"DAG00{i}" for i in range(1, 6)}
 
 
@@ -97,16 +97,18 @@ def test_rule_ids_and_names_are_unique(shipped_rules) -> None:
     assert len(names) == len(set(names))
 
 
+@pytest.mark.allow_unfilled
 def test_any_schema_placeholder_renders_in_any_message() -> None:
     """Placeholders a check omits take trace-wide values, else `n/a`."""
     template = " ".join(f"{{{name}}}" for name in sorted(rule_config.master_placeholders()))
-    text = messages.render({"DAG001": template}, "DAG001", count=2)
+    text = messages.render({"DAG001": template}, "DAG001", facts={}, count=2)
     assert "n/a" in text and "{" not in text
 
 
+@pytest.mark.allow_unfilled
 def test_unknown_placeholder_is_a_config_error() -> None:
-    with pytest.raises(linter.RuleConfigError, match=r"rule DAG001.*\{bogus\}"):
-        messages.render({"DAG001": "bad {bogus}"}, "DAG001", count=2)
+    with pytest.raises(rule_config.RuleConfigError, match=r"rule DAG001.*\{bogus\}"):
+        messages.render({"DAG001": "bad {bogus}"}, "DAG001", facts={}, count=2)
 
 
 def test_every_rule_has_an_owner(shipped_rules) -> None:
@@ -154,8 +156,9 @@ def test_policy_code_hardcodes_no_rule_id() -> None:
     import re
 
     literal = re.compile(r"""["'](?:MET|DAG|KIN|COM|STO|OPS|ATT)\d{3}["']""")
-    for name in ("linter.py", "reports.py", "rule_config.py", "messages.py"):
-        assert not literal.search((ROOT / name).read_text()), name
+    drivers = [ROOT / name for name in ("linter.py", "cli.py", "rule_config.py", "messages.py")]
+    for path in [*drivers, *(ROOT / "reports").glob("*.py")]:
+        assert not literal.search(path.read_text()), path.name
 
 
 def test_noun_is_declared_by_the_rule(shipped_rules) -> None:

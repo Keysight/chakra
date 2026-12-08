@@ -6,6 +6,7 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 
 from collections import Counter
 from collections.abc import Iterable
+from typing import Self
 
 from chakra.schema.protobuf.et_def_pb2 import (
     COMM_COLL_NODE,
@@ -40,7 +41,8 @@ CHECKED_TYPES = {
 class TimingRules(RuleFamily):
     """Zero durations and missing start times of captured traces."""
 
-    order = 85
+    prefix = "TIM"
+    order = 35
 
     # Rule IDs; each names the `@rule` that declares it
     TIM001 = "TIM001"  # no node has a duration
@@ -59,7 +61,7 @@ class TimingRules(RuleFamily):
         self.no_start = 0  # nodes whose start_time_micros is missing or 0
         self.no_start_ids: list[int] = []
 
-    def merge(self, later: "TimingRules") -> None:  # type: ignore[override]
+    def merge(self, later: Self) -> None:
         """Fold in the counters of the next span of nodes."""
         self.counted += later.counted
         self.zero += later.zero

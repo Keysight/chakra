@@ -4,19 +4,20 @@ Rule message rendering: templates, placeholders and trace-wide values.
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
-from contextvars import ContextVar
+import string
+from collections.abc import Mapping
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 
 from .catalog import shipped_rules
 from .index_builder import DEFAULT_STREAM
-from .rule_config import Rule, RuleConfigError, master_placeholders
+from .rule_config import LOG, Rule, RuleConfigError, master_placeholders
 
 # Message template per rule ID
 Messages = dict[str, str]
 
 
-def rule_messages(rules: dict[str, Rule]) -> Messages:
+def rule_messages(rules: Mapping[str, Rule]) -> Messages:
     """Return the template per rule."""
     return {rule_id: rule.message for rule_id, rule in rules.items()}
 
@@ -44,18 +45,8 @@ class Message(str):
         return message
 
 
-# Trace-wide placeholder values of the trace being scanned; set per scan
-TRACE_VALUES: ContextVar[dict[str, object] | None] = ContextVar("TRACE_VALUES", default=None)
-
 # Stand-in for a placeholder that a finding cannot fill
 NOT_AVAILABLE = "n/a"
-
-
-def remember(**values: object) -> None:
-    """Record trace-wide values that any message may use as placeholders."""
-    trace_values = TRACE_VALUES.get()
-    if trace_values is not None:
-        trace_values.update({k: v for k, v in values.items() if v is not None})
 
 
 def placeholder_text(value: object) -> str:
@@ -65,17 +56,29 @@ def placeholder_text(value: object) -> str:
     return str(value)
 
 
-def render(messages: Messages, rule_id: str, *, noun: tuple[str, str] = ("node", "nodes"), **values: object) -> Message:
+def render(
+    messages: Messages,
+    rule_id: str,
+    *,
+    facts: Mapping[str, object],
+    noun: tuple[str, str] = ("node", "nodes"),
+    **values: object,
+) -> Message:
     """
     Fill a rule's message template; keep the count and its `noun` for the CLI suffix.
 
     Every placeholder of the schema list is available to every message:
-    the finding's own values win, then trace-wide values (version, stream,
-    start, finish, total, schema), then `n/a`.
+    the finding's own values win, then the trace-wide `facts` (start, finish,
+    total, schema), then the version and stream, then `n/a`. A template field
+    that none of them fills is logged, because the check should have given it.
     """
     merged = {name: NOT_AVAILABLE for name in master_placeholders()}
     merged |= {"version": chakra_version(), "stream": DEFAULT_STREAM}
-    merged |= (TRACE_VALUES.get() or {}) | values
+    merged |= {**facts, **values}
+    used = {name for _, name, _, _ in string.Formatter().parse(messages[rule_id]) if name}
+    unfilled = sorted(used - {"version", "stream"} - facts.keys() - values.keys())
+    if unfilled:
+        LOG.warning("rule %s message has no value for %s", rule_id, ", ".join(unfilled))
     text = {key: placeholder_text(value) for key, value in merged.items()}
     count = values.get("count")
     try:

@@ -3,7 +3,7 @@
 import logging
 
 import pytest
-from chakra.src.linter import grading, linter
+from chakra.src.linter import cli, grading, linter
 from chakra.src.linter.catalog import shipped_rules
 from chakra.src.linter.linter_config import load_rule_settings
 from chakra.src.linter.rule_config import RuleConfigError, apply_overrides
@@ -93,11 +93,11 @@ def test_missing_config_file_is_a_config_error(tmp_path) -> None:
 def test_config_file_settings_apply_and_command_line_wins(tmp_path, capsys) -> None:
     path = tmp_path / "linter.toml"
     path.write_text('[rules.STO007]\nseverity = "info"\n[rules.DAG005]\nenabled = false\n[replay]\n' + HEAD)
-    assert linter.main(["--list-rules", "--config", str(path)]) == 0
+    assert cli.main(["--list-rules", "--config", str(path)]) == 0
     lines = {ln.split()[0]: ln.split() for ln in capsys.readouterr().out.splitlines() if ln.startswith("  ")}
     assert lines["STO007"][2] == "info" and lines["DAG005"][3] == "disabled"
     argv = ["--list-rules", "--config", str(path), "--set", "STO007.severity=error"]
-    assert linter.main(argv) == 0
+    assert cli.main(argv) == 0
     line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("  STO007"))
     assert line.split()[2] == "error"
 
@@ -105,7 +105,7 @@ def test_config_file_settings_apply_and_command_line_wins(tmp_path, capsys) -> N
 def test_a_required_rule_stays_enabled_in_the_config_file(tmp_path, capsys) -> None:
     path = tmp_path / "linter.toml"
     path.write_text("[rules.MET009]\nenabled = false\n[replay]\n" + HEAD)
-    assert linter.main(["--list-rules", "--config", str(path)]) == 0
+    assert cli.main(["--list-rules", "--config", str(path)]) == 0
     captured = capsys.readouterr()
     assert "required" in captured.err
     line = next(ln for ln in captured.out.splitlines() if ln.startswith("  MET009"))
@@ -114,7 +114,7 @@ def test_a_required_rule_stays_enabled_in_the_config_file(tmp_path, capsys) -> N
 
 def test_unsupported_setting_does_not_stop_a_run(capsys) -> None:
     argv = ["--list-rules", "--set", "STO007.severity=loud", "--set", "DAG005.enabled=false"]
-    assert linter.main(argv) == 0
+    assert cli.main(argv) == 0
     captured = capsys.readouterr()
     assert "WARNING: ignored setting 'STO007.severity=loud'" in captured.err
     line = next(ln for ln in captured.out.splitlines() if ln.startswith("  DAG005"))
@@ -123,16 +123,16 @@ def test_unsupported_setting_does_not_stop_a_run(capsys) -> None:
 
 def test_log_level_controls_what_is_shown(capsys) -> None:
     quiet = ["--list-rules", "--set", "STO007.severity=loud", "--log-level", "error"]
-    assert linter.main(quiet) == 0
+    assert cli.main(quiet) == 0
     assert capsys.readouterr().err == ""
     verbose = ["--list-rules", "--set", "STO007.severity=info", "--log-level", "INFO"]
-    assert linter.main(verbose) == 0
+    assert cli.main(verbose) == 0
     assert "INFO: applied setting 'STO007.severity=info'" in capsys.readouterr().err
 
 
 def test_unknown_log_level_is_a_usage_error(capsys) -> None:
     with pytest.raises(SystemExit) as exc:
-        linter.main(["--list-rules", "--log-level", "chatty"])
+        cli.main(["--list-rules", "--log-level", "chatty"])
     assert exc.value.code == 2
 
 

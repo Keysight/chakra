@@ -7,7 +7,7 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 import mmap
 import multiprocessing
 import os
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +16,7 @@ from chakra.schema.protobuf.et_def_pb2 import Node
 
 from . import catalog  # noqa: F401  (registers the families in a fresh worker)
 from .index_builder import IndexBuilder, TraceIndex
-from .replay_rules import exempt_matcher
+from .rule_config import Rule
 from .rule_family import RuleFamily, build_families
 
 # Smaller traces decode faster in one process than they start workers
@@ -137,12 +137,11 @@ def decode_nodes(chunk: bytes) -> Iterator[Node]:
 def scan_shard(
     path: Path,
     shard: Shard,
-    disabled: frozenset[str],
-    patterns: Sequence[str],
+    rules: Mapping[str, Rule],
     attr_kinds: Mapping[str, str],
 ) -> ShardResult:
     """Run the single-pass builder over one shard with fresh families."""
-    families = build_families(disabled, exempt_matcher(patterns))
+    families = build_families(rules)
     builder = IndexBuilder(path, None, attr_kinds, families)
     with open(path, "rb") as handle:
         handle.seek(shard.start)
@@ -156,15 +155,13 @@ def scan_shards(
     path: Path,
     shards: Sequence[Shard],
     jobs: int,
-    disabled: frozenset[str],
-    patterns: Iterable[str],
+    rules: Mapping[str, Rule],
     attr_kinds: Mapping[str, str],
 ) -> Iterator[ShardResult]:
     """Yield the result of each shard in file order while workers read ahead."""
     methods = multiprocessing.get_all_start_methods()
     context = multiprocessing.get_context("fork" if "fork" in methods else "spawn")
-    patterns = tuple(patterns)
     with ProcessPoolExecutor(max_workers=jobs, mp_context=context) as pool:
-        futures = [pool.submit(scan_shard, path, s, disabled, patterns, attr_kinds) for s in shards]
+        futures = [pool.submit(scan_shard, path, s, rules, attr_kinds) for s in shards]
         for future in futures:
             yield future.result()

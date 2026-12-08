@@ -6,6 +6,7 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 
 from collections import Counter
 from collections.abc import Iterable
+from typing import Self
 
 from chakra.schema.protobuf.et_def_pb2 import METADATA_NODE, Node
 
@@ -19,7 +20,8 @@ from .sampling import keep_sample, merge_samples, tally
 class KinetoRules(RuleFamily):
     """Device links of captured traces: streams and host parents."""
 
-    order = 80
+    prefix = "KIN"
+    order = 30
 
     # Rule IDs; each names the `@rule` that declares it
     KIN001 = "KIN001"  # no stream attribute on any node
@@ -33,7 +35,7 @@ class KinetoRules(RuleFamily):
         self.no_stream_ids: list[int] = []
         self.device_parents: dict[int, tuple[int, ...]] = {}  # off the default stream
 
-    def merge(self, later: "KinetoRules") -> None:  # type: ignore[override]
+    def merge(self, later: Self) -> None:
         """Fold in the counters of the next span of nodes."""
         self.streams.update(later.streams)
         merge_samples(self.no_stream_ids, later.no_stream_ids)

@@ -17,7 +17,7 @@ def node(node_id: int, ctrl: tuple[int, ...] = (), data: tuple[int, ...] = ()) -
 
 def dag(tmp_path: Path, nodes: list[Node]) -> dict[str, int | None]:
     """Return each reported DAG rule with its count."""
-    result = linter.scan_trace(write_trace(tmp_path / "t.et", nodes))
+    result = linter.lint_trace(write_trace(tmp_path / "t.et", nodes))
     return {g.rule: g.message.total for g in result.gaps if g.rule.startswith("DAG")}
 
 
@@ -76,7 +76,7 @@ def probe_rule(rule_id: str, **overrides: str) -> object:
 
 def family(*ids: str) -> type:
     """Build a family class whose checks carry the given rule IDs."""
-    body = {f"check_{i}": probe_rule(i) for i in ids}
+    body = {f"check_{i}": probe_rule(i) for i in ids} | {"prefix": ids[0][:-3] if ids else ""}
     return type("Probe", (rule_family.RuleFamily,), body)
 
 
@@ -103,11 +103,11 @@ def test_registry_rejects_reused_rule_ids() -> None:
 )
 def test_family_rules_must_meet_the_catalog_conventions(bad) -> None:
     with pytest.raises(TypeError):
-        type("Probe", (rule_family.RuleFamily,), {"check": probe_rule("ZZZ999", **bad)})
+        type("Probe", (rule_family.RuleFamily,), {"prefix": "ZZZ", "check": probe_rule("ZZZ999", **bad)})
 
 
 def test_registry_rejects_reused_rule_names() -> None:
-    reuse = type("Probe", (rule_family.RuleFamily,), {"check": probe_rule("ZZZ999", name="dag-cycle")})
+    reuse = type("Probe", (rule_family.RuleFamily,), {"prefix": "ZZZ", "check": probe_rule("ZZZ999", name="dag-cycle")})
     with pytest.raises(TypeError, match="names"):
         rule_family.register(reuse)
 
@@ -133,5 +133,16 @@ def test_scan_reads_the_file_once(tmp_path, monkeypatch) -> None:
     opened: list[str] = []
     real = index_builder.openFileRd
     monkeypatch.setattr(index_builder, "openFileRd", lambda p: opened.append(p) or real(p))
-    linter.scan_trace(write_trace(tmp_path / "t.et", [node(1), node(2, (1,))]))
+    linter.lint_trace(write_trace(tmp_path / "t.et", [node(1), node(2, (1,))]))
     assert len(opened) == 1
+
+
+def test_family_rules_must_carry_the_family_prefix() -> None:
+    with pytest.raises(TypeError, match="lacks prefix"):
+        type("Probe", (rule_family.RuleFamily,), {"prefix": "ZZZ", "check": probe_rule("YYY001")})
+
+
+def test_registry_rejects_a_reused_prefix() -> None:
+    reuse = type("Probe", (rule_family.RuleFamily,), {"prefix": "DAG", "check": probe_rule("DAG777")})
+    with pytest.raises(TypeError, match="prefix"):
+        rule_family.register(reuse)

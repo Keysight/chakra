@@ -6,6 +6,7 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 
 from collections import Counter
 from collections.abc import Iterable
+from typing import Self
 
 from chakra.schema.protobuf.et_def_pb2 import (
     COMM_COLL_NODE,
@@ -27,6 +28,7 @@ from .sampling import add_sample, keep_sample, merge_sample_dict, merge_samples
 class CommRules(RuleFamily):
     """Missing communication attributes, zero sizes, absent device-side data."""
 
+    prefix = "COM"
     order = 40
 
     # Rule IDs; each names the `@rule` that declares it
@@ -107,7 +109,7 @@ class CommRules(RuleFamily):
         for name in missing:
             add_sample(self.ids, (node_type, name), node_id)
 
-    def merge(self, later: "CommRules") -> None:  # type: ignore[override]
+    def merge(self, later: Self) -> None:
         """Fold in the counters of the next span of nodes."""
         for node_type, counts in later.missing.items():
             self.missing[node_type].update(counts)

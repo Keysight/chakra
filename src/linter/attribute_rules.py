@@ -6,6 +6,7 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 
 from collections import Counter
 from collections.abc import Iterable
+from typing import Self
 
 from chakra.schema.protobuf.et_def_pb2 import Node
 
@@ -19,6 +20,7 @@ from .sampling import add_sample, keep_sample, merge_sample_dict, merge_samples
 class AttributeRules(RuleFamily):
     """Missing, mistyped, and invalid converter attributes."""
 
+    prefix = "ATT"
     order = 70
 
     # Rule IDs; each names the `@rule` that declares it
@@ -85,7 +87,7 @@ class AttributeRules(RuleFamily):
             hits.append(self.ATT005)
         return hits
 
-    def merge(self, later: "AttributeRules") -> None:  # type: ignore[override]
+    def merge(self, later: Self) -> None:
         """Fold in the counters of the next span of nodes."""
         self.missing.update(later.missing)
         merge_sample_dict(self.missing_ids, later.missing_ids)

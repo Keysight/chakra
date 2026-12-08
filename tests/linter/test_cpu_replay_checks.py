@@ -2,19 +2,20 @@
 
 from pathlib import Path
 
-from chakra.src.linter import linter, replay_rules
+from chakra.src.linter import cli, exempt, replay_rules
+from chakra.src.linter.catalog import shipped_rules
 
 
 def test_exempt_matcher_uses_shell_patterns() -> None:
-    skip = replay_rules.exempt_matcher(["nccl:*", "record_param_comms"])
+    skip = exempt.exempt_matcher(["nccl:*", "record_param_comms"])
     assert skip("nccl:all_reduce")
     assert skip("record_param_comms")
     assert not skip("aten::add")
-    assert not replay_rules.exempt_matcher([])("anything")
+    assert not exempt.exempt_matcher([])("anything")
 
 
 def test_shipped_exempt_list_covers_wrappers() -> None:
-    skip = replay_rules.exempt_matcher(linter.default_exempt())
+    skip = exempt.exempt_matcher(shipped_rules()["OPS001"].exempt)
     names = ("TorchDynamo Cache Lookup", "MmBackward0", "triton_poi_fused_0")
     for name in (*names, "detach", "_Linear", "GeLUFunction", "ProfilerStep#3"):
         assert skip(name), name
@@ -67,7 +68,15 @@ def test_collect_traces_recurses_only_on_request(tmp_path: Path) -> None:
     (tmp_path / "sub" / "deep").mkdir(parents=True)
     (tmp_path / "sub" / "deep" / "b.et").touch()
     (tmp_path / "sub" / "note.txt").touch()
-    flat = linter.collect_traces([tmp_path])
-    deep = linter.collect_traces([tmp_path], recursive=True)
+    flat = cli.collect_traces([tmp_path])
+    deep = cli.collect_traces([tmp_path], recursive=True)
     assert [p.name for p in flat] == ["a.et"]
     assert sorted(p.name for p in deep) == ["a.et", "b.et"]
+
+
+def test_replay_family_takes_its_exempt_names_from_the_rules() -> None:
+    from chakra.src.linter.rule_config import apply_overrides
+
+    rules = apply_overrides(shipped_rules(), ["OPS001.exempt=mine*"])
+    family = replay_rules.ReplayRules.create((), rules)
+    assert family.skip("mine_op") and not family.skip("ProfilerStep#3")

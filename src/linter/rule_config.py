@@ -68,6 +68,11 @@ class Rule:
         return self.severity not in (INFO, PASSED)
 
 
+def disabled_rules(rules: Mapping[str, Rule]) -> frozenset[str]:
+    """Return the IDs of rules whose effective setting is disabled."""
+    return frozenset(r.id for r in rules.values() if not r.enabled)
+
+
 def master_placeholders() -> frozenset[str]:
     """Return the placeholder names that messages may use."""
     return frozenset(PLACEHOLDERS)

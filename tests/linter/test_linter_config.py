@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from chakra.src.linter import linter
+from chakra.src.linter import cli, linter
 from chakra.src.linter.catalog import shipped_rules
 from chakra.src.linter.linter_config import LINTER_FILE, UseCase, load_use_cases, shipped_use_cases
 from chakra.src.linter.rule_config import RuleConfigError
@@ -128,12 +128,12 @@ def test_a_custom_file_changes_the_verdict(tmp_path) -> None:
 def test_the_cli_reads_a_use_case_file(tmp_path, capsys) -> None:
     trace = write_trace(tmp_path / "t.et", [node(i) for i in (1, 2, 3)])
     quiet = write(tmp_path, f"[replay]\n{HEAD}")
-    linter.main([str(trace), "--config", str(quiet), "--cli-color", "never"])
+    cli.main([str(trace), "--config", str(quiet), "--cli-color", "never"])
     out = capsys.readouterr().out
     assert "SUI001" in out and "SUI002" not in out
 
 
 def test_the_cli_rejects_a_bad_use_case_file(tmp_path, capsys) -> None:
     trace = write_trace(tmp_path / "t.et", [node(1)])
-    assert linter.main([str(trace), "--config", str(write(tmp_path, "[r\n"))]) == 2
+    assert cli.main([str(trace), "--config", str(write(tmp_path, "[r\n"))]) == 2
     assert "malformed" in capsys.readouterr().err

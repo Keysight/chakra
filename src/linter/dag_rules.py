@@ -6,6 +6,7 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 
 from collections.abc import Iterable, Mapping
 from itertools import chain
+from typing import Self
 
 from chakra.schema.protobuf.et_def_pb2 import Node
 
@@ -19,6 +20,7 @@ from .sampling import keep_sample, merge_samples, tally
 class DagRules(RuleFamily):
     """Duplicate IDs, dangling, self and repeated dependencies, cycles."""
 
+    prefix = "DAG"
     order = 20
 
     # Rule IDs; each names the `@rule` that declares it
@@ -59,7 +61,7 @@ class DagRules(RuleFamily):
         self.dup_edges = 0
         self.dup_edge_ids: list[int] = []
 
-    def merge(self, later: "DagRules") -> None:  # type: ignore[override]
+    def merge(self, later: Self) -> None:
         """Fold in the counters of the next span of nodes."""
         self.self_refs += later.self_refs
         merge_samples(self.self_ids, later.self_ids)

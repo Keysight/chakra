@@ -6,7 +6,9 @@ from pathlib import Path
 import pytest
 from chakra.schema.protobuf.et_def_pb2 import COMM_COLL_NODE, COMP_NODE, METADATA_NODE, Node
 from chakra.src.linter import linter
+from chakra.src.linter.catalog import shipped_rules
 from chakra.src.linter.index_builder import TraceIndex
+from chakra.src.linter.rule_config import apply_overrides
 from chakra.src.linter.timing_rules import CHECKED_TYPES, TimingRules
 from families import node, write_trace
 
@@ -17,9 +19,10 @@ def write_timing_trace(path: Path, durations: list[tuple[int, int]], captured: b
     return write_trace(path, nodes, None if captured else [])
 
 
-def timing_gaps(tmp_path: Path, durations, captured: bool = True, disabled=frozenset()) -> set[tuple]:
+def timing_gaps(tmp_path: Path, durations, captured: bool = True, disabled: tuple[str, ...] = ()) -> set[tuple]:
     """Return timing gaps as {(rule, node type)}."""
-    result = linter.scan_trace(write_timing_trace(tmp_path / "t.et", durations, captured), disabled=disabled)
+    rules = apply_overrides(shipped_rules(), [f"{rule}.enabled=false" for rule in disabled])
+    result = linter.lint_trace(write_timing_trace(tmp_path / "t.et", durations, captured), rules)
     return {(g.rule, g.node_type) for g in result.gaps if g.rule in {"TIM001", "TIM002", "TIM003"}}
 
 
@@ -60,7 +63,7 @@ def test_synthetic_all_zero_is_unknown(tmp_path) -> None:
 
 def test_disabled_type_rule_still_suppresses_partial(tmp_path) -> None:
     durations = [(COMP_NODE, 0)] * 3 + [(COMM_COLL_NODE, 5)] * 7
-    assert timing_gaps(tmp_path, durations, disabled=frozenset({"TIM001"})) == set()
+    assert timing_gaps(tmp_path, durations, disabled=("TIM001",)) == set()
 
 
 def test_metadata_node_is_not_judged(tmp_path) -> None:
@@ -182,7 +185,7 @@ def start_gaps(tmp_path: Path, starts: list[int], captured: bool = True) -> list
     """Return the TIM004 gaps of nodes with the given start times."""
     nodes = [node(i, start=start) for i, start in enumerate(starts, 1)]
     path = write_trace(tmp_path / "s.et", nodes, None if captured else [])
-    return [g for g in linter.scan_trace(path).gaps if g.rule == "TIM004"]
+    return [g for g in linter.lint_trace(path).gaps if g.rule == "TIM004"]
 
 
 def test_zero_start_time_is_reported(tmp_path) -> None:

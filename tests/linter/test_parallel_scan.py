@@ -8,9 +8,9 @@ import pytest
 from chakra.schema.protobuf.et_def_pb2 import COMM_COLL_NODE, COMM_SEND_NODE, COMP_NODE, Node
 from chakra.src.linter import parallel
 from chakra.src.linter.attribute_rules import AttributeRules
+from chakra.src.linter.catalog import shipped_rules
 from chakra.src.linter.index_builder import IndexBuilder, TraceIndex
 from chakra.src.linter.linter import lint_trace
-from chakra.src.linter.replay_rules import exempt_matcher
 from chakra.src.linter.rule_family import build_families
 from families import node, write_trace
 
@@ -52,9 +52,9 @@ def random_nodes(count: int, seed: int = 7, repeat_ids: bool = False) -> list[No
 
 def read(path: Path, jobs: int) -> IndexBuilder:
     """Build the index of a trace with `jobs` processes; keep the builder."""
-    families = build_families(frozenset(), exempt_matcher([]))
+    families = build_families(shipped_rules())
     builder = IndexBuilder(path, None, AttributeRules.ATTR_KINDS, families)
-    builder.build(jobs, frozenset(), [])
+    builder.build(jobs, shipped_rules())
     assert builder.index.error is None
     return builder
 
@@ -124,3 +124,13 @@ def test_forward_dependency_flags(tmp_path: Path) -> None:
     ascending[0].ctrl_deps.append(3)
     index = read(write_trace(tmp_path / "b.et", ascending), 1).index
     assert index.forward_ctrl and not index.forward_data
+
+
+def test_index_merge_folds_every_field() -> None:
+    """A field of a type that `fold` cannot merge fails here, not in a scan."""
+    early, late = TraceIndex(), TraceIndex()
+    late.node_type[7], late.duplicate_ids, late.forward_ctrl, late.pytorch_nodes = 1, [7], True, 2
+    late.int_attrs["rf_id"] = {7: 3}
+    early.merge(late)
+    assert (early.node_type, early.duplicate_ids, early.forward_ctrl, early.pytorch_nodes) == ({7: 1}, [7], True, 2)
+    assert early.int_attrs == {"rf_id": {7: 3}}
