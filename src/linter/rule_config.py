@@ -35,7 +35,6 @@ PLACEHOLDERS = {
     "type": "Node type: schema name, or the number of a type that the installed schema does not define.",
     "version": "Version of the installed mlc-chakra package.",
     "field": "Dependency field that holds the cycle: ctrl_deps or data_deps.",
-    "device": "Where the nodes sit: only on the default stream, or also on device streams.",
     "stream": "Default stream ID (0) that all collectives use.",
     "family": "Operator or kernel family name, derived from the node name and truncated for display.",
     "schema": "Number of compute nodes that carry an op_schema.",

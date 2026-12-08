@@ -39,12 +39,12 @@ def test_each_case_is_its_own_rule_with_a_flat_impact() -> None:
     assert impacts("OPS005") == {"replay": "NOT SUITABLE"}
     assert impacts("OPS003") == {"replay": "NOT SUITABLE"}
     assert impacts("OPS006") == {"replay": "REVIEW"}
-    assert impacts("KIN003") == {"simulator": "REVIEW", "analysis": "REVIEW"}
-    assert impacts("KIN005") == {"simulator": "REVIEW", "analysis": "NOT SUITABLE"}
+    assert impacts("KIN002") == {"simulator": "REVIEW", "analysis": "REVIEW"}
+    assert impacts("KIN004") == {"simulator": "REVIEW", "analysis": "NOT SUITABLE"}
 
 
 def test_a_suitable_rule_at_warning_gives_review() -> None:
-    assert impacts("KIN007") == {"simulator": "REVIEW", "analysis": "REVIEW"}
+    assert impacts("KIN006") == {"simulator": "REVIEW", "analysis": "REVIEW"}
 
 
 def test_every_gap_rule_is_read_by_at_least_one_use_case() -> None:

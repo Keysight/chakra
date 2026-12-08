@@ -166,7 +166,7 @@ def load_rule_settings(path: Path) -> list[str]:
     """
     table = read_config(path).get(RULES_KEY, {})
     if not isinstance(table, dict) or not all(isinstance(t, dict) for t in table.values()):
-        raise RuleConfigError(f"{RULES_KEY}: expected one table per rule, such as [{RULES_KEY}.KIN010]")
+        raise RuleConfigError(f"{RULES_KEY}: expected one table per rule, such as [{RULES_KEY}.KIN009]")
     return [
         f"{selector}.{key}={setting_text(value)}" for selector, fields in table.items() for key, value in fields.items()
     ]

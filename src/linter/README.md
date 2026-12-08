@@ -299,7 +299,7 @@ severity = "info"
 enabled = false
 
 [analysis.severity]       # per use case; the rule keeps its global severity
-KIN010 = "error"
+KIN009 = "error"
 ```
 
 - `[<use_case>.severity]` maps a rule ID to `error`, `warning`, `info` or `pass` for that use case only. `info` and `pass` give `READY`.

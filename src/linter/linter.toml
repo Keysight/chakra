@@ -1,7 +1,7 @@
 # Linter configuration: global rule settings and the use cases of a trace.
 #
 # [rules.<selector>]: settings that apply to every use case, as --set does.
-#   The selector is a rule ID, name or prefix, such as KIN010, dag-cycle or DAG.
+#   The selector is a rule ID, name or prefix, such as KIN009, dag-cycle or DAG.
 #   Fields: enabled (true or false), severity, message, exempt (list of
 #   patterns). A required rule cannot be disabled or re-graded.
 #   A --set option on the command line wins over this table.
@@ -16,7 +16,7 @@
 #   severity = "info"
 #
 #   [analysis.severity]
-#   KIN010 = "error"
+#   KIN009 = "error"
 #
 # Use cases and how each one reads a rule finding.
 #
@@ -139,12 +139,11 @@ rules = [
     "MET002", # warning: meta-missing-schema
     "MET008", # warning: meta-unsupported-schema
     "KIN001", # error: kineto-no-stream
-    "KIN002", # error: kineto-no-duration
-    "KIN003", # warning: kineto-orphan
-    "KIN004", # warning: kineto-multi-parent
-    "KIN005", # error: kineto-orphan-untimed
-    "KIN006", # error: kineto-multi-parent-untimed
-    "KIN007", # warning: timing-absent
+    "KIN002", # warning: kineto-orphan
+    "KIN003", # warning: kineto-multi-parent
+    "KIN004", # error: kineto-orphan-untimed
+    "KIN005", # error: kineto-multi-parent-untimed
+    "KIN006", # warning: timing-absent
     "COM004", # warning: comm-missing-pg-name
     "STO006", # warning: sto-open-no-path
     "STO007", # warning: sto-zero-size
@@ -160,7 +159,7 @@ name = "Analysis"
 description = '''
 Suitability (analysis) for Analysis: studying the timing and structure of a captured run.
 Analysis predicts and executes nothing; it reads the measured timing and the graph structure of a run that already happened, to show where the time went.
-It requires nonzero durations, because it computes from the measured times. Absent timing (rule KIN007) gives REVIEW, because a reviewer decides whether the capture holds enough measured time.
+It requires nonzero durations, because it computes from the measured times. Absent timing (rule KIN006) gives REVIEW, because a reviewer decides whether the capture holds enough measured time.
 It also requires a device link, so that it can attribute time to kernels on the device.
 It also reads the capture metadata, the header block that describes the recording session (rules MET003-MET007): `pid` (process ID of the captured program) ties the capture to its source process; `time` (wall-clock date and time) places the capture in time; `start_ts` and `finish_ts` (capture window in microseconds on the profiler clock) give the capture duration, and `finish_ts` must not precede `start_ts`.
 Missing metadata lowers the analysis verdict to REVIEW.
@@ -178,10 +177,9 @@ rules = [
     "DAG004", # error: dag-duplicate-dep
     "DAG005", # error: dag-cycle
     "KIN001", # error: kineto-no-stream
-    "KIN002", # error: kineto-no-duration
-    "KIN005", # error: kineto-orphan-untimed
-    "KIN006", # error: kineto-multi-parent-untimed
-    "KIN007", # warning: timing-absent
+    "KIN004", # error: kineto-orphan-untimed
+    "KIN005", # error: kineto-multi-parent-untimed
+    "KIN006", # warning: timing-absent
 ]
 
 [analysis.review]
@@ -194,11 +192,11 @@ rules = [
     "MET006", # warning: meta-missing-finish-ts
     "MET007", # warning: meta-time-order
     "MET008", # warning: meta-unsupported-schema
-    "KIN003", # warning: kineto-orphan
-    "KIN004", # warning: kineto-multi-parent
-    "KIN008", # warning: timing-partial
-    "KIN009", # warning: synthetic-timing-unknown
-    "KIN010", # warning: start-time-missing
+    "KIN002", # warning: kineto-orphan
+    "KIN003", # warning: kineto-multi-parent
+    "KIN007", # warning: timing-partial
+    "KIN008", # warning: synthetic-timing-unknown
+    "KIN009", # warning: start-time-missing
     "COM001", # error: comm-no-device-data
     "COM002", # error: comm-missing-type
     "COM003", # error: comm-missing-size

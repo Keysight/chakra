@@ -4,7 +4,7 @@ from itertools import product
 from pathlib import Path
 
 import pytest
-from chakra.schema.protobuf.et_def_pb2 import COMM_COLL_NODE, COMP_NODE, Node
+from chakra.schema.protobuf.et_def_pb2 import COMM_COLL_NODE, COMP_NODE, METADATA_NODE, Node
 from chakra.src.linter import linter
 from chakra.src.linter.index_builder import TraceIndex
 from chakra.src.linter.kineto_rules import CHECKED_TYPES, KinetoRules
@@ -17,8 +17,8 @@ PARENTS = ((), (1,), (9,), (1, 2))
 NODE_OPTIONS = [None, *product(STREAMS, DURATIONS, PARENTS)]
 
 
-# The link tests leave out the timing rules KIN007 to KIN009
-TIMING = frozenset({"KIN007", "KIN008", "KIN009"})
+# The link tests leave out the timing rules KIN006 to KIN008
+TIMING = frozenset({"KIN006", "KIN007", "KIN008"})
 
 
 def build(options: list) -> list:
@@ -44,20 +44,17 @@ def spec(options: list, header: bool) -> dict[str, int | None]:
     if not streamed:
         return {"KIN001": None}
     found: dict[str, int | None] = {}
-    # KIN002: stream data without any duration
-    if not any(duration > 0 for _, duration, _ in streamed):
-        found["KIN002"] = None
+    untimed = not any(duration > 0 for _, duration, _ in streamed)
     ids = set(range(1, len(options) + 1))
     # Device nodes are those off the default stream
     device = [parents for stream, _, parents in streamed if stream != 0]
     orphans = sum(not any(p in ids for p in parents) for parents in device)
     multi = sum(sum(p in ids for p in parents) > 1 for parents in device)
-    # KIN005 and KIN006 take the place of KIN003 and KIN004 without durations
-    untimed = "KIN002" in found
+    # KIN004 and KIN005 take the place of KIN002 and KIN003 without durations
     if orphans:
-        found["KIN005" if untimed else "KIN003"] = orphans
+        found["KIN004" if untimed else "KIN002"] = orphans
     if multi:
-        found["KIN006" if untimed else "KIN004"] = multi
+        found["KIN005" if untimed else "KIN003"] = multi
     return found
 
 
@@ -76,20 +73,20 @@ def test_every_small_trace_matches_the_spec(header) -> None:
 
 
 def test_parent_defects_split_on_whether_durations_exist() -> None:
-    assert hits_of([(3, 0, (9,))], True) == {"KIN002": None, "KIN005": 1}
-    assert hits_of([(3, 5, (9,))], True) == {"KIN003": 1}
-    assert hits_of([(3, 0, (1, 2)), (0, 0, ())], True) == {"KIN002": None, "KIN006": 1}
-    assert hits_of([(3, 5, (1, 2)), (0, 5, ())], True) == {"KIN004": 1}
+    assert hits_of([(3, 0, (9,))], True) == {"KIN004": 1}
+    assert hits_of([(3, 5, (9,))], True) == {"KIN002": 1}
+    assert hits_of([(3, 0, (1, 2)), (0, 0, ())], True) == {"KIN005": 1}
+    assert hits_of([(3, 5, (1, 2)), (0, 5, ())], True) == {"KIN003": 1}
 
 
 def test_sample_ids_for_each_rule() -> None:
     hits, _ = run(KinetoRules(TIMING), build([None, None]), {"pid": 1})
     assert hits[0].ids == [1, 2]
     hits, _ = run(KinetoRules(TIMING), build([(3, 0, (9,)), (3, 0, (9,))]), {"pid": 1})
-    assert {h.rule: h.ids for h in hits} == {"KIN002": [1, 2], "KIN005": [1, 2]}
+    assert {h.rule: h.ids for h in hits} == {"KIN004": [1, 2]}
 
 
-@pytest.mark.parametrize("off", ["KIN001", "KIN002", "KIN003", "KIN004", "KIN005", "KIN006"])
+@pytest.mark.parametrize("off", ["KIN001", "KIN002", "KIN003", "KIN004", "KIN005"])
 def test_disabled_rule_emits_nothing(off) -> None:
     for options in ([None], [(3, 0, (1, 2)), (3, 0, (9,))]):
         hits, _ = run(KinetoRules(TIMING | {off}), build(options), {"pid": 1})
@@ -97,7 +94,7 @@ def test_disabled_rule_emits_nothing(off) -> None:
         assert {h.rule: h.values.get("count") for h in hits} == want
 
 
-# --- Timing rules KIN007 to KIN009 ---
+# --- Timing rules KIN006 to KIN008 ---
 
 
 def write_timing_trace(path: Path, durations: list[tuple[int, int]], captured: bool = True) -> Path:
@@ -109,7 +106,7 @@ def write_timing_trace(path: Path, durations: list[tuple[int, int]], captured: b
 def timing_gaps(tmp_path: Path, durations, captured: bool = True, disabled=frozenset()) -> set[tuple]:
     """Return timing gaps as {(rule, node type)}."""
     result = linter.scan_trace(write_timing_trace(tmp_path / "t.et", durations, captured), disabled=disabled)
-    return {(g.rule, g.node_type) for g in result.gaps if g.rule in {"KIN007", "KIN008", "KIN009"}}
+    return {(g.rule, g.node_type) for g in result.gaps if g.rule in {"KIN006", "KIN007", "KIN008"}}
 
 
 def mix_durations(zeros: int, total: int, node_type: int = COMP_NODE) -> list[tuple[int, int]]:
@@ -118,24 +115,24 @@ def mix_durations(zeros: int, total: int, node_type: int = COMP_NODE) -> list[tu
 
 
 def test_all_zero_is_absent_at_trace_level(tmp_path) -> None:
-    assert timing_gaps(tmp_path, mix_durations(10, 10)) == {("KIN007", None)}
+    assert timing_gaps(tmp_path, mix_durations(10, 10)) == {("KIN006", None)}
 
 
 def test_majority_zero_is_absent_at_trace_level(tmp_path) -> None:
     mixed = [(COMP_NODE, 0)] * 3 + [(COMP_NODE, 5)] * 2 + [(COMM_COLL_NODE, 5)] * 5
     # 3 of 10 zero, below the bar, but COMP is not entirely zero either
-    assert timing_gaps(tmp_path, mixed) == {("KIN008", None)}
-    assert timing_gaps(tmp_path, mix_durations(6, 10)) == {("KIN007", None)}
+    assert timing_gaps(tmp_path, mixed) == {("KIN007", None)}
+    assert timing_gaps(tmp_path, mix_durations(6, 10)) == {("KIN006", None)}
 
 
 def test_type_wholly_zero_reports_that_type_only(tmp_path) -> None:
     # Per-type finding replaces the trace-level partial finding
     durations = [(COMP_NODE, 0)] * 3 + [(COMM_COLL_NODE, 5)] * 7
-    assert timing_gaps(tmp_path, durations) == {("KIN007", COMP_NODE)}
+    assert timing_gaps(tmp_path, durations) == {("KIN006", COMP_NODE)}
 
 
 def test_partial_share_between_the_bars(tmp_path) -> None:
-    assert timing_gaps(tmp_path, mix_durations(1, 10)) == {("KIN008", None)}
+    assert timing_gaps(tmp_path, mix_durations(1, 10)) == {("KIN007", None)}
 
 
 def test_healthy_trace_reports_nothing(tmp_path) -> None:
@@ -143,16 +140,26 @@ def test_healthy_trace_reports_nothing(tmp_path) -> None:
 
 
 def test_synthetic_all_zero_is_unknown(tmp_path) -> None:
-    assert timing_gaps(tmp_path, mix_durations(10, 10), captured=False) == {("KIN009", None)}
+    assert timing_gaps(tmp_path, mix_durations(10, 10), captured=False) == {("KIN008", None)}
     assert timing_gaps(tmp_path, mix_durations(5, 10), captured=False) == set()
 
 
 def test_disabled_type_rule_still_suppresses_partial(tmp_path) -> None:
     durations = [(COMP_NODE, 0)] * 3 + [(COMM_COLL_NODE, 5)] * 7
-    assert timing_gaps(tmp_path, durations, disabled=frozenset({"KIN007"})) == set()
+    assert timing_gaps(tmp_path, durations, disabled=frozenset({"KIN006"})) == set()
 
 
-@pytest.mark.parametrize("rule", ["KIN007", "KIN008", "KIN009"])
+def test_metadata_node_is_not_judged(tmp_path) -> None:
+    meta = [(METADATA_NODE, 0)]
+    # One untimed metadata node does not make a timed trace partial
+    assert timing_gaps(tmp_path, meta + [(COMP_NODE, 5)] * 9) == set()
+    # Metadata plus all-zero nodes still reports absence, over the real nodes
+    assert timing_gaps(tmp_path, meta + mix_durations(10, 10)) == {("KIN006", None)}
+    # A trace of metadata alone has no nodes to judge
+    assert timing_gaps(tmp_path, meta) == set()
+
+
+@pytest.mark.parametrize("rule", ["KIN006", "KIN007", "KIN008"])
 def test_family_owns_the_timing_rules(rule) -> None:
     assert rule in KinetoRules.checks
 
@@ -165,7 +172,7 @@ OTHER = 99  # a node type outside CHECKED_TYPES
 def run_timing(synthetic: bool, groups: dict[int, tuple[int, int]], disabled: frozenset[str] = frozenset()) -> list:
     """Feed {type: (nodes, zero-duration nodes)} to the family; return hits."""
     # Device-link rules need streams; this test covers the timing rules only
-    family = KinetoRules(disabled | {f"KIN00{n}" for n in range(1, 7)})
+    family = KinetoRules(disabled | {f"KIN00{n}" for n in range(1, 6)})
     index = TraceIndex(header={} if synthetic else {"pid": 1})
     family.index = index
     node_id = 0
@@ -183,18 +190,18 @@ def timing_spec(synthetic: bool, groups: dict[int, tuple[int, int]]) -> set[tupl
     total = sum(n for n, _ in groups.values())
     zero = sum(z for _, z in groups.values())
     if synthetic:
-        # KIN009: a generated trace with zero duration on every node
-        return {("KIN009", None)} if zero == total else set()
+        # KIN008: a generated trace with zero duration on every node
+        return {("KIN008", None)} if zero == total else set()
     found: set[tuple[str, int | None]] = set()
-    # KIN007: a checked type whose nodes all lack duration, unless the
+    # KIN006: a checked type whose nodes all lack duration, unless the
     # whole trace lacks it, which reports once at trace level
     typed = {t for t, (n, z) in groups.items() if t in CHECKED_TYPES and n and z == n and zero != total}
-    found |= {("KIN007", t) for t in typed}
-    # KIN007: most or all nodes lack duration; KIN008: 5% to 50% do
+    found |= {("KIN006", t) for t in typed}
+    # KIN006: most or all nodes lack duration; KIN007: 5% to 50% do
     if zero == total or (not typed and zero / total > 0.5):
-        found.add(("KIN007", None))
+        found.add(("KIN006", None))
     elif not typed and zero / total > 0.05:
-        found.add(("KIN008", None))
+        found.add(("KIN007", None))
     return found
 
 
@@ -226,11 +233,11 @@ def test_every_ratio_around_the_bars_matches_the_spec(synthetic) -> None:
 def test_hits_carry_their_counts_and_totals() -> None:
     groups = {COMP_NODE: (4, 4), COMM_COLL_NODE: (6, 0)}
     (hit,) = run_timing(False, groups)
-    assert (hit.rule, hit.node_type, hit.values) == ("KIN007", COMP_NODE, {"count": 4, "total": 4})
+    assert (hit.rule, hit.node_type, hit.values) == ("KIN006", COMP_NODE, {"count": 4, "total": 4})
     (hit,) = run_timing(False, {COMP_NODE: (10, 6)})
-    assert (hit.rule, hit.values) == ("KIN007", {"count": 6, "total": 10})
+    assert (hit.rule, hit.values) == ("KIN006", {"count": 6, "total": 10})
     (hit,) = run_timing(False, {COMP_NODE: (10, 1)})
-    assert (hit.rule, hit.values) == ("KIN008", {"count": 1, "total": 10})
+    assert (hit.rule, hit.values) == ("KIN007", {"count": 1, "total": 10})
 
 
 def test_timing_sample_ids_keep_first_two_then_latest() -> None:
@@ -247,7 +254,7 @@ def test_at_most_one_trace_level_hit() -> None:
             assert len(levels) <= 1, groups
 
 
-@pytest.mark.parametrize("off", ["KIN007", "KIN008", "KIN009"])
+@pytest.mark.parametrize("off", ["KIN006", "KIN007", "KIN008"])
 def test_disabled_timing_rule_emits_nothing_and_changes_no_other(off) -> None:
     for synthetic in (False, True):
         for groups in timing_shapes({COMP_NODE: [0, 1, 2, 3], COMM_COLL_NODE: [0, 1, 2, 3]}):
@@ -255,14 +262,14 @@ def test_disabled_timing_rule_emits_nothing_and_changes_no_other(off) -> None:
             assert hits == {h for h in timing_spec(synthetic, groups) if h[0] != off}, (off, groups)
 
 
-# --- Start time rule KIN010 ---
+# --- Start time rule KIN009 ---
 
 
 def start_gaps(tmp_path: Path, starts: list[int], captured: bool = True) -> list:
-    """Return the KIN010 gaps of nodes with the given start times."""
+    """Return the KIN009 gaps of nodes with the given start times."""
     nodes = [node(i, start=start) for i, start in enumerate(starts, 1)]
     path = write_trace(tmp_path / "s.et", nodes, None if captured else [])
-    return [g for g in linter.scan_trace(path).gaps if g.rule == "KIN010"]
+    return [g for g in linter.scan_trace(path).gaps if g.rule == "KIN009"]
 
 
 def test_zero_start_time_is_reported(tmp_path) -> None:
@@ -275,15 +282,3 @@ def test_nonzero_start_times_report_nothing(tmp_path) -> None:
 
 def test_synthetic_trace_is_exempt_from_start_time(tmp_path) -> None:
     assert start_gaps(tmp_path, [0, 0], captured=False) == []
-
-
-def test_untimed_default_stream_says_no_device_activity_is_linked() -> None:
-    hits, _ = run(KinetoRules(TIMING), build([(0, 0, ()), (0, 0, ())]), {"pid": 1})
-    (hit,) = [h for h in hits if h.rule == "KIN002"]
-    assert "no device activity is linked" in hit.values["device"]
-
-
-def test_untimed_device_nodes_say_they_carry_no_timing() -> None:
-    hits, _ = run(KinetoRules(TIMING), build([(0, 0, ()), (3, 0, (1,))]), {"pid": 1})
-    (hit,) = [h for h in hits if h.rule == "KIN002"]
-    assert hit.values["device"] == "device nodes carry no timing"
