@@ -127,12 +127,13 @@ class CommRules(RuleFamily):
         COM001,
         name="comm-no-device-data",
         severity=ERROR,
-        message="{count} host-side communication operators, no device-side communication node",
+        message="host-side communication operators, no device-side communication node",
         description=(
             "The trace holds host-side communication operators (record_param_comms) but no device-side "
             "communication node, so the Kineto device data for them is absent. Calls that move no data "
-            "(wait, barrier, init) are not counted. The converted communication attributes (type, size and "
-            "process group) are missing. Simulation cannot model the communications, and analysis cannot "
+            "(wait, barrier, init) are not counted. The node attributes comm_type, comm_size and pg_name are "
+            "missing, although the host-side inputs still record the call, the process group and the tensor "
+            "shape and dtype. Simulation cannot model the communications, and analysis cannot "
             "attribute their execution time. Replay rebuilds a collective from the arguments that the "
             "host-side operator records, so it needs no device-side node; a reviewer confirms that the "
             "host-side arguments are complete."

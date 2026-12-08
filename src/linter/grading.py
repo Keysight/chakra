@@ -4,6 +4,7 @@ Grading of a trace per use case; policy comes from the config file.
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -16,7 +17,6 @@ from .rule_config import (  # noqa: F401  (names are re-exported)
     REVIEW,
 )
 from .rule_family import Hit
-from .sampling import SAMPLE_LIMIT
 
 # Impact value to rank; the worst impact across findings wins
 SEVERITY = {READY: 0, REVIEW: 1, NOT_SUITABLE: 2}
@@ -29,18 +29,17 @@ class Sampled:
 
     @staticmethod
     def sample_text(message: str, ids: list[int] | None) -> str:
-        """Append the count and sample node IDs, as (17 nodes, 9, 41...65)."""
+        """Append the count and sample node IDs, as (17 nodes; samples 9, 41, 65)."""
         count = getattr(message, "total", None)
         ids = ids or []
         parts = []
-        if count:
+        # Skip a count that the message already states
+        if count and not re.search(rf"(?<![\d,])(?<!\d\.){count:,}(?![\d,]|\.\d)", message):
             noun = getattr(message, "noun", ("node", "nodes"))[count != 1]
             parts.append(f"{count:,} {noun}")
-        if count and count > len(ids) and len(ids) == SAMPLE_LIMIT:
-            parts.append(f"{ids[0]}, {ids[1]}...{ids[2]}")  # head, second, last
-        elif ids:
-            parts.append(", ".join(map(str, ids)))
-        return f"{message} ({', '.join(parts)})" if parts else str(message)
+        if ids:
+            parts.append(f"sample{'s' if len(ids) > 1 else ''} {', '.join(map(str, ids))}")
+        return f"{message} ({'; '.join(parts)})" if parts else str(message)
 
 
 @dataclass

@@ -275,3 +275,15 @@ def test_nonzero_start_times_report_nothing(tmp_path) -> None:
 
 def test_synthetic_trace_is_exempt_from_start_time(tmp_path) -> None:
     assert start_gaps(tmp_path, [0, 0], captured=False) == []
+
+
+def test_untimed_default_stream_says_no_device_activity_is_linked() -> None:
+    hits, _ = run(KinetoRules(TIMING), build([(0, 0, ()), (0, 0, ())]), {"pid": 1})
+    (hit,) = [h for h in hits if h.rule == "KIN002"]
+    assert "no device activity is linked" in hit.values["device"]
+
+
+def test_untimed_device_nodes_say_they_carry_no_timing() -> None:
+    hits, _ = run(KinetoRules(TIMING), build([(0, 0, ()), (3, 0, (1,))]), {"pid": 1})
+    (hit,) = [h for h in hits if h.rule == "KIN002"]
+    assert hit.values["device"] == "device nodes carry no timing"

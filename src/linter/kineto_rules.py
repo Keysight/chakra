@@ -119,17 +119,24 @@ class KinetoRules(RuleFamily):
         KIN002,
         name="kineto-no-duration",
         severity=ERROR,
-        message="stream data present but no node has a duration",
+        message="no node has a duration; {device}",
         description=(
-            "Nodes carry stream data but none has a duration. Device activity was linked without timing, so "
-            "timing analysis is impossible."
+            "Nodes carry stream attributes but none has a duration. Either every node sits on the default "
+            "stream, so no device activity was linked, or device activity was linked without timing. Timing "
+            "analysis is impossible in both cases."
         ),
     )
     def no_durations(self, index: TraceIndex) -> list[Hit]:
         """Report streams whose nodes all lack a duration."""
         if index.synthetic or not self.streams or self.timed:
             return []
-        return [Hit(self.KIN002, self.zero_ids, {})]
+        on_device = any(stream != DEFAULT_STREAM for stream in self.streams)
+        device = (
+            "device nodes carry no timing"
+            if on_device
+            else f"all nodes sit on default stream {DEFAULT_STREAM}, so no device activity is linked"
+        )
+        return [Hit(self.KIN002, self.zero_ids, {"device": device})]
 
     def parent_hit(self, rule_id: str, multi: bool, untimed: bool, index: TraceIndex) -> list[Hit]:
         """Report device nodes with no parent, or several; split by timing."""

@@ -78,3 +78,15 @@ def test_info_and_pass_hits_lower_no_use_case_level(tmp_path, severity) -> None:
     assert not result.gaps
     assert all(result.status(c)[0] == grading.READY for c in result.use_cases)
     assert bool(result.findings) == (severity == "info")
+
+
+def test_suffix_labels_samples_and_skips_a_count_the_message_states() -> None:
+    from chakra.src.linter.grading import Sampled
+    from chakra.src.linter.messages import Message
+
+    text = Sampled.sample_text
+    assert text(Message("defect", 17), [9, 41, 65]) == "defect (17 nodes; samples 9, 41, 65)"
+    assert text(Message("defect", 1), [9]) == "defect (1 node; sample 9)"
+    assert text(Message("read 1,234 nodes", 1234), []) == "read 1,234 nodes"
+    assert text(Message("1.1 nodes", 1), [4]) == "1.1 nodes (1 node; sample 4)"
+    assert text(Message("defect"), [4, 5]) == "defect (samples 4, 5)"

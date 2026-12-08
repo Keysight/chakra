@@ -83,7 +83,7 @@ class MetadataRules(RuleFamily):
         MET001,
         name="meta-missing-version",
         severity=WARNING,
-        message="global metadata lacks a version number",
+        message="global metadata lacks the Chakra schema version",
         description=(
             "The global metadata of the trace carries no schema version. Readers cannot tell which Chakra "
             "schema wrote the trace, so no consumer can trust how to decode it. This is the only required "
@@ -262,10 +262,11 @@ class MetadataRules(RuleFamily):
         MET012,
         name="node-count",
         severity=INFO,
-        message="read and decoded {count} nodes using schema version {version}",
+        message="read and decoded {count} nodes with mlc-chakra {version}",
         description=(
-            "The trace decoded and holds nodes. The row reports the node total and the installed schema "
-            "version. It informs only and lowers no consumer."
+            "The trace decoded and holds nodes. The row reports the node total and the installed mlc-chakra "
+            "version that decoded it, not the version that wrote the trace. It informs only and lowers no "
+            "consumer."
         ),
     )
     def node_count(self, index: TraceIndex) -> list[Hit]:

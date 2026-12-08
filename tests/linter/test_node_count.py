@@ -58,9 +58,9 @@ def test_block_lists_path_then_count_then_rules(tmp_path) -> None:
 
 def test_count_and_empty_trace_are_separate_rules(tmp_path) -> None:
     messages = default_messages()
-    assert messages["MET012"] == "read and decoded {count} nodes using schema version {version}"
+    assert messages["MET012"] == "read and decoded {count} nodes with mlc-chakra {version}"
     text = render(messages, "MET012", count=1234)
-    assert text == f"read and decoded 1,234 nodes using schema version {chakra_version()}"
+    assert text == f"read and decoded 1,234 nodes with mlc-chakra {chakra_version()}"
     empty = trace(tmp_path / "e.et", 0)
     rows = linter.stylish_block(empty, linter.lint_trace(empty), color=False)
     assert any("MET010  error    trace holds a metadata header node but no other nodes" in r for r in rows)
