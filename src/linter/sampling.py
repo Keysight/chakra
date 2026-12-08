@@ -24,6 +24,23 @@ def add_sample(samples: dict[object, list[int]], key: object, node_id: int) -> N
     keep_sample(ids, node_id)
 
 
+def merge_samples(ids: list[int], other: list[int]) -> None:
+    """
+    Fold the samples of a later span of nodes into those of an earlier span.
+
+    Replaying the later samples through `keep_sample` keeps the first two IDs
+    and the last one of the combined span, as one pass over both would.
+    """
+    for node_id in other:
+        keep_sample(ids, node_id)
+
+
+def merge_sample_dict(samples: dict[object, list[int]], other: dict[object, list[int]]) -> None:
+    """Fold per-key samples of a later span into those of an earlier span."""
+    for key, ids in other.items():
+        merge_samples(samples.setdefault(key, []), ids)
+
+
 def tally(hits: Iterable[tuple[int, int]]) -> tuple[int, list[int]]:
     """Sum per-node hit counts; keep the first few node IDs with a hit."""
     total, ids = 0, []

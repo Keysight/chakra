@@ -14,7 +14,7 @@ from chakra.src.host_trace.versions import MIN_SUPPORTED, parse_schema
 from .index_builder import TraceIndex
 from .rule_config import ERROR, FATAL, INFO, WARNING
 from .rule_family import Hit, RuleFamily, register, rule
-from .sampling import add_sample
+from .sampling import add_sample, merge_sample_dict
 
 
 @register
@@ -45,6 +45,10 @@ class MetadataRules(RuleFamily):
         """Start with no unknown types."""
         super().__init__(disabled)
         self.type_ids: dict[int, list[int]] = {}  # sample node IDs per unknown type
+
+    def merge(self, later: "MetadataRules") -> None:  # type: ignore[override]
+        """Fold in the counters of the next span of nodes."""
+        merge_sample_dict(self.type_ids, later.type_ids)  # type: ignore[arg-type]
 
     def add(self, node: Node) -> None:
         """Sample the nodes of a type that the schema does not define."""

@@ -20,7 +20,7 @@ from .index_builder import TraceIndex
 from .replay_rules import parse_io
 from .rule_config import ERROR, WARNING
 from .rule_family import Hit, RuleFamily, register, rule
-from .sampling import add_sample, keep_sample
+from .sampling import add_sample, keep_sample, merge_sample_dict, merge_samples
 
 
 @register
@@ -105,6 +105,15 @@ class CommRules(RuleFamily):
         self.missing[node_type].update(missing)
         for name in missing:
             add_sample(self.ids, (node_type, name), node_id)  # type: ignore[arg-type]
+
+    def merge(self, later: "CommRules") -> None:  # type: ignore[override]
+        """Fold in the counters of the next span of nodes."""
+        for node_type, counts in later.missing.items():
+            self.missing[node_type].update(counts)
+        merge_sample_dict(self.ids, later.ids)  # type: ignore[arg-type]
+        self.device_comm += later.device_comm
+        self.host_comm += later.host_comm
+        merge_samples(self.host_ids, later.host_ids)
 
     def missing_hits(self, rule_id: str, key: str) -> list[Hit]:
         """List one hit per node type that lacks the named attribute."""

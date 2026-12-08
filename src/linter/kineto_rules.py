@@ -12,7 +12,7 @@ from chakra.schema.protobuf.et_def_pb2 import COMM_COLL_NODE, COMM_RECV_NODE, CO
 from .index_builder import DEFAULT_STREAM, TraceIndex
 from .rule_config import ERROR, WARNING
 from .rule_family import Hit, RuleFamily, register, rule
-from .sampling import add_sample, keep_sample, tally
+from .sampling import add_sample, keep_sample, merge_sample_dict, merge_samples, tally
 
 # Share of zero-duration nodes above which timing is absent for a trace
 ZERO_WARN_RATIO = 0.5
@@ -61,6 +61,20 @@ class KinetoRules(RuleFamily):
         self.zero_type_ids: dict[int, list[int]] = {}
         self.no_start = 0  # nodes whose start_time_micros is missing or 0
         self.no_start_ids: list[int] = []
+
+    def merge(self, later: "KinetoRules") -> None:  # type: ignore[override]
+        """Fold in the counters of the next span of nodes."""
+        self.streams.update(later.streams)
+        self.timed += later.timed
+        merge_samples(self.no_stream_ids, later.no_stream_ids)
+        merge_samples(self.zero_ids, later.zero_ids)
+        self.device_parents.update(later.device_parents)
+        self.zero += later.zero
+        self.zero_by_type.update(later.zero_by_type)
+        merge_samples(self.zero_node_ids, later.zero_node_ids)
+        merge_sample_dict(self.zero_type_ids, later.zero_type_ids)  # type: ignore[arg-type]
+        self.no_start += later.no_start
+        merge_samples(self.no_start_ids, later.no_start_ids)
 
     def add(self, node: Node) -> None:
         """Record the stream, duration, and parents of one node."""

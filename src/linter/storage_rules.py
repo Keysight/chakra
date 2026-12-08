@@ -18,7 +18,7 @@ from chakra.schema.protobuf.storage_pb2 import BlockOp, FsOp, PageOp, StorageLev
 from .index_builder import TraceIndex
 from .rule_config import ERROR, WARNING
 from .rule_family import Hit, RuleFamily, register, rule
-from .sampling import add_sample
+from .sampling import add_sample, merge_sample_dict
 
 # Oneof field of Node that carries type-specific information
 OP_INFO = "op_info"
@@ -76,6 +76,11 @@ class StorageRules(RuleFamily):
         """Count one defective node and keep a sample of its ID."""
         self.counts[(rule_id, node.type)] += 1
         add_sample(self.ids, (rule_id, node.type), node.id)
+
+    def merge(self, later: "StorageRules") -> None:  # type: ignore[override]
+        """Fold in the counters of the next span of nodes."""
+        self.counts.update(later.counts)
+        merge_sample_dict(self.ids, later.ids)  # type: ignore[arg-type]
 
     def add(self, node: Node) -> None:
         """Record the storage defects of one node."""

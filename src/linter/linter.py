@@ -23,6 +23,7 @@ from .grading import (
 from .index_builder import IndexBuilder
 from .linter_config import LINTER_FILE, UseCase, load_rule_settings, load_use_cases, shipped_use_cases
 from .messages import TRACE_VALUES, Message, Messages, default_messages, remember, render, rule_messages
+from .parallel import default_jobs
 from .replay_rules import exempt_matcher
 from .reports import CLI_FORMATS, REPORT_FORMATS, rule_inventory, stylish_block, stylish_summary, trace_findings
 from .rule_config import Rule, RuleConfigError, apply_overrides
@@ -40,6 +41,7 @@ def lint_trace(
     on_progress: Callable[[int, int], None] | None = None,
     rules: dict[str, Rule] | None = None,
     use_cases: dict[str, UseCase] | None = None,
+    jobs: int = 1,
 ) -> TraceResult:
     """
     Scan one trace; the config file turns each finding into an impact.
@@ -52,11 +54,12 @@ def lint_trace(
     `use cases` lists the rules each use case reads; the shipped file by default.
     `on_progress` receives (nodes read, total) every PROGRESS_STEP nodes; the
     total comes from a fast scan once the header decodes.
+    `jobs` above 1 lets large traces decode in that many processes.
     """
     values: dict[str, object] = {}
     token = TRACE_VALUES.set(values)
     try:
-        result = scan_trace(path, disabled, messages, exempt, on_progress, rules, use_cases)
+        result = scan_trace(path, disabled, messages, exempt, on_progress, rules, use_cases, jobs)
     finally:
         TRACE_VALUES.reset(token)
     result.values = values
@@ -78,11 +81,13 @@ def scan_trace(
     on_progress: Callable[[int, int], None] | None = None,
     rules: dict[str, Rule] | None = None,
     use_cases: dict[str, UseCase] | None = None,
+    jobs: int = 1,
 ) -> TraceResult:
     """Run the scan behind `lint_trace`; trace-wide placeholders go to `remember`."""
     rules = rules or shipped_rules()
     messages = messages or default_messages()
-    skip = exempt_matcher(default_exempt() if exempt is None else exempt)
+    patterns = list(default_exempt() if exempt is None else exempt)
+    skip = exempt_matcher(patterns)
     # Registered families in report order: findings list in this order
     families = build_families(disabled, skip)
     gates = [f for f in families if f.gate]
@@ -90,7 +95,7 @@ def scan_trace(
     result = TraceResult(use_cases=use_cases or shipped_use_cases())
     # A use case may grade a rule above its global severity, so keep its hits
     regraded = {rule_id for use_case in result.use_cases.values() for rule_id in use_case.severity}
-    index = IndexBuilder(path, on_progress, AttributeRules.ATTR_KINDS, families).build()
+    index = IndexBuilder(path, on_progress, AttributeRules.ATTR_KINDS, families).build(jobs, disabled, patterns)
     result.type_counts, result.elapsed = index.type_counts, index.elapsed
     result.pytorch_nodes = index.pytorch_nodes
     for family in families:
@@ -218,6 +223,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="verbosity of messages on stderr (default: %(default)s); settings the linter cannot honor log at warning",
     )
     parser.add_argument(
+        "--jobs",
+        type=int,
+        default=0,
+        metavar="N",
+        help="processes that decode a large trace (default: 0, one per core up to 8; 1 reads in one process)",
+    )
+    parser.add_argument(
         "--list-rules",
         action="store_true",
         help="list every rule with its effective settings, then exit",
@@ -234,6 +246,7 @@ def lint_traces(
     show_cli: bool,
     rules: dict[str, Rule] | None = None,
     use_cases: dict[str, UseCase] | None = None,
+    jobs: int = 1,
 ) -> list[tuple[Path, TraceResult]]:
     """Lint each trace in order; print its rows as soon as it is graded."""
     # A full scan takes minutes; show progress on a terminal only
@@ -253,7 +266,7 @@ def lint_traces(
 
         show_progress(label)
         try:
-            result = lint_trace(trace, disabled, messages, exempt, on_progress, rules, use_cases)
+            result = lint_trace(trace, disabled, messages, exempt, on_progress, rules, use_cases, jobs)
         except RuleConfigError:
             show_progress("")
             raise
@@ -292,8 +305,9 @@ def main(argv: list[str] | None = None) -> int:
     show_cli = str(args.report_output) != "-"
     color = args.cli_color == "always" or (args.cli_color == "auto" and sys.stdout.isatty())
     traces = collect_traces(args.paths, args.recursive)
+    jobs = args.jobs if args.jobs > 0 else default_jobs()
     try:
-        results = lint_traces(traces, disabled, messages, exempt, color, show_cli, rules, use_cases)
+        results = lint_traces(traces, disabled, messages, exempt, color, show_cli, rules, use_cases, jobs)
     except RuleConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

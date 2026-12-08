@@ -18,7 +18,7 @@ from chakra.schema.protobuf.et_def_pb2 import COMP_NODE, Node
 from .index_builder import TraceIndex
 from .rule_config import ERROR, PASSED, WARNING
 from .rule_family import Hit, RuleFamily, register, rule
-from .sampling import add_sample, keep_sample
+from .sampling import add_sample, keep_sample, merge_sample_dict, merge_samples
 
 # Argument list of an op_schema, such as "aten::add.Tensor(...) -> Tensor"
 SCHEMA_ARGS = re.compile(r"^[^(]*\((.*)\)\s*->")
@@ -63,13 +63,13 @@ def io_length(text: str) -> int | None:
     return None if items is None else len(items)
 
 
-# Shapes and types repeat across nodes, so cache their counts; values do not
+# Fields repeat across nodes (about 60% of values in sample traces); cache counts
 cached_io_length = lru_cache(maxsize=65536)(io_length)
 
 
 def io_counts(info) -> int | None:
     """Return the I/O item count; None when a field fails or counts differ."""
-    counts = io_length(info.values), cached_io_length(info.shapes), cached_io_length(info.types)
+    counts = cached_io_length(info.values), cached_io_length(info.shapes), cached_io_length(info.types)
     if None in counts:
         return None
     return counts[0] if counts[0] == counts[1] == counts[2] else None
@@ -104,6 +104,12 @@ class FamilyTally:
         family = op_family(name)
         self.counts[family] += 1
         self.first.setdefault(family, node_id)
+
+    def merge(self, later: "FamilyTally") -> None:
+        """Fold in the tally of a later span; earlier examples stay."""
+        self.counts.update(later.counts)
+        for family, node_id in later.first.items():
+            self.first.setdefault(family, node_id)
 
     def entries(self) -> list[tuple[str, int, int]]:
         """
@@ -293,6 +299,20 @@ class ReplayRules(RuleFamily):
         if node_id in index.no_tensor_io and node.duration_micros == 0:
             self.idle += 1
             keep_sample(self.idle_ids, node_id)
+
+    def merge(self, later: "ReplayRules") -> None:  # type: ignore[override]
+        """Fold in the counters of the next span of nodes."""
+        self.comp_schema += later.comp_schema
+        self.cpu_ids += later.cpu_ids
+        self.cpu_parents |= later.cpu_parents
+        self.no_schema.update(later.no_schema)
+        self.schema_ids |= later.schema_ids
+        self.cpu_io.update(later.cpu_io)
+        self.kernels.merge(later.kernels)
+        self.gpu_comp += later.gpu_comp
+        self.idle += later.idle
+        merge_samples(self.idle_ids, later.idle_ids)
+        merge_sample_dict(self.type_ids, later.type_ids)  # type: ignore[arg-type]
 
     def resolve(self, index: TraceIndex) -> None:
         """Find the replay units: outermost CPU nodes with a schema, or leaves."""

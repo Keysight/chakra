@@ -12,7 +12,7 @@ from chakra.schema.protobuf.et_def_pb2 import Node
 from .index_builder import TraceIndex
 from .rule_config import ERROR
 from .rule_family import Hit, RuleFamily, register, rule
-from .sampling import keep_sample, tally
+from .sampling import keep_sample, merge_samples, tally
 
 
 @register
@@ -58,6 +58,13 @@ class DagRules(RuleFamily):
         self.self_ids: list[int] = []
         self.dup_edges = 0
         self.dup_edge_ids: list[int] = []
+
+    def merge(self, later: "DagRules") -> None:  # type: ignore[override]
+        """Fold in the counters of the next span of nodes."""
+        self.self_refs += later.self_refs
+        merge_samples(self.self_ids, later.self_ids)
+        self.dup_edges += later.dup_edges
+        merge_samples(self.dup_edge_ids, later.dup_edge_ids)
 
     def add(self, node: Node) -> None:
         """Count a node that lists itself or repeats a parent in one field."""
@@ -149,7 +156,14 @@ class DagRules(RuleFamily):
     def cycles(self, index: TraceIndex) -> list[Hit]:
         """Report nodes in or behind a cycle; each field is its own graph."""
         hits: list[Hit] = []
-        for name, deps in (("ctrl_deps", index.ctrl_deps), ("data_deps", index.data_deps)):
+        graphs = (
+            ("ctrl_deps", index.ctrl_deps, index.forward_ctrl),
+            ("data_deps", index.data_deps, index.forward_data),
+        )
+        for name, deps, forward in graphs:
+            # Every parent ID below its child ID leaves no way to close a loop
+            if not forward:
+                continue
             stuck, ids = self.count_blocked(deps)
             if stuck:
                 hits.append(Hit(self.DAG005, ids, {"count": stuck, "field": name}))

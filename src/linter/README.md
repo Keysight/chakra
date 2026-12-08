@@ -285,6 +285,7 @@ KIN010 = "error"
 - `[<use_case>.severity]` maps a rule ID to `error`, `warning`, `info` or `pass` for that use case only. `info` and `pass` give `READY`.
 - A rule listed in a severity table still needs a `suitable` or `review` entry for the use case to read it.
 - `--log-level {debug,info,warning,error,critical}` sets the verbosity of messages on stderr; the default is `warning`.
+- `--jobs N` sets the processes that decode a trace of 32 MiB or more; the default `0` uses one per core up to 8, and `1` reads in one process. The result does not depend on `N`.
   - `warning` shows each ignored setting or selector.
   - `info` also lists each applied setting.
   - `error` silences the warnings.

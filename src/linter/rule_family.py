@@ -129,6 +129,18 @@ class RuleFamily:
         """Bind the family's rules; `disabled` IDs are skipped."""
         self.enabled = frozenset(self.checks) - frozenset(disabled)
 
+    def __getstate__(self) -> dict[str, object]:
+        """Drop the shared index and the name matcher; neither crosses processes."""
+        return {k: v for k, v in vars(self).items() if k not in ("index", "skip")}
+
+    def merge(self, later: "RuleFamily") -> None:
+        """
+        Fold in the counters of a family that scanned the next span of nodes.
+
+        Families that read nodes must override this; spans merge in file order.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot merge scans")
+
     @classmethod
     def reads_nodes(cls) -> bool:
         """Tell whether the family overrides `add`; no-op families skip it."""

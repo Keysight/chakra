@@ -12,7 +12,7 @@ from chakra.schema.protobuf.et_def_pb2 import Node
 from .index_builder import TraceIndex
 from .rule_config import WARNING
 from .rule_family import Hit, RuleFamily, register, rule
-from .sampling import add_sample, keep_sample
+from .sampling import add_sample, keep_sample, merge_sample_dict, merge_samples
 
 
 @register
@@ -66,34 +66,65 @@ class AttributeRules(RuleFamily):
         self.bad_ids: list[int] = []
         self.values: Counter = Counter()  # ATT003 to ATT005 defects, by rule
         self.value_ids: dict[str, list[int]] = {}
+        self.bits_seen = -1  # attribute count when `masks` was built
+        self.masks = (0, 0, True)
 
     def value_rules(self, node_id: int) -> list[str]:
         """Return the value rules (ATT003 to ATT005) that a node breaks."""
         index = self.index
-
-        def num(name: str) -> int | None:
-            return index.int_attrs.get(name, {}).get(node_id)
-
+        ints = index.int_attrs
+        rf_ids, scopes = ints.get("rf_id"), ints.get("scope")
+        tids, parents = ints.get("fw_tid"), ints.get("fw_parent")
         hits = []
-        rf_id = num("rf_id")
-        is_root = index.name[node_id].startswith(self.ROOT_NAME_PREFIX)
-        if node_id == 0 or (rf_id == 0 and not is_root):
+        rf_id = rf_ids.get(node_id) if rf_ids is not None else None
+        if node_id == 0 or (rf_id == 0 and not index.name[node_id].startswith(self.ROOT_NAME_PREFIX)):
             hits.append(self.ATT003)
-        scope = num("scope")
+        scope = scopes.get(node_id) if scopes is not None else None
         if scope is not None and not 0 <= scope <= self.MAX_SCOPE:
             hits.append(self.ATT004)
-        if num("fw_tid") and num("fw_parent") == 0:
+        if tids is not None and tids.get(node_id) and parents is not None and parents.get(node_id) == 0:
             hits.append(self.ATT005)
         return hits
+
+    def merge(self, later: "AttributeRules") -> None:  # type: ignore[override]
+        """Fold in the counters of the next span of nodes."""
+        self.missing.update(later.missing)
+        merge_sample_dict(self.missing_ids, later.missing_ids)  # type: ignore[arg-type]
+        self.bad += later.bad
+        merge_samples(self.bad_ids, later.bad_ids)
+        self.values.update(later.values)
+        merge_sample_dict(self.value_ids, later.value_ids)  # type: ignore[arg-type]
+
+    def required_masks(self) -> tuple[int, int, bool]:
+        """
+        Return the presence bits a node must hold, for a non-CPU and a CPU node.
+
+        The third item tells whether a required name has no bit yet, so every
+        node lacks it. The result is cached until a new attribute name appears.
+        """
+        bits = self.index.attr_bits
+        if len(bits) != self.bits_seen:
+            self.bits_seen = len(bits)
+            base = 1 << bits["is_cpu_op"] if "is_cpu_op" in bits else 0
+            cpu = base
+            for name in self.CONVERTER_ATTRS:
+                cpu |= 1 << bits[name] if name in bits else 0
+            unknown = "is_cpu_op" not in bits or any(n not in bits for n in self.CONVERTER_ATTRS)
+            self.masks = (base, cpu, unknown)
+        return self.masks
 
     def add(self, node: Node) -> None:
         """Record absent, mistyped, and invalid attributes of one node."""
         index, node_id = self.index, node.id
-        required = self.CONVERTER_ATTRS if index.cpu_op.get(node_id, False) else ()
-        for name in {"is_cpu_op", *required}:
-            if not index.has_attr(node_id, name):
-                self.missing[name] += 1
-                add_sample(self.missing_ids, name, node_id)  # type: ignore[arg-type]
+        is_cpu = index.cpu_op.get(node_id, False)
+        base, cpu, unknown = self.required_masks()
+        # Skip the per-name walk when every required bit is set
+        if unknown or (cpu if is_cpu else base) & ~index.attr_mask[node_id]:
+            required = self.CONVERTER_ATTRS if is_cpu else ()
+            for name in {"is_cpu_op", *required}:
+                if not index.has_attr(node_id, name):
+                    self.missing[name] += 1
+                    add_sample(self.missing_ids, name, node_id)  # type: ignore[arg-type]
         # Only attributes with a declared kind can have the wrong one
         if node_id in index.bad_attr:
             self.bad += 1

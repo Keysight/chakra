@@ -4,18 +4,24 @@ Single-pass trace ingestion that builds the dictionaries rules read.
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
+import logging
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import BinaryIO, cast
+from typing import TYPE_CHECKING, BinaryIO, cast
 
 from chakra.schema.protobuf.et_def_pb2 import GlobalMetadata, Node
 from chakra.src.third_party.utils.protolib import decodeMessage, openFileRd
 
 from .rule_family import RuleFamily
+
+if TYPE_CHECKING:
+    from .parallel import ShardResult
+
+LOG = logging.getLogger(__name__)
 
 # Node count between progress callbacks
 PROGRESS_STEP = 50_000
@@ -35,10 +41,13 @@ PYTORCH_ATTRS = ("rf_id", "tid")
 # Attributes whose values the index stores
 TRACKED_ATTRS = frozenset(("stream", "is_cpu_op", "op_schema", *INT_ATTRS))
 
-# Chakra attributes carry one populated value field, named by `value`
-IS_CPU_OP = "is_cpu_op"
-OP_SCHEMA = "op_schema"
-STREAM = "stream"
+# How the node loop treats an attribute: nothing, or store its value
+ROLE_NONE, ROLE_INT, ROLE_STREAM, ROLE_CPU_OP, ROLE_SCHEMA = range(5)
+ROLES = {"stream": ROLE_STREAM, "is_cpu_op": ROLE_CPU_OP, "op_schema": ROLE_SCHEMA}
+
+
+class ShardConflict(Exception):
+    """Shards of one trace cannot merge into the index of a single pass."""
 
 
 @dataclass
@@ -69,6 +78,9 @@ class TraceIndex:
     no_tensor_io: set[int] = field(default_factory=set)
     type_counts: Counter = field(default_factory=Counter)
     duplicate_ids: list[int] = field(default_factory=list)
+    # A dependency on a higher ID; without one a graph cannot hold a cycle
+    forward_ctrl: bool = False
+    forward_data: bool = False
     pytorch_nodes: int = 0  # nodes carrying PyTorch-only attributes
     total: int = 0
     elapsed: float = 0.0
@@ -78,6 +90,48 @@ class TraceIndex:
     def synthetic(self) -> bool:
         """Tell whether the trace was generated: no capture markers, no streams."""
         return not (self.header or self.pytorch_nodes or self.stream)
+
+    def merge(self, later: "TraceIndex") -> None:
+        """
+        Fold in the index of the next span of nodes, in file order.
+
+        Raises `ShardConflict` when a node ID repeats across the spans; the
+        caller then reads the file in one pass, which orders such repeats.
+        """
+        if not self.node_type.keys().isdisjoint(later.node_type):
+            raise ShardConflict("node ID repeats across shards")
+        # Bit numbers follow first sight of a name, so renumber the later masks
+        bits = self.attr_bits
+        for name in later.attr_bits:
+            if name not in bits:
+                bits[name] = len(bits)
+        if any(bits[name] != bit for name, bit in later.attr_bits.items()):
+            renumbered = {}
+            for old in set(later.attr_mask.values()):
+                new = 0
+                for name, bit in later.attr_bits.items():
+                    if old >> bit & 1:
+                        new |= 1 << bits[name]
+                renumbered[old] = new
+            later.attr_mask = {n: renumbered[m] for n, m in later.attr_mask.items()}
+        self.node_type.update(later.node_type)
+        self.duration.update(later.duration)
+        self.name.update(later.name)
+        self.ctrl_deps.update(later.ctrl_deps)
+        self.data_deps.update(later.data_deps)
+        self.attr_mask.update(later.attr_mask)
+        self.stream.update(later.stream)
+        self.cpu_op.update(later.cpu_op)
+        self.op_schema.update(later.op_schema)
+        for name, values in later.int_attrs.items():
+            self.int_attrs.setdefault(name, {}).update(values)
+        self.bad_attr |= later.bad_attr
+        self.no_tensor_io |= later.no_tensor_io
+        self.type_counts.update(later.type_counts)
+        self.duplicate_ids += later.duplicate_ids
+        self.forward_ctrl |= later.forward_ctrl
+        self.forward_data |= later.forward_data
+        self.pytorch_nodes += later.pytorch_nodes
 
     def has_attr(self, node_id: int, name: str) -> bool:
         """Tell whether the node carries the named attribute."""
@@ -108,6 +162,8 @@ class IndexBuilder:
         # Families to call per node type; filled on first sight of a type
         self.dispatch: dict[int, tuple[RuleFamily, ...]] = {}
         self.index = TraceIndex(path=path, file_name=path.name)
+        # Attribute name to (bit, PyTorch-only, value kind, role); see `plan_for`
+        self.plan: dict[str, tuple[int, bool, str | None, int]] = {}
         for family in families:
             family.index = self.index
 
@@ -173,15 +229,97 @@ class IndexBuilder:
         index.file_size = index.path.stat().st_size
         index.expected_nodes = self.count_nodes(index.path)
 
-    def build(self) -> TraceIndex:
-        """Decode every node once; a read failure leaves `error` on the index."""
+    def build(
+        self,
+        jobs: int = 1,
+        disabled: frozenset[str] = frozenset(),
+        patterns: Sequence[str] = (),
+    ) -> TraceIndex:
+        """
+        Decode every node once; a read failure leaves `error` on the index.
+
+        `jobs` above 1 reads large traces with that many processes; each one
+        builds fresh families from `disabled` and the exempt `patterns`.
+        Any trouble in the parallel read falls back to one process.
+        """
         try:
-            self.decode()
+            if not (jobs > 1 and self.decode_parallel(jobs, disabled, patterns)):
+                self.decode()
         except SystemExit:  # the protobuf helper exits when a file will not open
             self.index.error = OSError(f"cannot open {self.index.path}")
         except Exception as exc:  # noqa: BLE001 - any decode error is a defect
             self.index.error = exc
         return self.index
+
+    def read_header(self, handle: BinaryIO) -> None:
+        """Decode the first message, the metadata header, into the index."""
+        index = self.index
+        metadata = GlobalMetadata()
+        decodeMessage(handle, metadata)
+        index.header = {a.name: _value(a) for a in metadata.attr}
+        # The version is a field of the message, not an attribute
+        if metadata.version:
+            index.header["version"] = metadata.version
+
+    def decode_parallel(self, jobs: int, disabled: frozenset[str], patterns: Sequence[str]) -> bool:
+        """
+        Read the nodes with worker processes; return False to read in one.
+
+        The builder and its families change only after every shard merged, so
+        a failed attempt leaves them clean for the one-pass reader.
+        """
+        from .parallel import MIN_PARALLEL_BYTES, RANGES_PER_JOB, scan_shards, split_trace
+
+        index = self.index
+        if index.path.stat().st_size < MIN_PARALLEL_BYTES:
+            return False
+        shards = split_trace(index.path, jobs * RANGES_PER_JOB)
+        if not shards or len(shards) < 2:
+            return False
+        expected = sum(shard.nodes for shard in shards)
+        if self.on_progress:
+            index.file_size = index.path.stat().st_size
+            index.expected_nodes = expected
+        start = time.perf_counter()
+        try:
+            results = scan_shards(index.path, shards, jobs, disabled, patterns, self.attr_kinds)
+            merged = self.merge_shards(results, expected)
+        except Exception as exc:  # noqa: BLE001 - the one-pass reader reports real defects
+            LOG.debug("parallel read of %s failed (%s); reading in one process", index.path, exc)
+            return False
+        with openFileRd(str(index.path)) as raw:
+            self.read_header(cast(BinaryIO, raw))
+        self.adopt(merged)
+        index.elapsed = time.perf_counter() - start
+        index.total = index.type_counts.total()
+        return True
+
+    def merge_shards(self, results: Iterable["ShardResult"], expected: int) -> "ShardResult":
+        """Fold the shard results, given in file order, into the first one."""
+        merged = None
+        for result in results:
+            if merged is None:
+                merged = result
+            else:
+                merged.index.merge(result.index)
+                for mine, theirs in zip(merged.families, result.families, strict=True):
+                    if mine.reads_nodes():
+                        mine.merge(theirs)
+            if self.on_progress:
+                self.on_progress(merged.index.type_counts.total(), expected)
+        if merged is None:
+            raise ShardConflict("no shards")
+        return merged
+
+    def adopt(self, merged: "ShardResult") -> None:
+        """Take the merged facts; the path, header and size stay as they are."""
+        keep = {"path", "file_name", "file_size", "expected_nodes", "header", "error"}
+        for item in fields(TraceIndex):
+            if item.name not in keep:
+                setattr(self.index, item.name, getattr(merged.index, item.name))
+        built = {type(f): f for f in merged.families}
+        for family in self.families:
+            vars(family).update(vars(built[type(family)]))
 
     def decode(self) -> None:
         """Decode every node exactly once; prescan only for progress."""
@@ -190,12 +328,7 @@ class IndexBuilder:
             self.prescan()
         handle = openFileRd(str(index.path))
         # The first message is the metadata header, not a node
-        metadata = GlobalMetadata()
-        decodeMessage(handle, metadata)
-        index.header = {a.name: _value(a) for a in metadata.attr}
-        # The version is a field of the message, not an attribute
-        if metadata.version:
-            index.header["version"] = metadata.version
+        self.read_header(cast(BinaryIO, handle))
         expected = index.expected_nodes
         start = time.perf_counter()
         seen = 0
@@ -229,8 +362,16 @@ class IndexBuilder:
         index.name[node_id] = sys.intern(node.name)
         # Most nodes have no dependencies; skip building a tuple for them
         ctrl, data = node.ctrl_deps, node.data_deps
-        index.ctrl_deps[node_id] = tuple(ctrl) if ctrl else ()
-        index.data_deps[node_id] = tuple(data) if data else ()
+        if ctrl:
+            index.ctrl_deps[node_id] = tuple(ctrl)
+            index.forward_ctrl |= max(ctrl) > node_id
+        else:
+            index.ctrl_deps[node_id] = ()
+        if data:
+            index.data_deps[node_id] = tuple(data)
+            index.forward_data |= max(data) > node_id
+        else:
+            index.data_deps[node_id] = ()
         # One pass over attributes: presence bits plus the few values rules read
         index.attr_mask[node_id] = self._add_attrs(node)
         families = self.dispatch.get(node.type)
@@ -241,46 +382,56 @@ class IndexBuilder:
         for family in families:
             family.add(node)
 
-    def _add_attrs(self, node: Node) -> int:
+    def plan_for(self, name: str) -> tuple[int, bool, str | None, int]:
+        """Build, once per attribute name, everything the node loop needs."""
+        bits = self.index.attr_bits
+        if name not in bits:
+            bits[name] = len(bits)
+        role = ROLES.get(name, ROLE_INT if name in TRACKED_ATTRS else ROLE_NONE)
+        entry = (1 << bits[name], name in PYTORCH_ATTRS, self.attr_kinds.get(name), role)
+        self.plan[name] = entry
+        return entry
+
+    def _add_attrs(self, node: Node) -> int:  # noqa: C901 - the hot loop stays inline
         """Record attribute facts of one node; return its presence mask."""
         index = self.index
         node_id = node.id
         mask = 0
-        names: set[str] = set()
         bad = pytorch = False
-        kinds, bits = self.attr_kinds, index.attr_bits
-        for attr in node.attr:
+        plan = self.plan
+        attrs = node.attr
+        for attr in attrs:
             name = attr.name
-            pytorch |= name in PYTORCH_ATTRS
-            bit = bits.get(name)
-            if bit is None:
-                bit = bits[name] = len(bits)
-            mask |= 1 << bit
-            names.add(name)
-            # Read the value kind only for attributes that a rule checks
-            if name in kinds:
-                bad |= attr.WhichOneof("value") != kinds[name]
-            if name in TRACKED_ATTRS:
-                self._track(node_id, name, attr)
-        # A repeated name shrinks the set below the attribute count
-        bad |= len(names) != len(node.attr)
+            entry = plan.get(name) or self.plan_for(name)
+            bit, is_pytorch, kind, role = entry
+            mask |= bit
+            pytorch |= is_pytorch
+            # Untracked attributes without a declared kind need no value read
+            if not (kind or role):
+                continue
+            which = attr.WhichOneof("value")
+            if kind:
+                bad |= which != kind
+            if role == ROLE_INT:
+                if which == "int64_val":
+                    values = index.int_attrs.get(name)
+                    if values is None:
+                        values = index.int_attrs[name] = {}
+                    values[node_id] = attr.int64_val
+            elif role == ROLE_STREAM:
+                index.stream[node_id] = attr.int64_val
+            elif role == ROLE_CPU_OP:
+                index.cpu_op[node_id] = bool(getattr(attr, which)) if which else False
+            elif role == ROLE_SCHEMA:
+                schema = getattr(attr, which) if which else None
+                if schema:  # empty schema is absent
+                    index.op_schema[node_id] = sys.intern(str(schema))
+        # A repeated name sets its bit twice, so the set bits fall short
+        bad |= mask.bit_count() != len(attrs)
         if bad:
             index.bad_attr.add(node_id)
         index.pytorch_nodes += pytorch
         return mask
-
-    def _track(self, node_id: int, name: str, attr: object) -> None:
-        """Store the value of an attribute that rules read."""
-        index = self.index
-        if name == STREAM:
-            index.stream[node_id] = attr.int64_val  # type: ignore[attr-defined]
-        elif name == IS_CPU_OP:
-            index.cpu_op[node_id] = bool(_value(attr))
-        elif name == OP_SCHEMA:
-            if _value(attr):  # empty schema is absent
-                index.op_schema[node_id] = sys.intern(str(_value(attr)))
-        elif attr.WhichOneof("value") == "int64_val":  # type: ignore[attr-defined]
-            index.int_attrs.setdefault(name, {})[node_id] = attr.int64_val  # type: ignore[attr-defined]
 
 
 def _value(attr: object) -> object:
