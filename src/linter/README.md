@@ -73,14 +73,16 @@ chakra_linter traces/ --report-output report.md
 - Use cases (full definitions live in [linter.toml](linter.toml); the report prints the same text):
   - **Replay:** re-executes operators; requires collective and point-to-point communication attributes, read from the host-side `record_param_comms` operators (no device-side communication node needed), and replay units: the outermost CPU nodes (`is_cpu_op` true) that carry a non-empty `op_schema`, with I/O that fits it. Replay runs a unit with its whole subtree, so descendants are not graded. GPU kernels need no schema; replay runs the CPU operator that launches them. Durations may be zero, because replay runs the operator rather than modeling its time.
   - **Simulator:** models timing from the graph; requires communication attributes and a duration or I/O for each compute node.
-  - **Analysis:** reads timing and structure; requires nonzero durations and a device link.
+  - **Analysis:** reads timing and structure; requires nonzero durations, a device link, and capture metadata (`pid`, `time`, `start_ts`, `finish_ts`).
 - Synthetic traces skip the timing and Kineto checks, so they favor simulator suitability. No separate flag applies.
 - Example: a replay unit lacks `op_schema` but has a duration above zero. Replay cannot call it; simulator and analysis are `READY`.
 - A replay unit with an `op_schema` and readable I/O that fits the schema is replayable, whatever its duration.
 
 ## Architecture
 
-- One pass over the `.et` file feeds every rule family; no rule re-reads the file.
+- One logical pass over the `.et` file feeds every rule family; no rule re-reads the file.
+- A trace of 32 MiB or more splits into byte ranges of whole nodes. Worker processes decode the ranges, each with fresh families, and the linter merges the results in file order.
+- The linter falls back to one process for a smaller trace, a gzip trace, or a node ID that repeats across ranges. The result never depends on the worker count.
 - Each rule's text and severity sit in the `@rule` decorator of its check in `*_rules.py`.
 - Each use case's text, the rules it reads and its severity overrides sit in [linter.toml](linter.toml).
 - Global rule settings (`enabled`, `severity`, `message`, `exempt`) sit in the `[rules.<selector>]` tables of the same file.
@@ -90,13 +92,16 @@ chakra_linter traces/ --report-output report.md
 |--------|-----|
 | `linter.py` | Orchestrates the run: builds the families, collects hits, handles the CLI. |
 | `*_rules.py` | One rule family each; fills accumulators and returns hits. |
-| `index_builder.py` | Makes the single pass and holds the shared `TraceIndex`. |
+| `index_builder.py` | Makes the pass over one trace or one byte range, merges range results, and holds the shared `TraceIndex`. |
+| `parallel.py` | Splits a large trace into byte ranges, decodes them in worker processes, and yields the results in file order. |
+| `rule_family.py` | Defines the `@rule` decorator, `Hit`, the `RuleFamily` base class, and the family registry. |
+| `sampling.py` | Keeps a few sample node IDs per defect. |
 | `grading.py` | Grades gaps per use case: gap levels and `TraceResult`; reads the use cases from `linter.toml`. |
 | `linter_config.py` | Loads and validates `linter.toml`; maps a rule and severity to an impact per use case, honoring its severity overrides. |
 | `linter.toml` | Holds the global rule settings and each use case: the rules it reads, in `suitable` and `review` lists, and its severity overrides. |
 | `messages.py` | Fills message templates from the rule catalog. |
-| `reports.py` | Renders markdown, HTML, stylish CLI, JSON, and SARIF output. |
-| `rule_config.py` | Defines `Rule`, validates it, and applies rule setting overrides. |
+| `reports.py` | Renders markdown and HTML reports, stylish CLI text, JSON, SARIF, and the `--list-rules` and `--list-use-cases` output. |
+| `rule_config.py` | Defines `Rule` and `PLACEHOLDERS`, validates them, and applies rule setting overrides. |
 | `catalog.py` | Imports every family and lists the shipped rules in report order. |
 
 - A hit carries a severity: `fatal` stops the scan; `error`, `warning`, and `info` show the message; `pass` shows nothing. For suitability, `info` counts as `pass`: it lowers no use case impact. A use case reads a rule through its `suitable` or `review` list: a `suitable` rule gives `NOT SUITABLE` at `error` and `REVIEW` at `warning`; a `review` rule gives `REVIEW` at either severity.
@@ -113,7 +118,7 @@ sequenceDiagram
     participant CLI as linter.py<br/>main, scan_trace
     participant CFG as rule_config.py, catalog.py<br/>Rule, overrides, shipped rules
     participant FAM as *_rules.py<br/>RuleFamily subclasses
-    participant IDX as index_builder.py<br/>IndexBuilder, TraceIndex
+    participant IDX as index_builder.py, parallel.py<br/>IndexBuilder, TraceIndex, shards
     participant POL as grading.py, messages.py<br/>gap policy, render
 
     CLI->>CFG: shipped_rules(), apply_overrides()
@@ -127,10 +132,11 @@ sequenceDiagram
     FAM->>CFG: import time: check_rule() validates each @rule
 
     rect rgb(255, 224, 178)
-    Note over FAM: EXTEND 2: add an @rule("ID") method to a family,<br/>or a new @register RuleFamily subclass<br/>with a unique order, and scan_trace picks it up
+    Note over FAM: EXTEND 2: add an @rule("ID") method to a family,<br/>or a new @register RuleFamily subclass<br/>with a unique order and a merge method,<br/>and scan_trace picks it up
     end
 
-    CLI->>IDX: IndexBuilder(path, families).build()
+    CLI->>IDX: IndexBuilder(path, families).build(jobs)
+    Note over IDX: a large trace splits into byte ranges,<br/>workers decode them, results merge in file order
 
     loop once per node (the only read of the file)
         IDX->>IDX: decode node, fill TraceIndex facts
@@ -168,10 +174,11 @@ sequenceDiagram
 | Reword or re-grade rule | Its `@rule(...)` arguments in `*_rules.py`                                               |
 | New placeholder       | `PLACEHOLDERS` in `rule_config.py`, before use in a message                                |
 | New rule, existing family | `@rule("ID", ...)` method in `*_rules.py` with name, severity, message and description; list the ID in `linter.toml` |
-| New family            | New `*_rules.py` with `@register` subclass; import it and add its ID prefix in `catalog.py` |
+| New family            | New `*_rules.py` with `@register` subclass and a `merge` method; import it and add its ID prefix in `catalog.py` |
 | New shared fact       | Field on `TraceIndex`, filled in `IndexBuilder`; never a per-family node copy              |
 
 - `add` runs once per node; keep only counters, samples, and scalars.
+- `merge` folds in the family of the next byte range; a family that reads nodes must override it, and the merged result must equal that of one pass.
 - `finish` runs once after the pass; resolve cross-node checks there.
 - A family never retains `node`.
 
@@ -190,8 +197,6 @@ sequenceDiagram
     severity=ERROR,
     message="{count} nodes have the defect",
     description="What the rule checks and why it matters.",
-    replay=NOT_SUITABLE,
-    analysis=REVIEW,
 )
 def example(self, index: TraceIndex) -> list[Hit]: ...
 ```
@@ -206,6 +211,7 @@ def example(self, index: TraceIndex) -> list[Hit]: ...
 | `enabled`     | No       | Default `True`; `False` drops the rule's findings before grading.   |
 | `required`    | No       | `True` for rules that cannot be disabled or re-graded. |
 | `exempt`      | No       | Shell-style name patterns exempt from the check.                    |
+| `noun`        | No       | Singular and plural of what the finding counts; default `("node", "nodes")`. |
 
 - The ID prefix groups rules by area. `chakra_linter --list-rules` shows every rule.
 - IDs stay stable and are never reused for a different rule.
@@ -261,9 +267,16 @@ One rule ID links a Hit to its outputs.
 - `tests/linter/test_rule_inventory.py` confirms that the catalog and the CLI agree.
 - `tests/linter/test_rule_overrides.py` covers the override syntax, the `[rules.*]` tables and their errors.
 - `tests/linter/test_linter_config.py` covers use case loading and per-use-case severity.
+- `tests/linter/test_parallel_scan.py` confirms that a multiprocess scan equals a one-process scan.
 
 ### Usage
 
+- `paths` lists traces or directories; a directory yields its `.et` files, and `--recursive` descends into subdirectories.
+- `--report-output FILE` writes the report to `FILE`, or `-` for stdout; without it, no report is written.
+- `--report-format {markdown,html}` selects the report format; the default is `markdown`.
+- `--cli-color {auto,always,never}` colors the CLI output; `auto` colors a terminal only.
+- `--cli-output FILE` also saves the uncolored CLI output to `FILE`.
+- `--cli-format {text,json,sarif}` selects the format of the `--cli-output` file; the default is `text`.
 - `--list-rules` prints every rule with its severity and enabled state, as overridden for the run, then exits. A trailing `(set: ...)` names each field that differs from the shipped default.
 - `--list-use-cases` prints each use case with its ID, a one-line summary, the rules it reads in `suitable` and `review`, and its severity overrides, as loaded from `--config`, then exits.
 - `--config FILE` reads the use cases and rule settings from `FILE`, in the format of `linter.toml`; copy the shipped file to start. A custom file replaces the shipped use cases.
@@ -316,36 +329,3 @@ chakra_linter traces/ --set KIN001.enabled=false --set STO007.severity=info
 - Consumers of the output, such as SARIF dashboards, key on the rule ID. Record any renumbering in the release notes.
 - Run the linter continuously against current traces so that a stale setting surfaces as a warning.
 - Run the linter tests after every change.
-
-## Backlog
-
-### Linter: Rule Metadata Concepts
-
-The linter dropped four concepts because the project never defined them.
-
-- Each concept needs a definition, an owner, and an output that uses it before reintroduction.
-- The removed implementation lived in `src/linter` (`rules.toml`, `rules.schema.json`, `rule_config.py`, `consumer.py`, `reports.py`).
-
-#### Group
-
-- **Intent:** assign each rule to an evidence area: `TIMING`, `KINETO`, `COMM`, `OP_SCHEMA`, `IO`, `META`, `ATTR`.
-- **Gap:** no report section grouped findings by it; the rule ID prefix already groups rules.
-- **Open question:** define how groups differ from the rule ID prefixes.
-
-#### Level
-
-- **Intent:** label how far a group falls short, such as `ABSENT`, `PARTIAL`, `UNLINKED`, `INCOMPLETE`, `NONE`.
-- **Gap:** the label did not feed any verdict. The config file already sets the verdict.
-- **Open question:** define a closed vocabulary and the rule that picks the worst level per group.
-
-#### Check
-
-- **Intent:** mark an integrity defect (`DECODE`, `CONTENT`, `SCHEMA`, `DAG`) and report a trace-wide integrity result of `PASS` or `FAIL`.
-- **Gap:** the CLI never showed integrity. Integrity rules already set `NOT SUITABLE` for every use case.
-- **Open question:** decide whether integrity is a separate verdict or only a rule family.
-
-#### Remediation
-
-- **Intent:** attach a next step to each finding, shared per group and level or overridden per rule.
-- **Gap:** only the report printed next steps; the CLI never did, and the text was written without review.
-- **Open question:** define the audience, the wording standard, and whether the CLI shows it.
