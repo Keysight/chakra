@@ -66,7 +66,7 @@ CI calls these recipes. Each workflow installs `uv` and `just`, then runs `just 
 | `just lint-scripts` | Lints the shell scripts in `scripts/` with shellcheck. | - |
 | `just types` | Type checks with pyright. | `python_lint.yml` |
 | `just test` | Runs the unit tests. Add pytest options after the name, for example `just test -k trace_link`. | `python_tests.yml` |
-| `just coverage` | Runs the capture tests with branch coverage. It fails when coverage of `src/capture` is below `fail_under` in `pyproject.toml`. A later task raises the limit. | - |
+| `just coverage` | Runs the capture tests with branch coverage. It fails when coverage of `src/capture` is below `fail_under` in `pyproject.toml`. The limit is 95. It must not go down. | - |
 | `just test-integration` | Runs the tests marked `integration`. They start child processes. | - |
 | `just test-slow` | Runs the slow tests. They need a network. They build the package as an editable install, as a wheel that has a file left out, as a wheel whose version does not come from the git tag, and as a wheel without the `capture` extra. They also check that `just proto-check` catches a changed `.proto` file. | - |
 | `just gen-proto` | Generates the protobuf modules in `schema/protobuf/` from the `.proto` files. It needs a network. | - |
