@@ -5,7 +5,6 @@ import warnings
 
 import pytest
 import torch
-from chakra.src.capture.storage import marks
 from chakra.src.capture.storage._state import suppress_capture
 from chakra.src.capture.storage.dataset_wrapper import wrap_dataset
 from torch.utils.data import DataLoader, Dataset
@@ -78,25 +77,6 @@ def test_wrap_sets_thread_local_dataset_idx_during_call(monkeypatch):
     ds = wrap_dataset(_Probe())
     ds[7]
     assert seen == [7]
-
-
-class _MarkRecorder(marks.Listener):
-    def __init__(self):
-        self.seen: list[tuple] = []
-
-    def on_enter(self, kind, ident, fields):
-        self.seen.append(("enter", kind, ident))
-
-    def on_exit(self, kind, ident, fields):
-        self.seen.append(("exit", kind, ident))
-
-
-@pytest.fixture
-def recorder():
-    recorder = _MarkRecorder()
-    marks.subscribe(recorder)
-    yield recorder
-    marks.unsubscribe(recorder)
 
 
 def test_a_suppressed_getitem_returns_the_item_and_sends_nothing(monkeypatch, recorder):

@@ -21,7 +21,6 @@ import pytest
 from chakra.src.capture.storage._patterns import KIND_GLOBAL_METADATA, parse
 from chakra.src.capture.storage.trace_merge import merge_per_rank
 
-_CHILD = Path(__file__).with_name("_capture_child.py")
 _TIMEOUT_SECONDS = 180
 _WORLD_SIZE = 2
 _NUM_ITEMS = 8
@@ -34,7 +33,9 @@ pytestmark = pytest.mark.skipif(
 
 def _run_ranks(out: Path, init_method: str) -> list[dict[str, Any]]:
     """Start both ranks together. Return what each rank printed on its last line."""
-    commands = [[sys.executable, str(_CHILD), "ddp", str(out), "--init-method", init_method]] * _WORLD_SIZE
+    commands = [
+        [sys.executable, str(_capture_child.CHILD_PATH), "ddp", str(out), "--init-method", init_method]
+    ] * _WORLD_SIZE
     envs = [{**os.environ, "RANK": str(rank), "WORLD_SIZE": str(_WORLD_SIZE)} for rank in range(_WORLD_SIZE)]
     try:
         done = _capture_child.run_children(commands, envs=envs, timeout=_TIMEOUT_SECONDS)
@@ -43,7 +44,7 @@ def _run_ranks(out: Path, init_method: str) -> list[dict[str, Any]]:
     seen = []
     for rank, result in enumerate(done):
         assert result.returncode == 0, f"rank {rank} exited with {result.returncode}\nstderr:\n{result.stderr}"
-        seen.append(json.loads(result.stdout.strip().splitlines()[-1]))
+        seen.append(_capture_child.last_json_line(result.stdout))
     return seen
 
 

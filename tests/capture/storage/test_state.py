@@ -3,7 +3,7 @@
 import threading
 
 import pytest
-from chakra.src.capture.storage import _emit, marks
+from chakra.src.capture.storage import _emit
 from chakra.src.capture.storage._state import (
     capture_suppressed,
     get_backend_hint,
@@ -68,25 +68,6 @@ def test_state_is_thread_local():
     set_batch_id(None)
 
 
-class _MarkRecorder(marks.Listener):
-    def __init__(self):
-        self.seen: list[tuple] = []
-
-    def on_enter(self, kind, ident, fields):
-        self.seen.append(("enter", kind, ident))
-
-    def on_exit(self, kind, ident, fields):
-        self.seen.append(("exit", kind, ident))
-
-
-@pytest.fixture
-def recorded_marks():
-    recorder = _MarkRecorder()
-    marks.subscribe(recorder)
-    yield recorder
-    marks.unsubscribe(recorder)
-
-
 @pytest.fixture
 def fresh_metadata_flag():
     """Start with no trace identity and no metadata region emitted, as after a new enable. Give the identity back."""
@@ -143,12 +124,12 @@ _EMITTERS = [
 
 @pytest.mark.parametrize("emitter", _EMITTERS)
 @pytest.mark.usefixtures("fresh_metadata_flag")
-def test_a_suppressed_emit_sends_no_region_and_no_mark(monkeypatch, capture_record_function, recorded_marks, emitter):
+def test_a_suppressed_emit_sends_no_region_and_no_mark(monkeypatch, capture_record_function, recorder, emitter):
     captured = capture_record_function(monkeypatch)
     with suppress_capture():
         emitter()
     assert captured.names() == []
-    assert recorded_marks.seen == []
+    assert recorder.seen == []
 
 
 # Not _call_emit_fs_op_result: alone it has no enclosing fs span, so names() raises ValueError in the fold.
