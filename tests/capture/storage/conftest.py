@@ -5,15 +5,39 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
+from chakra.src.capture.storage import _state
 from chakra.src.capture.storage.fs_op_result import fold_fs_op_results
 
 # torch is the optional ``capture`` extra. Without it, collect none of these tests, except the storage pass tests:
 # the pass needs no torch.
 if importlib.util.find_spec("torch") is None:
     collect_ignore = [p.name for p in Path(__file__).parent.glob("test_*.py") if p.name != "test_storage_pass.py"]
+
+
+@pytest.fixture(autouse=True)
+def _reset_capture_state():
+    """Reset the state that a test can leave behind. It does not uninstall a hook: a hook that stays is a test bug."""
+    yield
+    _state.set_trace_identity(None, None)
+    _state.set_worker_id(None)
+    _state.set_rank(None)
+    _state.set_world_size(None)
+    _state.set_batch_id(None)
+    # batch_sync needs torch, so do not import it here. Reset it only when a test loaded it.
+    batch_sync = sys.modules.get("chakra.src.capture.storage.batch_sync")
+    if batch_sync is not None:
+        batch_sync.set_loader_number(0)
+        batch_sync.set_iterator_number(0)
+        batch_sync.set_task_index(0)
+    # The same for the loader counter of the tracker.
+    tracker: Any = sys.modules.get("chakra.src.capture.storage.dataloader_tracker")
+    if tracker is not None:
+        tracker._LOADER_COUNT = 0
 
 
 class CapturedNames:
