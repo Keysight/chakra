@@ -5,6 +5,7 @@ import sys
 
 import pytest
 from chakra.src.capture.storage import marks
+from chakra.src.capture.storage._state import set_trace_identity
 from chakra.src.capture.storage.enable import disable_storage_capture, enable_storage_capture
 
 
@@ -378,8 +379,7 @@ def test_enable_sends_the_rank_scope_mark_first(tmp_path):
 def test_a_failed_enable_keeps_the_backend_hint_and_target_of_before(monkeypatch):
     import chakra.src.capture.storage.enable as e
 
-    enable_storage_capture(backend_hint="local", target="a")
-    disable_storage_capture()
+    set_trace_identity("local", "a")
     monkeypatch.setattr(e, "install_batch_sync", _fail)
     try:
         with pytest.raises(OSError, match="no such device"):
@@ -538,3 +538,12 @@ def test_scope_devs_are_encoded_as_major_shifted_by_20_plus_minor(sys_root, monk
     _fake_sys(sys_root)
     monkeypatch.setattr(e, "os", _OsWithFakeStat())
     assert e._scope_devs_for(str(tmp_path)) == [(8 << 20) | 0, (8 << 20) | 1]
+
+
+def test_disable_clears_the_backend_hint_and_the_target():
+    from chakra.src.capture.storage.enable import current_backend_hint, current_target
+
+    enable_storage_capture(backend_hint="nvmeof_tcp", target="192.0.2.10:4420")
+    disable_storage_capture()
+    assert current_backend_hint() is None
+    assert current_target() is None

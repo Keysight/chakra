@@ -214,6 +214,7 @@ def disable_storage_capture() -> None:
     if not _ENABLED:
         return
     _uninstall_all()
+    set_trace_identity(None, None)
     _ENABLED = False
 
 
