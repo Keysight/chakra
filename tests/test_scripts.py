@@ -224,7 +224,7 @@ def test_wheel_check_catches_a_wheel_without_the_capture_extra(tmp_path: Path) -
     stale.mkdir()
     (stale / "PKG-INFO").write_text("Metadata-Version: 2.1\nName: mlc-chakra\nVersion: 0\nProvides-Extra: capture\n")
     pyproject = copy / "pyproject.toml"
-    extra = '[project.optional-dependencies]\ncapture = ["torch>=2.1"]\n'
+    extra = '[project.optional-dependencies]\ncapture = ["torch>=2.4"]\n'
     assert extra in pyproject.read_text()
     pyproject.write_text(
         pyproject.read_text().replace(extra, '[project.optional-dependencies]\nother = ["graphviz"]\n')

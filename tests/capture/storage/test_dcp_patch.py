@@ -8,6 +8,7 @@ suppression of the per-write-item torch.save bracketing, and an fsync marker
 emitted from outside any dataset region.
 """
 
+import inspect
 import os
 import sys
 
@@ -18,6 +19,9 @@ from chakra.src.capture.storage import dcp_patch
 from chakra.src.capture.storage._patterns import parse
 from chakra.src.capture.storage._state import suppress_capture
 from chakra.src.capture.storage.enable import disable_storage_capture, enable_storage_capture
+
+# Read at import, before a test patches dcp.save. Older torch finds a missing process group itself.
+_SINGLE_PROCESS = {"no_dist": True} if "no_dist" in inspect.signature(dcp.save).parameters else {}
 
 
 @pytest.fixture
@@ -30,14 +34,14 @@ def captured(monkeypatch, capture_record_function):
 def saved(captured, tmp_path):
     """One single-process dcp.save of a two-tensor state dict, captured.
 
-    no_dist keeps it off a process group; the write path under test is the same
+    ``_SINGLE_PROCESS`` keeps it off a process group; the write path under test is the same
     one every rank runs.
     """
     checkpoint_dir = tmp_path / "checkpoint"
     enable_storage_capture(checkpoint_root=checkpoint_dir.as_posix())
     try:
         state_dict = {"w": torch.ones(1024, 128), "b": torch.zeros(4096)}
-        dcp.save(state_dict, checkpoint_id=checkpoint_dir.as_posix(), no_dist=True)
+        dcp.save(state_dict, checkpoint_id=checkpoint_dir.as_posix(), **_SINGLE_PROCESS)
     finally:
         disable_storage_capture()
     return captured, checkpoint_dir
@@ -144,7 +148,7 @@ def test_a_suppressed_dcp_save_writes_the_checkpoint_and_sends_nothing(captured,
     enable_storage_capture(checkpoint_root=checkpoint_dir.as_posix())
     try:
         with suppress_capture():
-            dcp.save({"w": torch.ones(8)}, checkpoint_id=checkpoint_dir.as_posix(), no_dist=True)
+            dcp.save({"w": torch.ones(8)}, checkpoint_id=checkpoint_dir.as_posix(), **_SINGLE_PROCESS)
     finally:
         disable_storage_capture()
     assert not [n for n in captured.names() if n.startswith("checkpoint|")]
