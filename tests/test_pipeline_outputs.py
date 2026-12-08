@@ -9,6 +9,7 @@ request that regenerates them.
 """
 
 import json
+import logging
 import sys
 import tarfile
 import tempfile
@@ -121,6 +122,29 @@ def test_linked_trace_matches_the_reference(work: Path, linked: Path) -> None:
     assert not diff, "chakra_trace_link output differs from the reference:\n" + "\n".join(diff)
 
 
+def test_trace_without_profiler_step_links(work: Path, linked: Path) -> None:
+    """A Kineto trace from profiler.start()/stop() has no ProfilerStep events. Linking still works (issue #162)."""
+    with open(work / "simple" / "device.0.json") as f:
+        device = json.load(f)
+    device["traceEvents"] = [e for e in device["traceEvents"] if not e.get("name", "").startswith("ProfilerStep")]
+    stripped = work / "no_profiler_step" / "device.0.json"
+    stripped.parent.mkdir(parents=True, exist_ok=True)
+    stripped.write_text(json.dumps(device))
+    out = work / "no_profiler_step" / "linked.0.json"
+
+    TraceLinker().link(0, str(work / "simple" / "host.0.json"), str(stripped), str(out))
+
+    with open(out) as a, open(linked) as b:
+        no_step, with_step = json.load(a), json.load(b)
+
+    # Without ProfilerStep, the sync dependencies and the ProfilerStep node matches are lost. The GPU ops stay.
+    def gpu_ops(trace: Dict[str, Any]) -> List[str]:
+        return sorted(n["name"] for n in trace["nodes"] if n.get("cat") in ("kernel", "gpu_memcpy"))
+
+    assert gpu_ops(no_step), "the fixture has GPU ops, so the output must have them"
+    assert gpu_ops(no_step) == gpu_ops(with_step)
+
+
 def test_linked_trace_converts_to_the_reference_et(work: Path, linked: Path) -> None:
     out = _convert(linked, work / "out" / "linked.0.et")
     diff = first_differences(decode_et(out), decode_et(work / "references" / "simple_onerank" / "linked.0.et"))
@@ -157,6 +181,29 @@ def test_linking_does_not_modify_the_parsed_host_trace(work: Path, tmp_path: Pat
         )
     ((trace, before),) = traces
     assert json.dumps(trace.raw, sort_keys=True) == before
+
+
+def test_linking_on_a_terminal_shows_progress_and_writes_the_same_output(
+    work: Path, linked: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tty
+) -> None:
+    monkeypatch.setattr(sys, "stderr", tty)
+    out = tmp_path / "linked.json"
+    TraceLinker().link(0, str(work / "simple" / "host.0.json"), str(work / "simple" / "device.0.json"), str(out))
+    assert "Mapping host ops: 100% (" in tty.getvalue()
+    assert "Building output: 100% (" in tty.getvalue()
+    with open(out) as a, open(linked) as b:
+        assert json.load(a) == json.load(b)
+
+
+def test_linking_logs_each_slow_phase_in_order(work: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
+    out = tmp_path / "linked.json"
+    TraceLinker().link(0, str(work / "simple" / "host.0.json"), str(work / "simple" / "device.0.json"), str(out))
+    phases = ["Loading the host trace", "Loading the device trace", "Enforcing inter-thread order"]
+    phases += ["Running the critical path analysis", "Writing the output file"]
+    messages = [r.getMessage() for r in caplog.records if r.name == "root"]
+    positions = [next(i for i, m in enumerate(messages) if m.startswith(p)) for p in phases]
+    assert positions == sorted(positions)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

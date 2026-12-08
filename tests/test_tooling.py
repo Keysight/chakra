@@ -116,6 +116,15 @@ def test_importing_the_schema_does_not_change_sys_path(tmp_path: Path) -> None:
     subprocess.run([sys.executable, "-c", code], check=True, cwd=tmp_path)
 
 
+def test_git_archives_carry_the_version() -> None:
+    # A GitHub zip download has no .git. git fills in .git_archival.txt instead, and setuptools-scm reads the version
+    # from its describe-name. Without export-subst the file keeps its placeholders and the build gets version 0.0.
+    assert ".git_archival.txt export-subst" in (ROOT / ".gitattributes").read_text().splitlines()
+    archival = (ROOT / ".git_archival.txt").read_text()
+    assert "node: $Format:%H$" in archival
+    assert "describe-name: $Format:%(describe:tags=true,match=v[0-9]*)$" in archival
+
+
 # Slow: builds the package. It needs uv and network. Run it with CHAKRA_TEST_SLOW=1.
 @pytest.mark.skipif(
     os.environ.get("CHAKRA_TEST_SLOW") != "1" or shutil.which("uv") is None,
@@ -126,7 +135,9 @@ def test_editable_install_builds_and_imports(tmp_path: Path) -> None:
     python = venv / "bin" / "python"
     subprocess.run(["uv", "venv", "-q", "--python", "3.11", str(venv)], check=True)
     subprocess.run(["uv", "pip", "install", "-q", "--python", str(python), "-e", str(ROOT)], check=True)
-    subprocess.run([str(python), "-c", "import chakra.schema.protobuf.et_def_pb2"], check=True)
+    # chakra must stay a namespace package: an __init__.py in it would hide chakra.src.* from an editable install.
+    check = "import chakra.schema.protobuf.et_def_pb2, chakra.src.converter.converter, chakra.version"
+    subprocess.run([str(python), "-c", check], check=True)
 
 
 @COUPLED
@@ -140,6 +151,10 @@ def test_dev_group_pins_equal_requirements_dev() -> None:
     assert pins == _requirements_dev()
 
 
+# install_baseline.yml measures the install as it was before #233, which had no uv (#236).
+SETUP_PYTHON_WORKFLOWS = {"install_baseline.yml"}
+
+
 @COUPLED
 def test_uv_python_matches_ci_and_requires_python() -> None:
     # `just` runs uv with this Python, in CI too. A workflow must not pick another one, except the clean-install matrix.
@@ -147,7 +162,8 @@ def test_uv_python_matches_ci_and_requires_python() -> None:
     assert match is not None
     version = match.group(1)
     for name, text in _workflow_texts().items():
-        assert "actions/setup-python" not in text, f"{name}: uv provides Python, not setup-python"
+        if name not in SETUP_PYTHON_WORKFLOWS:
+            assert "actions/setup-python" not in text, f"{name}: uv provides Python, not setup-python"
         assert "UV_PYTHON" not in text, f"{name} overrides the Python of the justfile"
     matrix = re.search(r"python-version:\s*\[([^\]]*)\]", _workflow_texts()["clean_install_tests.yml"])
     assert matrix is not None
