@@ -47,6 +47,14 @@ def test_list_rules_shows_effective_settings_and_marks_overrides(capsys) -> None
     assert "(set:" not in lines["STO006"]
 
 
+def test_list_use_cases_shows_each_case(capsys) -> None:
+    assert linter.main(["--list-use-cases"]) == 0
+    out = capsys.readouterr().out
+    assert "SUI001  Replay" in out
+    assert "Suitable (" in out and "Review (" in out
+    assert out.rstrip().endswith("3 use cases")
+
+
 def test_paths_required_without_list_rules() -> None:
     with pytest.raises(SystemExit) as exc:
         linter.main([])

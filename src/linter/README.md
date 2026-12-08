@@ -265,6 +265,7 @@ One rule ID links a Hit to its outputs.
 ### Usage
 
 - `--list-rules` prints every rule with its severity and enabled state, as overridden for the run, then exits. A trailing `(set: ...)` names each field that differs from the shipped default.
+- `--list-use-cases` prints each use case with its ID, a one-line summary, the rules it reads in `suitable` and `review`, and its severity overrides, as loaded from `--config`, then exits.
 - `--config FILE` reads the use cases and rule settings from `FILE`, in the format of `linter.toml`; copy the shipped file to start. A custom file replaces the shipped use cases.
 - `--set SELECTOR.FIELD=VALUE` overrides one field for one run; it repeats and wins over the config file.
   - `SELECTOR` is a rule ID, name, or prefix, such as `DAG`.

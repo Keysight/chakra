@@ -502,6 +502,28 @@ def rule_inventory(rules: dict[str, Rule], disabled: frozenset[str]) -> str:
     return "\n".join(lines)
 
 
+def use_case_inventory(use_cases: dict[str, UseCase], color: bool = False) -> str:
+    """List each use case: summary, rules it reads, severity overrides."""
+    blocks = []
+    for case in use_cases.values():
+        first = case.description.strip().splitlines()[0]
+        # Drop the "Suitability (key) for Name:" lead-in when present
+        summary = first.split(": ", 1)[-1]
+        summary = summary[:1].upper() + summary[1:]
+        head = f"{paint(case.id, '2', color)}  {paint(case.name, '1;4', color)}"
+        lines = [head, f"  {summary}"]
+        for label, rules, style in (("Suitable", case.suitable, "31"), ("Review", case.review, "33")):
+            ids = " ".join(sorted(rules)) or "none"
+            lines.append(f"  {paint(f'{label} ({len(rules)}):', style, color)} {ids}")
+        overrides = " ".join(
+            paint(f"{k}={v}", FINDING_STYLE.get(v, "2"), color) for k, v in sorted(case.severity.items())
+        )
+        lines.append(f"  {paint('Severity overrides:', '36', color)} {overrides or 'none'}")
+        blocks.append("\n".join(lines))
+    blocks.append(paint(plural(len(use_cases), "use case"), "2", color))
+    return "\n\n".join(blocks)
+
+
 REPORT_FORMATS = {
     "markdown": lambda results, rules, disabled: render_report(results, rules, disabled),
     "html": lambda results, rules, disabled: render_html(render_report(results, rules, disabled, as_html=True)),

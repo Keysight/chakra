@@ -25,7 +25,7 @@ from .linter_config import LINTER_FILE, UseCase, load_rule_settings, load_use_ca
 from .messages import TRACE_VALUES, Message, Messages, default_messages, remember, render, rule_messages
 from .parallel import default_jobs
 from .replay_rules import exempt_matcher
-from .reports import CLI_FORMATS, REPORT_FORMATS, rule_inventory, stylish_block, stylish_summary, trace_findings
+from .reports import CLI_FORMATS, REPORT_FORMATS, rule_inventory, stylish_block, stylish_summary, trace_findings, use_case_inventory
 from .rule_config import Rule, RuleConfigError, apply_overrides
 from .rule_family import ERROR, FATAL, INFO, PASSED, Hit, build_families
 
@@ -234,6 +234,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="list every rule with its effective settings, then exit",
     )
+    parser.add_argument(
+        "--list-use-cases",
+        action="store_true",
+        help="list every use case with the rules it reads, then exit",
+    )
     return parser
 
 
@@ -282,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     logging.basicConfig(level=args.log_level.upper(), format="%(levelname)s: %(message)s", force=True)
-    if not args.paths and not args.list_rules:
+    if not args.paths and not (args.list_rules or args.list_use_cases):
         parser.error("the following arguments are required: paths")
 
     # Fail before any scan when the rule file or overrides are unusable
@@ -299,6 +304,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.list_rules:
         print(rule_inventory(rules, disabled))
+        return 0
+    if args.list_use_cases:
+        color = args.cli_color == "always" or (args.cli_color == "auto" and sys.stdout.isatty())
+        print(use_case_inventory(use_cases, color))
         return 0
 
     # The report on stdout replaces the CLI output
