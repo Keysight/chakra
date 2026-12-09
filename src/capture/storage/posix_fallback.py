@@ -42,6 +42,7 @@ from ._emit import emit_fs_op_result, storage_op_call
 from ._state import (
     capture_suppressed,
     get_dataset_idx,
+    in_checkpoint,
     suppress_capture,
 )
 
@@ -311,12 +312,15 @@ def _should_emit(file) -> bool:
     """
     Decide whether to emit a storage_op for `file`.
 
-    Decide whether to emit a storage_op for `file`. When a dataset_root or a
+    Always emit inside a checkpoint save: the shard writes of a save land under its
+    region, with or without a configured root. Outside a save, when a dataset_root or a
     checkpoint_root is configured, capture is SCOPED to files under them (the
     dataloader's dataset, the checkpoints it writes) — framework noise (.py
     imports, shared libs, site-packages) is skipped. With neither, fall back to
     dataset-region / unconditional mode.
     """
+    if in_checkpoint():
+        return True
     if _scoped_roots():
         return _in_scoped_root(file)
     return get_dataset_idx() is not None or _UNCONDITIONAL
