@@ -280,7 +280,8 @@ def apply_storage_pass(node_map: Dict[int, Node]) -> dict[str, str]:
     - ``batch|...`` and ``dataloader_sync|...`` become a DATA_OP_NODE with DATA_OP_DATALOADER. The fields are
       appended as attributes.
     - ``checkpoint|...`` becomes a DATA_OP_NODE with DATA_OP_CHECKPOINT. The fields are appended as attributes.
-    - ``chakra_global_metadata|...`` is removed. Its fields are returned.
+    - ``chakra_global_metadata|...`` is removed. Its fields are returned. The field ``worker_id`` is returned only
+      when every such node has the same one.
     - A node with another name and a ``storage_level`` attribute becomes a STORAGE_NODE with StorageInfo from its
       attributes.
 
@@ -290,12 +291,14 @@ def apply_storage_pass(node_map: Dict[int, Node]) -> dict[str, str]:
     """
     lifted_global: dict[str, str] = {"storage_schema": STORAGE_SCHEMA_VERSION}
     to_drop: list[int] = []
+    global_worker_ids: list[str | None] = []
 
     for nid, n in node_map.items():
         parsed = _parse(n.name)
         if parsed is not None:
             kind, fields = parsed
             if kind == _KIND_GLOBAL_METADATA:
+                global_worker_ids.append(fields.pop("worker_id", None))
                 lifted_global.update(fields)
                 to_drop.append(nid)
                 continue
@@ -322,6 +325,11 @@ def apply_storage_pass(node_map: Dict[int, Node]) -> dict[str, str]:
 
     for nid in to_drop:
         del node_map[nid]
+
+    # A merged trace has the node of main (no worker_id) and one node for each worker. Lift the
+    # worker_id only when every node has the same one: the trace of one worker alone.
+    if len(set(global_worker_ids)) == 1 and global_worker_ids[0] is not None:
+        lifted_global["worker_id"] = global_worker_ids[0]
 
     return lifted_global
 
