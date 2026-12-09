@@ -2,31 +2,61 @@ syntax = "proto3";
 
 package ChakraProtoMsg;
 
+import "kv.proto";
+
+message ExecutionPool {
+  uint64 pool_id = 1; // Unique within the recording.
+  uint64 capacity = 2; // Maximum simultaneous slot holders
+}
+
+message InferenceMetadata {
+  optional uint64 rank_count = 1;
+  KVMetadata kv = 2;
+  repeated ExecutionPool execution_pools = 3;
+  optional uint64 conversation_concurrency = 4;
+}
+
 // Inference lifecycle stages; the set member says which stage the node is.
+// A node holding one of the following messages opens a span:
+//   - InferenceRequestInfo
+//   - InferencePrefillStartInfo
+//   - InferenceDecodeStartInfo
+//   - InferencePrefillComputeInfo
+// closed by an EVENT_NODE with a corresponding start_id (see EventInfo in et_def.proto)
 message InferenceLifecycleInfo {
   oneof detail {
     InferenceRequestInfo request = 1;
     InferencePrefillStartInfo prefill_start = 2;
     InferenceDecodeStartInfo decode_start = 3;
+    // Prefill computation has a separate span to distinguish it from KV
+    // management within the prefill phase and carry computation-specific metadata.
+    // Decode has no equivalent because decode_start already provides the grouping
+    // and metadata currently needed.
+    InferencePrefillComputeInfo prefill_compute = 4;
   }
 }
 
-// An inference request is represented as a semantic subgraph.
-//
-// conversation_id is used to correlate requests within a conversation.
-//
-// This is done instead of using conversation subgraphs because those could obscure
-// scheduling, concurrency, interleaving, etc across conversatiions, even when using
-// timestamp heuristics.
+// The pair (conversation_id, turn_index) uniquely identifies a request.
+// turn_index establishes logical order within a conversation; it does not
+// by itself assert execution dependencies.
 message InferenceRequestInfo {
   string conversation_id = 1;
   uint64 turn_index = 2;
   uint64 input_token_count = 3;
+  // The request's input chunks, whether or not any cache operation touched them.
+  // A partial chunk with no recorded chunk_hash is left out.
+  repeated KVChunk input_chunks = 4;
 }
 
 message InferencePrefillStartInfo {}
 
-// Start of the decode phase.
+// Start of the decode phase; proxy for first-token production.
 message InferenceDecodeStartInfo {
   uint64 token_count = 1;
+}
+
+// Actual computation remains COMP_NODEs within the span this opens
+message InferencePrefillComputeInfo {
+  optional uint64 computed_token_count = 1;
+  optional uint64 cached_token_count = 2;
 }

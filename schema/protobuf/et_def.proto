@@ -107,6 +107,9 @@ message BytesList {
 message GlobalMetadata {
   string version = 1;
   repeated AttributeProto attr = 2;
+
+  // Presence identifies an inference recording.
+  optional InferenceMetadata inference = 3;
 }
 
 enum NodeType {

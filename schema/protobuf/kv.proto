@@ -2,43 +2,113 @@ syntax = "proto3";
 
 package ChakraProtoMsg;
 
+enum KVTierBacking {
+  KV_TIER_BACKING_UNSPECIFIED = 0;
+  KV_TIER_BACKING_GPU_MEMORY = 1;
+  KV_TIER_BACKING_CPU_MEMORY = 2;
+  KV_TIER_BACKING_STORAGE = 3;
+  KV_TIER_BACKING_OTHER = 4;
+}
+
+message KVTier {
+  uint64 tier_id = 1; // Unique within the recording.
+  KVTierBacking backing = 2;
+  optional uint64 capacity_bytes = 3; // Total configured capacity of this instance.
+  repeated uint64 rank_ids = 4; // Associated ranks; empty if unspecified.
+
+  repeated uint64 read_pool_ids = 5; // ExecutionPools available for reading from this tier
+  repeated uint64 write_pool_ids = 6; // ExecutionPools available for writing to this tier
+}
+
+message KVMetadata {
+  uint64 tokens_per_chunk = 1;
+  // KV bytes one rank holds per token: its own shard (e.g. its share of the attention heads under tensor
+  // parallelism), not the whole model's KV for that token.
+  uint64 kv_bytes_per_token_per_rank = 2;
+  repeated KVTier tiers = 3;
+}
+
+message KVChunk {
+  // Zero-based chunk position in the request's logical token sequence.
+  // Starting token index = chunk_index * KVMetadata.tokens_per_chunk.
+  uint64 chunk_index = 1;
+  int64 chunk_hash = 2;
+  uint32 token_count = 3; // KVMetadata.tokens_per_chunk except for partial chunks
+  // In a multi-request batch, required on every entry. Otherwise the request
+  // may be inherited from control deps ancestry.
+  optional uint64 request_node_id = 4;
+}
+
+// A node holding one of the following messages opens a span:
+//   - KVBatchLookupGlobal
+//   - KVBatchLookupRank
+//   - KVBatchRetrieveGlobal
+//   - KVBatchRetrieveRank
+//   - KVBatchStoreGlobal
+//   - KVBatchStoreRank
+// closed by an EVENT_NODE with a corresponding start_id (see EventInfo in et_def.proto)
 message KVInfo {
   oneof detail {
-    KVRetrieveGlobal kvr_global = 1;
-    KVRetrieve kvr = 2;
-    KVStoreGlobal kvs_global = 3;
-    KVStore kvs = 4;
-    KVTransfer kvt = 5;
+    KVBatchLookupGlobal batch_lookup_global = 1;
+    KVBatchLookupRank batch_lookup_rank = 2;
+    KVBatchRetrieveGlobal batch_retrieve_global = 3;
+    KVBatchRetrieveRank batch_retrieve_rank = 4;
+    KVBatchStoreGlobal batch_store_global = 5;
+    KVBatchStoreRank batch_store_rank = 6;
+    KVTransfer kvt = 7;
   }
 }
 
-message KVRetrieveGlobal {
-  uint64 block_count = 1;
-
-  // Block identifiers in logical token-sequence order.
-  repeated int64 block_hashes = 2;
-
-  // Number of tokens actually retrieved from each block,
-  // in the same order as block_hashes.
-  repeated uint32 block_token_counts = 3;
+// All outcome entry indices are zero-based positions in the corresponding
+// global requested_chunks list, not request-relative chunk_index values.
+// A rank message uses the list of the global node its *_global_id names.
+//
+// Example: one retrieve batch for two requests, A and B, each starting at chunk 0.
+//   requested_chunks:        [0]        [1]        [2]        [3]
+//                            A chunk 0  A chunk 1  B chunk 0  B chunk 1
+//   retrieved_entry_indices: [1, 2]
+// means A's chunk 1 and B's chunk 0 were retrieved.
+message KVBatchRetrieveGlobal {
+  repeated KVChunk requested_chunks = 1;
+  repeated uint64 retrieved_entry_indices = 2;
 }
 
-message KVRetrieve {
-  uint64 kvr_global_id = 1; // ID of the corresponding KVRetrieveGlobal node
+message KVBatchRetrieveRank {
+  uint64 batch_retrieve_global_id = 1; // ID of the global operation node.
   uint64 rank_id = 2;
-  uint64 thread_id = 3;
+  repeated uint64 retrieved_entry_indices = 3;
 }
 
-message KVStoreGlobal {
-  uint64 block_count = 1;
-  repeated int64 block_hashes = 2;
-  repeated uint32 block_token_counts = 3;
+message KVBatchStoreGlobal {
+  repeated KVChunk requested_chunks = 1;
+  // Chunks whose storage requirement was satisfied, including those already
+  // resident in the destination cache.
+  repeated uint64 stored_entry_indices = 2;
 }
 
-message KVStore {
-  uint64 kvs_global_id = 1; // ID of the corresponding KVStoreGlobal node
+message KVBatchStoreRank {
+  uint64 batch_store_global_id = 1; // ID of the global operation node.
   uint64 rank_id = 2;
-  uint64 thread_id = 3;
+  // Same success semantics as the global outcome
+  repeated uint64 stored_entry_indices = 3;
+}
+
+message KVBatchLookupGlobal {
+  repeated KVChunk requested_chunks = 1;
+  // Globally agreed hits, not necessarily every local hit or a contiguous prefix.
+  repeated uint64 hit_entry_indices = 2;
+}
+
+message KVLookupHit {
+  uint64 entry_index = 1; // Position in the global requested_chunks list.
+  uint64 tier_id = 2; // Tier selected to serve this hit.
+}
+
+message KVBatchLookupRank {
+  uint64 batch_lookup_global_id = 1; // ID of the global operation node.
+  uint64 rank_id = 2;
+  // Full local result, including hits beyond the globally agreed result.
+  repeated KVLookupHit hits = 3;
 }
 
 message KVTransfer {

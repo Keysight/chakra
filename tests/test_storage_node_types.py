@@ -11,7 +11,14 @@ from chakra.schema.protobuf.et_def_pb2 import (
     EventInfo,
     INFERENCE_LIFECYCLE_NODE,
 )
-from chakra.schema.protobuf.kv_pb2 import KVInfo
+from chakra.schema.protobuf.kv_pb2 import (
+    KVInfo,
+    KV_KIND_BUFFER,
+    KV_KIND_TIER,
+    KV_BACKING_CPU,
+    KV_BACKING_DISK,
+    KV_BACKING_GPU,
+)
 from chakra.schema.protobuf.inference_pb2 import InferenceLifecycleInfo
 from chakra.schema.protobuf.storage_pb2 import (
     FsOp,
@@ -91,20 +98,44 @@ def test_kv_transfer_bytes_roundtrip():
     assert _roundtrip(n).data_op.kv.kvt.bytes == 1 << 33
 
 
-def test_kv_global_block_metadata_ordered_and_aligned():
-    # 3 logically ordered blocks, last one partial: 256 + 256 + 93 = 605 tokens.
+def test_kv_chunk_copy_roundtrip():
+    # MP retrieve kernel path, first hop: L1 (a CPU tier) to a GPU staging buffer.
+    n = _kv_node(35, "chunk_copy")
+    c = n.data_op.kv.chunk_copy
+    c.chunk_hash = -7  # signed: hashes may use the full int64 range
+    c.rank_id = 0
+    c.src.kind, c.src.backing, c.src.label = KV_KIND_TIER, KV_BACKING_CPU, "L1"
+    c.dst.kind, c.dst.backing = KV_KIND_BUFFER, KV_BACKING_GPU
+    c.bytes = 1 << 33
+    m = _roundtrip(n).data_op.kv
+    assert m.WhichOneof("detail") == "chunk_copy"
+    c = m.chunk_copy
+    assert c.chunk_hash == -7 and c.bytes == 1 << 33
+    assert c.HasField("rank_id") and c.rank_id == 0  # rank 0 is distinct from unset
+    assert (c.src.kind, c.src.backing, c.src.label) == (KV_KIND_TIER, KV_BACKING_CPU, "L1")
+    assert (c.dst.kind, c.dst.backing, c.dst.label) == (KV_KIND_BUFFER, KV_BACKING_GPU, "")
+
+
+def test_kv_chunk_copy_whole_chunk_has_no_rank():
+    n = _kv_node(36, "chunk_copy")
+    n.data_op.kv.chunk_copy.dst.backing = KV_BACKING_DISK
+    assert not _roundtrip(n).data_op.kv.chunk_copy.HasField("rank_id")
+
+
+def test_kv_global_chunk_metadata_ordered_and_aligned():
+    # 3 logically ordered chunks, last one partial: 256 + 256 + 93 = 605 tokens.
     hashes, counts = [101, 205, 309], [256, 256, 93]
     for variant in ("kvr_global", "kvs_global"):
         n = _kv_node(31, variant)
         g = getattr(n.data_op.kv, variant)
-        g.block_count = len(hashes)
-        g.block_hashes.extend(hashes)
-        g.block_token_counts.extend(counts)
+        g.chunk_count = len(hashes)
+        g.chunk_hashes.extend(hashes)
+        g.chunk_token_counts.extend(counts)
         g = getattr(_roundtrip(n).data_op.kv, variant)
-        assert list(g.block_hashes) == hashes
-        assert list(g.block_token_counts) == counts
-        assert g.block_count == len(g.block_hashes) == len(g.block_token_counts)
-        assert sum(g.block_token_counts) == 605
+        assert list(g.chunk_hashes) == hashes
+        assert list(g.chunk_token_counts) == counts
+        assert g.chunk_count == len(g.chunk_hashes) == len(g.chunk_token_counts)
+        assert sum(g.chunk_token_counts) == 605
 
 
 def test_kv_rank_variants_reference_global():
