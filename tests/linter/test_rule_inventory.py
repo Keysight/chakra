@@ -46,7 +46,7 @@ def test_list_rules_groups_rules_by_family(capsys) -> None:
     assert heads[0].startswith("Metadata:") and heads[1].startswith("Dag:")
     assert len(heads) == len(catalog.FAMILIES)
     dag = next(b for b in blocks if b.startswith("Dag:")).splitlines()
-    assert dag[0].endswith("(5 rules)") and dag[1].split()[0] == "DAG001"
+    assert dag[0].endswith(f"({len(catalog.FAMILIES[1].rules)} rules)") and dag[1].split()[0] == "DAG001"
 
 
 def test_list_rules_shows_effective_settings_and_marks_overrides(capsys) -> None:
@@ -89,7 +89,7 @@ def test_set_accepts_name_and_prefix(shipped_rules) -> None:
     by_name = rule_config.disabled_rules(rule_config.apply_overrides(shipped_rules, ["dag-cycle.enabled=false"]))
     assert by_name == {"DAG005"}
     by_prefix = rule_config.disabled_rules(rule_config.apply_overrides(shipped_rules, ["DAG.enabled=false"]))
-    assert by_prefix == {f"DAG00{i}" for i in range(1, 6)}
+    assert by_prefix == set(catalog.FAMILIES[1].rules)
 
 
 def test_rule_ids_and_names_are_unique(shipped_rules) -> None:

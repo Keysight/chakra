@@ -4,9 +4,6 @@ Storage rules fed by the single pass over a trace.
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
-from collections import Counter
-from collections.abc import Iterable
-
 from chakra.schema.protobuf.et_def_pb2 import (
     DATA_OP_NODE,
     STORAGE_NODE,
@@ -17,8 +14,7 @@ from chakra.schema.protobuf.storage_pb2 import BlockOp, FsOp, PageOp, StorageLev
 
 from .index_builder import TraceIndex
 from .rule_config import ERROR, WARNING
-from .rule_family import Hit, RuleFamily, rule
-from .sampling import SampleMap
+from .rule_family import Hit, RuleFamily, defect, rule
 
 # Oneof field of Node that carries type-specific information
 OP_INFO = "op_info"
@@ -57,7 +53,6 @@ class StorageRules(RuleFamily):
     STO009 = "STO009"  # block data operation of zero sectors
     STO010 = "STO010"  # block operation with unknown queue event
     STO011 = "STO011"  # page operation of zero pages
-    STO012 = "STO012"  # data operation node without a defined type
 
     # STO002 compares every node's payload with its type, so read all nodes
     node_types = None
@@ -65,29 +60,13 @@ class StorageRules(RuleFamily):
     # Report order of the node types that rules attribute findings to
     TYPE_ORDER = (STORAGE_NODE, DATA_OP_NODE)
 
-    def __init__(self, disabled: Iterable[str] = ()) -> None:
-        """Start with no storage defects."""
-        super().__init__(disabled)
-        self.counts: Counter = Counter()  # (rule ID, node type) to nodes
-        self.ids = SampleMap()
-
-    def flag(self, rule_id: str, node: Node) -> None:
-        """Count one defective node and keep a sample of its ID."""
-        if rule_id not in self.checks:
-            raise KeyError(f"{type(self).__name__} flags {rule_id}, which has no @rule")
-        self.counts[(rule_id, node.type)] += 1
-        self.ids.add((rule_id, node.type), node.id)
-
     def add(self, node: Node, index: TraceIndex) -> None:
         """Record the storage defects of one node."""
         payload = node.WhichOneof(OP_INFO)
         expected = PAYLOAD_OF_TYPE.get(node.type)
         if payload is not None and payload != expected:
             self.flag(self.STO002, node)
-        if node.type == DATA_OP_NODE:
-            if payload != "data_op" or node.data_op == DataOpType.DATA_OP_UNKNOWN:
-                self.flag(self.STO012, node)
-        elif node.type == STORAGE_NODE:
+        if node.type == STORAGE_NODE:
             self.add_storage(node, payload)
 
     def add_storage(self, node: Node, payload: str | None) -> None:
@@ -138,11 +117,6 @@ class StorageRules(RuleFamily):
             self.flag(self.STO009, node)
         if block.queue_event not in BlockOp.QueueEvent.values() or block.queue_event == BlockOp.BLOCK_EVENT_UNKNOWN:
             self.flag(self.STO010, node)
-
-    def hits(self, rule_id: str) -> list[Hit]:
-        """List one hit per node type that the rule flagged."""
-        node_types = sorted({t for r, t in self.counts if r == rule_id}, key=self.order_of)
-        return [Hit(rule_id, self.ids[(rule_id, t)], {"count": self.counts[(rule_id, t)]}, t) for t in node_types]
 
     def order_of(self, node_type: int) -> tuple[int, int]:
         """Sort storage and data operation nodes first, then by type value."""
@@ -304,8 +278,12 @@ class StorageRules(RuleFamily):
         """Report page-cache operations that cover zero pages."""
         return self.hits(self.STO011)
 
-    @rule(
-        STO012,
+    STO012 = defect(
+        "STO012",
+        node_type=DATA_OP_NODE,
+        when=lambda node: node.WhichOneof(OP_INFO) != "data_op" or node.data_op == DataOpType.DATA_OP_UNKNOWN,
+        flagged=Node(id=1, type=DATA_OP_NODE),
+        clean=Node(id=2, type=DATA_OP_NODE, data_op=DataOpType.DATA_OP_CHECKPOINT),
         name="sto-data-op-undefined",
         severity=ERROR,
         message="data operation node without a defined data_op",
@@ -314,6 +292,3 @@ class StorageRules(RuleFamily):
             "DATA_OP_UNKNOWN. Consumers cannot tell what the node does to storage."
         ),
     )
-    def data_op_undefined(self, index: TraceIndex) -> list[Hit]:
-        """Report data operation nodes without a defined data_op."""
-        return self.hits(self.STO012)

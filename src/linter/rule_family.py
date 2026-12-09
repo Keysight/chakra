@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 from chakra.schema.protobuf.et_def_pb2 import Node
 
 from .rule_config import COMMON_PLACEHOLDERS, Rule, RuleConfigError, check_rule, disabled_rules
+from .sampling import SampleMap
 
 if TYPE_CHECKING:
     from .index_builder import TraceIndex
@@ -47,7 +48,7 @@ class GradedHit:
         return cls(hit.rule, severity, hit.ids, hit.values, hit.node_type)
 
 
-def rule(
+def declare(
     rule_id: str,
     *,
     name: str,
@@ -58,18 +59,13 @@ def rule(
     required: bool = False,
     exempt: Iterable[str] = (),
     noun: tuple[str, str] = ("node", "nodes"),
-) -> Callable[[Check], Check]:
-    """
-    Mark a family method as the check of one rule and declare the rule.
-
-    The arguments are the rule's shipped defaults; a user overrides them with
-    `--set` or the config file. Which use cases read the rule is set in the config file.
-    """
+) -> Rule:
+    """Build the rule that a `@rule` or a `defect` declares; reject bad arguments."""
     if isinstance(exempt, str):
         raise TypeError(f"{rule_id}: exempt is a sequence of patterns, not the string {exempt!r}")
     if not (isinstance(noun, tuple) and len(noun) == 2 and all(isinstance(n, str) for n in noun)):
         raise TypeError(f"{rule_id}: noun is a (singular, plural) pair of strings")
-    spec = Rule(
+    return Rule(
         id=rule_id,
         name=name,
         description=description,
@@ -81,12 +77,56 @@ def rule(
         noun=noun,
     )
 
+
+def rule(rule_id: str, **declaration: Any) -> Callable[[Check], Check]:
+    """
+    Mark a family method as the check of one rule and declare the rule.
+
+    The arguments are those of `declare`: the rule's shipped defaults, which a
+    user overrides with `--set` or the config file. Which use cases read the
+    rule is set in `linter.toml`.
+    """
+    spec = declare(rule_id, **declaration)
+
     def mark(method: Check) -> Check:
         method.rule_id = rule_id  # type: ignore[attr-defined]
         method.rule_spec = spec  # type: ignore[attr-defined]
         return method
 
     return mark
+
+
+@dataclass(frozen=True)
+class Defect:
+    """A rule that flags every node of one type for which `when` is true."""
+
+    spec: Rule
+    node_type: int
+    when: Callable[[Node], bool]
+    flagged: Node  # a node the rule must flag; a catalog test checks it
+    clean: Node  # a node the rule must not flag
+
+
+def defect(
+    rule_id: str,
+    *,
+    node_type: int,
+    when: Callable[[Node], bool],
+    flagged: Node,
+    clean: Node,
+    **declaration: Any,
+) -> Defect:
+    """
+    Declare a rule that needs no code beyond the test of one node.
+
+    Assign the result to a name in the body of a `RuleFamily`; the base class
+    counts the nodes, keeps the sample IDs, merges shards and builds the hits.
+    `flagged` and `clean` are the example nodes of the catalog test.
+    """
+    for label, example in (("flagged", flagged), ("clean", clean)):
+        if example.type != node_type:
+            raise TypeError(f"{rule_id}: the {label} example must have node type {node_type}")
+    return Defect(declare(rule_id, **declaration), node_type, when, flagged, clean)
 
 
 @runtime_checkable
@@ -129,7 +169,7 @@ def merge_value(mine: object, theirs: object) -> object:
     elif isinstance(mine, int | float):
         return mine + theirs  # type: ignore[operator]
     elif isinstance(mine, Counter):
-        mine.update(theirs)
+        mine.update(theirs)  # type: ignore[arg-type]
     elif isinstance(mine, dict):
         repeated = mine.keys() & theirs.keys()  # type: ignore[attr-defined]
         if repeated:
@@ -169,6 +209,9 @@ class RuleFamily:
     # Rule ID to the rule declared by its `@rule`; built per subclass
     rules: dict[str, Rule] = {}
 
+    # Rule ID to the `defect` declared in the class body; built per subclass
+    defects: dict[str, Defect] = {}
+
     # A gate family grades first; its fatal findings stop the scan
     gate: bool = False
 
@@ -187,7 +230,7 @@ class RuleFamily:
     def __init_subclass__(cls, **kwargs: object) -> None:
         """Collect `@rule` methods and validate their IDs."""
         super().__init_subclass__(**kwargs)
-        cls.checks, cls.rules = {}, {}
+        cls.checks, cls.rules, cls.defects = {}, {}, {}
         if not re.fullmatch(r"[A-Z]{2,3}", cls.prefix):
             raise TypeError(f"{cls.__name__} needs a prefix of two or three capital letters")
         unkinded = sorted(cls.stored_attrs - cls.attr_kinds.keys())
@@ -197,27 +240,39 @@ class RuleFamily:
         if shadowed or not all(text.endswith(".") for text in cls.placeholders.values()):
             raise TypeError(f"{cls.__name__} needs new placeholders, each with a description ending in a period")
         allowed = frozenset(COMMON_PLACEHOLDERS) | cls.placeholders.keys()
-        for name, method in vars(cls).items():
-            spec = getattr(method, "rule_spec", None)
-            if spec is None:
-                continue
-            if spec.id in cls.checks:
-                raise TypeError(f"{cls.__name__} repeats rule ID {spec.id}")
-            spec = replace(spec, placeholders=allowed)
-            try:
-                check_rule(spec)
-            except RuleConfigError as exc:
-                raise TypeError(f"{cls.__name__}: {exc}") from exc
-            if spec.id[:-3] != cls.prefix:
-                raise TypeError(f"{cls.__name__}: rule {spec.id} lacks prefix {cls.prefix}")
-            cls.checks[spec.id] = name
-            cls.rules[spec.id] = spec
+        for name, member in vars(cls).items():
+            declared = member.spec if isinstance(member, Defect) else getattr(member, "rule_spec", None)
+            if declared is not None:
+                cls.register(name, declared, member if isinstance(member, Defect) else None, allowed)
         if not cls.checks:
             raise TypeError(f"{cls.__name__} declares no rules")
+
+    @classmethod
+    def register(cls, name: str, declared: Rule, found: Defect | None, allowed: frozenset[str]) -> None:
+        """Validate one declared rule and record it under its class member `name`."""
+        if declared.id in cls.checks:
+            raise TypeError(f"{cls.__name__} repeats rule ID {declared.id}")
+        spec = replace(declared, placeholders=allowed)
+        try:
+            check_rule(spec)
+        except RuleConfigError as exc:
+            raise TypeError(f"{cls.__name__}: {exc}") from exc
+        if spec.id[:-3] != cls.prefix:
+            raise TypeError(f"{cls.__name__}: rule {spec.id} lacks prefix {cls.prefix}")
+        if found is not None:
+            if cls.node_types is not None and found.node_type not in cls.node_types:
+                raise TypeError(
+                    f"{cls.__name__}: rule {spec.id} reads node type {found.node_type}; add it to node_types"
+                )
+            cls.defects[spec.id] = found
+        cls.checks[spec.id] = name
+        cls.rules[spec.id] = spec
 
     def __init__(self, disabled: Iterable[str] = ()) -> None:
         """Bind the family's rules; `disabled` IDs are skipped."""
         self.enabled = frozenset(self.checks) - frozenset(disabled)
+        self.defect_counts: Counter = Counter()  # (rule ID, node type) to nodes
+        self.defect_ids = SampleMap()  # (rule ID, node type) to sample node IDs
 
     def __getstate__(self) -> dict[str, object]:
         """Drop configuration and caches; they do not cross processes."""
@@ -236,15 +291,41 @@ class RuleFamily:
     @classmethod
     def reads_nodes(cls) -> bool:
         """Tell whether the family overrides `add`; no-op families skip it."""
-        return cls.add is not RuleFamily.add
+        return cls.add is not RuleFamily.add or bool(cls.defects)
 
     @classmethod
     def create(cls, disabled: Iterable[str], rules: Mapping[str, Rule]) -> Self:
         """Build the family for a scan; override to read its rule settings."""
         return cls(disabled)
 
+    def observe(self, node: Node, index: "TraceIndex") -> None:
+        """Flag the node for each `defect` rule, then pass it to `add`."""
+        for rule_id, found in self.defects.items():
+            if found.node_type == node.type and rule_id in self.enabled and found.when(node):
+                self.flag(rule_id, node)
+        self.add(node, index)
+
     def add(self, node: Node, index: "TraceIndex") -> None:
         """Update accumulators from one node; `index` holds its facts."""
+
+    def flag(self, rule_id: str, node: Node) -> None:
+        """Count one defective node and keep a sample of its ID."""
+        if rule_id not in self.checks:
+            raise KeyError(f"{type(self).__name__} flags {rule_id}, which has no rule")
+        self.defect_counts[(rule_id, node.type)] += 1
+        self.defect_ids.add((rule_id, node.type), node.id)
+
+    def hits(self, rule_id: str) -> list[Hit]:
+        """List one hit per node type that the rule flagged."""
+        node_types = sorted({t for r, t in self.defect_counts if r == rule_id}, key=self.order_of)
+        return [
+            Hit(rule_id, self.defect_ids[(rule_id, t)], {"count": self.defect_counts[(rule_id, t)]}, t)
+            for t in node_types
+        ]
+
+    def order_of(self, node_type: int) -> tuple[int, int]:
+        """Sort key of a node type in the hits of one rule; override to rank types."""
+        return (0, node_type)
 
     def resolve(self, index: "TraceIndex") -> None:
         """Derive facts that need the whole index; runs once, before `finish`."""
@@ -259,7 +340,7 @@ class RuleFamily:
         for rule_id, name in self.checks.items():
             if rule_id not in self.enabled:
                 continue
-            found = getattr(self, name)(index)
+            found = self.hits(rule_id) if rule_id in self.defects else getattr(self, name)(index)
             stray = sorted({hit.rule for hit in found if hit.rule != rule_id})
             if stray:
                 raise TypeError(f"{type(self).__name__}.{name} is rule {rule_id} but returned hits of {stray}")

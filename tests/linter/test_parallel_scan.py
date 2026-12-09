@@ -82,8 +82,9 @@ def force_shards(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(parallel, "MIN_PARALLEL_BYTES", 0)
 
 
+@pytest.mark.usefixtures("force_shards")
 @pytest.mark.parametrize("jobs", [2, 3])
-def test_shards_merge_to_the_one_pass_index(tmp_path: Path, force_shards: None, jobs: int) -> None:
+def test_shards_merge_to_the_one_pass_index(tmp_path: Path, jobs: int) -> None:
     path = write_trace(tmp_path / "t.et", random_nodes(600))
     assert len(parallel.split_trace(path, jobs * parallel.RANGES_PER_JOB) or []) > 1
     one, many = read(path, 1), read(path, jobs)
@@ -91,14 +92,14 @@ def test_shards_merge_to_the_one_pass_index(tmp_path: Path, force_shards: None, 
     assert state(many) == state(one)
 
 
-def test_repeated_ids_across_shards_fall_back_to_one_pass(tmp_path: Path, force_shards: None) -> None:
+@pytest.mark.usefixtures("force_shards")
+def test_repeated_ids_across_shards_fall_back_to_one_pass(tmp_path: Path) -> None:
     path = write_trace(tmp_path / "t.et", random_nodes(600, repeat_ids=True))
     assert state(read(path, 3)) == state(read(path, 1))
 
 
-def test_a_broken_worker_fails_the_equivalence_test(
-    tmp_path: Path, force_shards: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.usefixtures("force_shards")
+def test_a_broken_worker_fails_the_equivalence_test(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The shard tests must notice when the multiprocess read never completes."""
 
     def broken(*args: object, **kwargs: object) -> None:
@@ -109,7 +110,8 @@ def test_a_broken_worker_fails_the_equivalence_test(
     assert not read(path, 3).parallel
 
 
-def test_lint_result_does_not_depend_on_jobs(tmp_path: Path, force_shards: None) -> None:
+@pytest.mark.usefixtures("force_shards")
+def test_lint_result_does_not_depend_on_jobs(tmp_path: Path) -> None:
     path = write_trace(tmp_path / "t.et", random_nodes(600))
     one, many = lint_trace(path, jobs=1), lint_trace(path, jobs=3)
     assert many.problems == one.problems
@@ -117,7 +119,8 @@ def test_lint_result_does_not_depend_on_jobs(tmp_path: Path, force_shards: None)
     assert many.findings == one.findings
 
 
-def test_cut_trace_reads_in_one_pass(tmp_path: Path, force_shards: None) -> None:
+@pytest.mark.usefixtures("force_shards")
+def test_cut_trace_reads_in_one_pass(tmp_path: Path) -> None:
     path = write_trace(tmp_path / "t.et", random_nodes(300))
     path.write_bytes(path.read_bytes()[:-5])
     assert parallel.split_trace(path, 4) is None

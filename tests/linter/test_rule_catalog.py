@@ -136,6 +136,6 @@ def test_the_catalog_registers_every_rules_module() -> None:
 
 def test_readme_lists_every_family_prefix() -> None:
     """The prefix list in the README names each family prefix, in catalog order."""
-    text = (Path(linter.__file__).parent / "README.md").read_text()
+    text = (Path(linter.__file__).parent / "docs" / "reference.md").read_text()
     line = next(row for row in text.splitlines() if "Prefixes in use" in row)
     assert [f.prefix for f in FAMILIES] == re.findall(r"`([A-Z]{2,3})`", line)

@@ -49,7 +49,7 @@ class Finding:
     def label(self) -> Message:
         """Return the message, led by the node type the finding concerns."""
         if self.node_type is None:
-            return self.message
+            return self.message if isinstance(self.message, Message) else Message(self.message)
         text = f"{self.type_name(self.node_type)}: {self.message}"
         return Message(text, self.count, getattr(self.message, "noun", ("node", "nodes")))
 

@@ -406,7 +406,7 @@ class IndexBuilder:
                 f for f in self.families if f.node_types is None or node.type in f.node_types
             )
         for family in families:
-            family.add(node, index)
+            family.observe(node, index)
 
     def plan_for(self, name: str) -> tuple[int, str | None, dict[int, object] | None]:
         """Build, once per attribute name, everything the node loop needs."""

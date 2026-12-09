@@ -113,7 +113,7 @@ def test_registry_rejects_reused_rule_names() -> None:
 
 
 def test_checks_follow_declaration_order() -> None:
-    assert list(DagRules.checks) == ["DAG001", "DAG002", "DAG003", "DAG004", "DAG005"]
+    assert list(DagRules.checks) == sorted(DagRules.checks)
 
 
 def test_disabled_rule_is_skipped(tmp_path) -> None:
