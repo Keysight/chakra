@@ -18,6 +18,7 @@ import torch.distributed.checkpoint as dcp
 from chakra.src.capture.storage import dcp_patch
 from chakra.src.capture.storage._patterns import parse
 from chakra.src.capture.storage._state import suppress_capture
+from chakra.src.capture.storage.checkpoint_total import fold_checkpoint_totals
 from chakra.src.capture.storage.enable import disable_storage_capture, enable_storage_capture
 
 # Read at import, before a test patches dcp.save. Older torch finds a missing process group itself.
@@ -114,6 +115,34 @@ def test_checkpoint_id_ties_region_to_marker(saved):
     assert len(ids) == 1, ids
 
 
+def test_shard_writes_are_inside_the_checkpoint_region_when_no_root_is_set(captured, tmp_path):
+    checkpoint_dir = tmp_path / "checkpoint"
+    enable_storage_capture()
+    try:
+        dcp.save({"w": torch.ones(64)}, checkpoint_id=checkpoint_dir.as_posix(), **_SINGLE_PROCESS)
+    finally:
+        disable_storage_capture()
+    nodes = {node["id"]: node for node in captured._nodes}
+
+    def _inside_a_checkpoint(node):
+        while node["ctrl_deps"] in nodes:
+            node = nodes[node["ctrl_deps"]]
+            if node["name"].startswith("checkpoint|"):
+                return True
+        return False
+
+    writes = [
+        node
+        for node in nodes.values()
+        if (parsed := parse(node["name"])) is not None
+        and parsed[0] == "storage_op"
+        and parsed[1].get("fs_op") == "write"
+        and parsed[1]["pathname"].startswith(f"file://{tmp_path}/")
+    ]
+    assert writes, captured.names()
+    assert all(_inside_a_checkpoint(node) for node in writes), writes
+
+
 def test_the_target_directory_is_the_checkpoint_id():
     assert dcp_patch._target_dir({"checkpoint_id": "/a/b"}) == "/a/b"
 
@@ -165,3 +194,36 @@ def test_install_twice_returns_false_and_uninstall_twice_restores_once():
         dcp_patch.uninstall_dcp_patch()
     dcp_patch.uninstall_dcp_patch()
     assert dcp.save is original
+
+
+@pytest.fixture
+def failing_dcp_save(monkeypatch):
+    """Install the patch over an original save that raises. Return the error it raises."""
+    error = RuntimeError("the save failed")
+
+    def _failing_save(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(dcp_patch, "_ORIG_DCP_SAVE", _failing_save)
+    return error
+
+
+def test_a_failed_dcp_save_raises_its_error_and_still_sends_the_total_bytes_marker(
+    captured, failing_dcp_save, tmp_path
+):
+    checkpoint_dir = tmp_path / "checkpoint"
+    with pytest.raises(RuntimeError) as failure:
+        dcp_patch._patched_dcp_save({"w": torch.ones(2)}, checkpoint_id=checkpoint_dir.as_posix())
+    assert failure.value is failing_dcp_save
+    checkpoints = _of_kind(captured.names(), "checkpoint", func="dcp.save")
+    (region,) = [f for f in checkpoints if "op_id" in f]
+    (marker,) = [f for f in checkpoints if "total_bytes" in f]
+    assert marker["checkpoint_id"] == region["checkpoint_id"]
+    assert marker["total_bytes"] == "-1"  # the directory does not exist
+
+
+def test_the_region_and_marker_of_a_failed_dcp_save_fold_in_the_merge(captured, failing_dcp_save, tmp_path):
+    with pytest.raises(RuntimeError):
+        dcp_patch._patched_dcp_save({"w": torch.ones(2)}, checkpoint_id=(tmp_path / "checkpoint").as_posix())
+    nodes = [dict(node) for node in captured._nodes]
+    assert fold_checkpoint_totals(nodes) == 1
