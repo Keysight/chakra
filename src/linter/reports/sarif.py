@@ -46,16 +46,16 @@ SARIF_LEVEL = {INFO: "note"}
 def sarif_result(finding: Finding, uri: str, index: dict[str, int]) -> dict:
     """Turn one finding into a SARIF result anchored on the trace file."""
     location: dict = {"physicalLocation": {"artifactLocation": {"uri": uri}}}
-    if finding.node_ids:
+    if finding.ids:
         # Traces have no lines; the node ID is the logical location
-        node = {"name": f"node {finding.node_ids[0]}", "kind": "element"}
+        node = {"name": f"node {finding.ids[0]}", "kind": "element"}
         location["logicalLocations"] = [node]
     result = {
         "ruleId": finding.rule,
         "level": SARIF_LEVEL.get(finding.severity, finding.severity),
         "message": {"text": finding.text()},
         "locations": [location],
-        "properties": {"sampleNodeIds": finding.node_ids},
+        "properties": {"sampleNodeIds": finding.ids},
     }
     if finding.rule in index:
         result["ruleIndex"] = index[finding.rule]

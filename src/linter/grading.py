@@ -4,16 +4,17 @@ Grading of a trace per use case; policy comes from the config file.
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
-import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from chakra.schema.protobuf.et_def_pb2 import NodeType
 
 from .linter_config import UseCase, shipped_use_cases
-from .messages import Message
-from .rule_config import (  # noqa: F401  (names are re-exported)
+from .messages import Message, sample_text
+from .rule_config import (
+    FATAL,  # noqa: F401  (names are re-exported)
     INFO,
     NOT_SUITABLE,
     PASSED,
@@ -21,7 +22,10 @@ from .rule_config import (  # noqa: F401  (names are re-exported)
     REVIEW,
     Rule,
 )
-from .rule_family import GradedHit, Hit
+from .rule_family import GradedHit, Hit, RuleFamily
+
+if TYPE_CHECKING:
+    from .index_builder import TraceIndex
 
 # Impact value to rank; the worst impact across findings wins
 SEVERITY = {READY: 0, REVIEW: 1, NOT_SUITABLE: 2}
@@ -29,70 +33,27 @@ SEVERITY = {READY: 0, REVIEW: 1, NOT_SUITABLE: 2}
 # --- Findings and issues -------------------------------------------------
 
 
-class Sampled:
-    """Mixin for records that render a message with sample node IDs."""
-
-    @staticmethod
-    def sample_text(message: str, ids: list[int] | None) -> str:
-        """Append the count and sample node IDs, as (17 nodes; samples 9, 41, 65)."""
-        count = getattr(message, "total", None)
-        ids = ids or []
-        parts = []
-        # Skip a count that the message already states
-        if count and not re.search(rf"(?<![\d,])(?<!\d\.){count:,}(?![\d,]|\.\d)", message):
-            noun = getattr(message, "noun", ("node", "nodes"))[count != 1]
-            parts.append(f"{count:,} {noun}")
-        if ids:
-            parts.append(f"sample{'s' if len(ids) > 1 else ''} {', '.join(map(str, ids))}")
-        return f"{message} ({'; '.join(parts)})" if parts else str(message)
-
-
 @dataclass
-class Finding(Sampled):
-    """One CLI finding; node_ids is empty for a trace-level finding."""
-
-    severity: str
-    message: str
-    rule: str
-    node_ids: list[int] = field(default_factory=list)
-
-    def text(self) -> str:
-        """Return the message with its node count and sample node IDs."""
-        return self.sample_text(self.message, self.node_ids)
-
-
-@dataclass
-class Issue(Sampled):
-    """An integrity defect or warning with a rule ID and sample node IDs."""
+class Finding:
+    """One graded hit with its worded message; the policy sorts it later."""
 
     rule: str
-    message: str
-    ids: list[int] = field(default_factory=list)
-
-    def text(self) -> str:
-        """Return the message with its sample node IDs."""
-        return self.sample_text(self.message, self.ids)
-
-
-# --- Gaps ----------------------------------------------------------------
-
-
-@dataclass
-class Gap(Sampled):
-    """A capability gap: a finding of a rule at its effective severity."""
-
-    message: str
     severity: str
-    node_type: int | None = None
-    ids: list[int] = field(default_factory=list)  # sample affected node IDs
-    rule: str = ""  # stable rule ID for CLI output
+    message: str
+    ids: list[int] = field(default_factory=list)  # sample node IDs
+    node_type: int | None = None  # node type the finding concerns, if any
 
-    def text(self) -> str:
-        """Return the message, led by the node type the gap concerns."""
-        text = self.sample_text(self.message, self.ids)
+    @property
+    def label(self) -> Message:
+        """Return the message, led by the node type the finding concerns."""
         if self.node_type is None:
-            return text
-        return f"{self.type_name(self.node_type)}: {text}"
+            return self.message
+        text = f"{self.type_name(self.node_type)}: {self.message}"
+        return Message(text, getattr(self.message, "total", None), getattr(self.message, "noun", ("node", "nodes")))
+
+    def text(self) -> str:
+        """Return the labeled message with its node count and sample node IDs."""
+        return sample_text(self.label, self.ids)
 
     @staticmethod
     def type_name(node_type: int) -> str:
@@ -103,9 +64,9 @@ class Gap(Sampled):
             return f"UNKNOWN({node_type})"
 
     @classmethod
-    def from_hit(cls, hit: GradedHit, message: str) -> "Gap":
-        """Turn a family hit and its rendered message into a gap."""
-        return cls(message, hit.severity, hit.node_type, ids=hit.ids, rule=hit.rule)
+    def of(cls, hit: GradedHit, message: Message) -> "Finding":
+        """Turn a graded hit and its rendered message into a finding."""
+        return cls(hit.rule, hit.severity, message, hit.ids, hit.node_type)
 
 
 # --- Trace result --------------------------------------------------------
@@ -120,15 +81,15 @@ class TraceResult:
     total: int = 0
     elapsed: float = 0.0
     type_counts: Counter = field(default_factory=Counter)
-    gaps: list[Gap] = field(default_factory=list)
-    notes: list[Issue] = field(default_factory=list)  # informational only
+    gaps: list[Finding] = field(default_factory=list)
+    notes: list[Finding] = field(default_factory=list)  # informational only
     synthetic: bool = False  # generated, not captured; no device merge
     pytorch_nodes: int = 0  # nodes carrying PyTorch-only attributes
     fatal_rule: str = ""  # rule that stopped the scan, if any
     findings: list[Finding] = field(default_factory=list)  # shown hits
     use_cases: dict[str, UseCase] = field(default_factory=shipped_use_cases)
 
-    def impact_of(self, use_case: str, gap: Gap) -> str:
+    def impact_of(self, use_case: str, gap: Finding) -> str:
         """Return the impact a gap sets for a use case, per the config file."""
         return self.use_cases[use_case].impact(gap.rule, gap.severity)
 
@@ -165,8 +126,8 @@ class Graded:
     """What the hits of one trace become: shown findings, notes and gaps."""
 
     findings: list[Finding] = field(default_factory=list)
-    notes: list[Issue] = field(default_factory=list)
-    gaps: list[Gap] = field(default_factory=list)
+    notes: list[Finding] = field(default_factory=list)
+    gaps: list[Finding] = field(default_factory=list)
 
 
 def assign_severity(hits: Sequence[Hit], rules: Mapping[str, Rule]) -> list[GradedHit]:
@@ -174,11 +135,17 @@ def assign_severity(hits: Sequence[Hit], rules: Mapping[str, Rule]) -> list[Grad
     return [GradedHit.of(hit, rules[hit.rule].severity) for hit in hits]
 
 
-def finding_for(hit: GradedHit, message: Message) -> Finding:
-    """Turn a hit into a CLI finding; a node type prefixes the message."""
-    if hit.node_type is not None:
-        message = Message(f"{Gap.type_name(hit.node_type)}: {message}", message.total, message.noun)
-    return Finding(hit.severity, message, hit.rule, hit.ids)
+def run_checks(families: Sequence[RuleFamily], index: "TraceIndex", rules: Mapping[str, Rule]) -> list[GradedHit]:
+    """
+    Run every family's checks and give each hit its severity.
+
+    Gate families run first; a fatal hit from one stops the scan, so only
+    the gate hits return and the other families never run.
+    """
+    gate = assign_severity([h for f in families if f.gate for h in f.finish(index)], rules)
+    if any(h.severity == FATAL for h in gate):
+        return gate
+    return gate + assign_severity([h for f in families if not f.gate for h in f.finish(index)], rules)
 
 
 def grade(
@@ -194,14 +161,16 @@ def grade(
     stay gaps even when the global severity is not one.
     """
     regraded = {rule_id for use_case in use_cases.values() for rule_id in use_case.severity}
+    # Catalog order: the order of `rules`; a rule outside it goes last
+    position = {rule_id: i for i, rule_id in enumerate(rules)}
     graded = Graded()
-    for hit in hits:
-        message = say(hit)
+    for hit in sorted(hits, key=lambda h: position.get(h.rule, len(position))):
+        finding = Finding.of(hit, say(hit))
         if hit.severity != PASSED:
-            graded.findings.append(finding_for(hit, message))
+            graded.findings.append(finding)
         if hit.severity in (INFO, PASSED):
             # Info and pass lower no use case impact; they only inform
-            graded.notes.append(Issue(hit.rule, message, hit.ids))
+            graded.notes.append(finding)
         if rules[hit.rule].is_gap() or (hit.severity != PASSED and hit.rule in regraded):
-            graded.gaps.append(Gap.from_hit(hit, message))
+            graded.gaps.append(finding)
     return graded

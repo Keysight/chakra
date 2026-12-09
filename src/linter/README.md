@@ -117,13 +117,14 @@ chakra_linter traces/ --report-output report.md
 | `*_rules.py` | One rule family each; fills accumulators and returns hits. |
 | `index_builder.py` | Makes the pass over one trace or one byte range, merges range results, and holds the shared `TraceIndex`. |
 | `parallel.py` | Splits a large trace into byte ranges, decodes them in worker processes, and yields the results in file order. |
+| `io_fields.py` | Parses and counts the I/O fields of a node; shared by the replay and communication families. |
 | `rule_family.py` | Defines the `@rule` decorator, `Hit` and `GradedHit`, the `RuleFamily` base class, and the family registry. |
 | `exempt.py` | Matches annotation names against the shell-style patterns of a rule's `exempt` list. |
 | `sampling.py` | Keeps a few sample node IDs per defect. |
-| `grading.py` | Grades hits: `assign_severity` and `grade` sort them into findings, notes and gaps; holds `TraceResult` and the per-use-case impact. |
+| `grading.py` | Grades hits: `run_checks` runs the gate families first and stops on a fatal hit; `assign_severity` and `grade` sort them into findings, notes and gaps; holds the single `Finding` record and `TraceResult` and the per-use-case impact. |
 | `linter_config.py` | Loads and validates `linter.toml`; maps a rule and severity to an impact per use case, honoring its severity overrides. |
 | `linter.toml` | Holds the global rule settings and each use case: the rules it reads, in `suitable` and `review` lists, and its severity overrides. |
-| `messages.py` | Fills message templates from the rule catalog, with the values of the hit and the trace-wide facts passed in. |
+| `messages.py` | Fills message templates from the rule catalog, with the values of the hit and the trace-wide facts passed in, and appends the count and sample node IDs (`sample_text`). |
 | `reports/` | One module per format: `markdown.py`, `html_page.py`, `stylish.py` (CLI text), `json_report.py`, `sarif.py`; `common.py` holds the shared rows, and `__init__.py` registers the formats. |
 | `inventory.py` | Prints the `--list-rules` and `--list-use-cases` listings. |
 | `rule_config.py` | Defines `Rule` and `PLACEHOLDERS`, validates them, and applies rule setting overrides. |
@@ -164,7 +165,7 @@ sequenceDiagram
 
     loop once per node (the only read of the file)
         IDX->>IDX: decode node, fill TraceIndex facts
-        IDX->>FAM: add(node), only for the node types it declares
+        IDX->>FAM: add(node, index), only for the node types it declares
         Note over FAM: update counters and samples only,<br/>never retain node
     end
 
@@ -187,7 +188,7 @@ sequenceDiagram
     Note over POL: Recipe 2, step 4: list the rule in the suitable or review<br/>section of each use case in linter.toml
     end
 
-    POL-->>CLI: Gap, Issue
+    POL-->>CLI: Finding lists
     CLI->>CLI: TraceResult, then render reports
 ```
 
@@ -382,7 +383,7 @@ STO013 = "STO013"  # storage node without a name
 
 
 # 2. Detection in `add`; `flag` counts the node and keeps sample IDs
-def add(self, node: Node) -> None:
+def add(self, node: Node, index: TraceIndex) -> None:
     ...
     if node.type == STORAGE_NODE and not node.name:
         self.flag(self.STO013, node)
@@ -421,7 +422,8 @@ rules = [
 2. Declare at least one `@rule` method. A family without rules raises `TypeError`.
 3. Implement the family contract:
    - `__init__` creates the accumulators and calls `super().__init__(disabled)`.
-   - `add(node)` runs once per node; it keeps only counters, samples, and scalars.
+   - `add(node, index)` runs once per node; it keeps only counters, samples, and scalars. `index` holds the facts of that node.
+   - Set `attr_kinds` (attribute name to required value field) and `int_attrs` (integer attributes whose values the index stores) when the family reads attributes; the builder takes the union over all families.
    - `merge(later)` folds in a family that scanned the next byte range. The merged result must equal that of one pass over both ranges.
    - `resolve(index)` and `facts()` are optional hooks for derived facts and trace-wide placeholders.
    - `finish(index)` runs once after the pass; the default runs every enabled `@rule` method.
@@ -434,8 +436,8 @@ rules = [
 
 - Use this recipe when two or more families need the same value from a node.
 - Add a field to `TraceIndex` and fill it in `IndexBuilder` in [index_builder.py](index_builder.py).
-- `TraceIndex.merge` folds every field by its type (dictionary, set, list, counter, flag, count), so a new field of one of these types needs no merge code.
-  - A field of another type raises `TypeError` in `test_index_merge_folds_every_field`; list it in `MERGE_SKIP` if the first range owns it.
+- Declare the field with `fact(mode, factory)` and name how ranges fold (`update`, `nested`, `counter`, `union`, `extend`, `sum`, `or`), or with `own(...)` when the first range owns it.
+  - A field without a declared mode fails `test_every_index_field_declares_how_spans_merge`.
 - Never copy nodes into a family as a substitute.
 
 ### Verification Checklist

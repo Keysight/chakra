@@ -9,10 +9,10 @@ from chakra.src.linter.linter_config import shipped_use_cases
 from chakra.src.linter.rule_family import GradedHit, Hit
 
 
-def gap(rule: str) -> grading.Gap:
+def gap(rule: str) -> grading.Finding:
     """Build the gap of a bare hit."""
     hit = GradedHit.of(Hit(rule, [1], {"count": 1, "total": 1, "family": "f"}), shipped_rules()[rule].severity)
-    return grading.Gap.from_hit(
+    return grading.Finding.of(
         hit, messages.render(messages.default_messages(), rule, facts={"schema": 0}, **hit.values)
     )
 
@@ -87,10 +87,9 @@ def test_info_and_pass_hits_lower_no_use_case_level(tmp_path, severity) -> None:
 
 
 def test_suffix_labels_samples_and_skips_a_count_the_message_states() -> None:
-    from chakra.src.linter.grading import Sampled
     from chakra.src.linter.messages import Message
+    from chakra.src.linter.messages import sample_text as text
 
-    text = Sampled.sample_text
     assert text(Message("defect", 17), [9, 41, 65]) == "defect (17 nodes; samples 9, 41, 65)"
     assert text(Message("defect", 1), [9]) == "defect (1 node; sample 9)"
     assert text(Message("read 1,234 nodes", 1234), []) == "read 1,234 nodes"
@@ -105,6 +104,7 @@ def test_grade_sorts_hits_without_a_trace() -> None:
     ]
     say = lambda hit: messages.render(messages.default_messages(), hit.rule, facts={"schema": 0}, **hit.values)  # noqa: E731
     graded = grading.grade(hits, rules, shipped_use_cases(), say)
-    assert [f.rule for f in graded.findings] == ["OPS002", "TIM004"]
-    assert [n.rule for n in graded.notes] == ["OPS002", "TIM004"]
+    # The hits arrive as OPS002, TIM004; grading lists them in catalog order
+    assert [f.rule for f in graded.findings] == ["TIM004", "OPS002"]
+    assert [n.rule for n in graded.notes] == ["TIM004", "OPS002"]
     assert [g.rule for g in graded.gaps] == ["TIM004"]  # analysis grades TIM004 as error

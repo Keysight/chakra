@@ -49,6 +49,10 @@ class RuleConfigError(Exception):
     """A rule definition or an override is invalid."""
 
 
+# Stream that host (CPU) operators report; inferred from sample traces
+DEFAULT_STREAM = 0
+
+
 @dataclass
 class Rule:
     """One lint rule: its defaults, as declared beside its check."""

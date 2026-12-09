@@ -114,3 +114,12 @@ def test_messages_render_with_their_checks_values(rules) -> None:
     """Every shipped message renders once given values for each name."""
     for rule in rules.values():
         rule.message.format(**dict.fromkeys(_master(), "0"))
+
+
+def test_the_catalog_registers_every_rules_module() -> None:
+    from chakra.src.linter.rule_family import FAMILIES
+
+    folder = Path(linter.__file__).parent
+    on_disk = {p.stem for p in folder.glob("*_rules.py")}
+    registered = {f.__module__.rsplit(".", 1)[1] for f in FAMILIES}
+    assert on_disk == registered

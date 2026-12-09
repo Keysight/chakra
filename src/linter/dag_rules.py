@@ -68,7 +68,7 @@ class DagRules(RuleFamily):
         self.dup_edges += later.dup_edges
         merge_samples(self.dup_edge_ids, later.dup_edge_ids)
 
-    def add(self, node: Node) -> None:
+    def add(self, node: Node, index: TraceIndex) -> None:
         """Count a node that lists itself or repeats a parent in one field."""
         # A node with no dependencies breaks neither rule
         if not (node.ctrl_deps or node.data_deps):

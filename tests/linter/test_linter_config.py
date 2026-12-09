@@ -137,3 +137,11 @@ def test_the_cli_rejects_a_bad_use_case_file(tmp_path, capsys) -> None:
     trace = write_trace(tmp_path / "t.et", [node(1)])
     assert cli.main([str(trace), "--config", str(write(tmp_path, "[r\n"))]) == 2
     assert "malformed" in capsys.readouterr().err
+
+
+def test_a_rule_no_use_case_reads_can_only_stop_the_scan_or_inform() -> None:
+    read = set()
+    for use_case in shipped_use_cases().values():
+        read |= use_case.suitable | use_case.review | set(use_case.severity)
+    unread = {r.id: r.severity for rule_id, r in shipped_rules().items() if rule_id not in read}
+    assert {s for s in unread.values()} <= {"fatal", "info", "pass"}, unread

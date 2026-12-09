@@ -4,14 +4,14 @@ Rule message rendering: templates, placeholders and trace-wide values.
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
+import re
 import string
 from collections.abc import Mapping
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 
 from .catalog import shipped_rules
-from .index_builder import DEFAULT_STREAM
-from .rule_config import LOG, Rule, RuleConfigError, master_placeholders
+from .rule_config import DEFAULT_STREAM, LOG, Rule, RuleConfigError, master_placeholders
 
 # Message template per rule ID
 Messages = dict[str, str]
@@ -43,6 +43,19 @@ class Message(str):
         message = super().__new__(cls, text)
         message.total, message.noun = total, noun
         return message
+
+
+def sample_text(message: str, ids: list[int] | None) -> str:
+    """Append the count and sample node IDs, as (17 nodes; samples 9, 41, 65)."""
+    count = getattr(message, "total", None)
+    ids = ids or []
+    parts = []
+    # Skip a count that the message already states
+    if count and not re.search(rf"(?<![\d,])(?<!\d\.){count:,}(?![\d,]|\.\d)", message):
+        parts.append(f"{count:,} {getattr(message, 'noun', ('node', 'nodes'))[count != 1]}")
+    if ids:
+        parts.append(f"sample{'s' if len(ids) > 1 else ''} {', '.join(map(str, ids))}")
+    return f"{message} ({'; '.join(parts)})" if parts else str(message)
 
 
 # Stand-in for a placeholder that a finding cannot fill

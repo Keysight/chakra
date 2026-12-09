@@ -44,13 +44,11 @@ class AttributeRules(RuleFamily):
         }
     )
 
-    # Value field each known node attribute must use; readers assume it
-    ATTR_KINDS = {
+    attr_kinds = {
         **dict.fromkeys(("rf_id", "fw_parent", "seq_id", "scope", "tid", "fw_tid"), "int64_val"),
-        **dict.fromkeys(("stream", "comm_type", "comm_size"), "int64_val"),
-        **dict.fromkeys(("op_schema", "pg_name"), "string_val"),
         "is_cpu_op": "bool_val",
     }
+    int_attrs = frozenset(("rf_id", "scope", "fw_tid", "fw_parent"))
 
     # RecordScope values 0 to 9; NUM_SCOPES (10) is a sentinel, not a scope
     MAX_SCOPE = 9
@@ -70,9 +68,8 @@ class AttributeRules(RuleFamily):
         self.bits_seen = -1  # attribute count when `masks` was built
         self.masks = (0, 0, True)
 
-    def value_rules(self, node_id: int) -> list[str]:
+    def value_rules(self, index: TraceIndex, node_id: int) -> list[str]:
         """Return the value rules (ATT003 to ATT005) that a node breaks."""
-        index = self.index
         ints = index.int_attrs
         rf_ids, scopes = ints.get("rf_id"), ints.get("scope")
         tids, parents = ints.get("fw_tid"), ints.get("fw_parent")
@@ -96,14 +93,14 @@ class AttributeRules(RuleFamily):
         self.values.update(later.values)
         merge_sample_dict(self.value_ids, later.value_ids)
 
-    def required_masks(self) -> tuple[int, int, bool]:
+    def required_masks(self, index: TraceIndex) -> tuple[int, int, bool]:
         """
         Return the presence bits a node must hold, for a non-CPU and a CPU node.
 
         The third item tells whether a required name has no bit yet, so every
         node lacks it. The result is cached until a new attribute name appears.
         """
-        bits = self.index.attr_bits
+        bits = index.attr_bits
         if len(bits) != self.bits_seen:
             self.bits_seen = len(bits)
             base = 1 << bits["is_cpu_op"] if "is_cpu_op" in bits else 0
@@ -114,11 +111,11 @@ class AttributeRules(RuleFamily):
             self.masks = (base, cpu, unknown)
         return self.masks
 
-    def add(self, node: Node) -> None:
+    def add(self, node: Node, index: TraceIndex) -> None:
         """Record absent, mistyped, and invalid attributes of one node."""
-        index, node_id = self.index, node.id
+        node_id = node.id
         is_cpu = index.cpu_op.get(node_id, False)
-        base, cpu, unknown = self.required_masks()
+        base, cpu, unknown = self.required_masks(index)
         # Skip the per-name walk when every required bit is set
         if unknown or (cpu if is_cpu else base) & ~index.attr_mask[node_id]:
             required = self.CONVERTER_ATTRS if is_cpu else ()
@@ -130,7 +127,7 @@ class AttributeRules(RuleFamily):
         if node_id in index.bad_attr:
             self.bad += 1
             keep_sample(self.bad_ids, node_id)
-        for rule_id in self.value_rules(node_id):
+        for rule_id in self.value_rules(index, node_id):
             self.values[rule_id] += 1
             add_sample(self.value_ids, rule_id, node_id)
 

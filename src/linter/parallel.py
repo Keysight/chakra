@@ -138,11 +138,10 @@ def scan_shard(
     path: Path,
     shard: Shard,
     rules: Mapping[str, Rule],
-    attr_kinds: Mapping[str, str],
 ) -> ShardResult:
     """Run the single-pass builder over one shard with fresh families."""
     families = build_families(rules)
-    builder = IndexBuilder(path, None, attr_kinds, families)
+    builder = IndexBuilder(path, None, families)
     with open(path, "rb") as handle:
         handle.seek(shard.start)
         chunk = handle.read(shard.end - shard.start)
@@ -156,12 +155,11 @@ def scan_shards(
     shards: Sequence[Shard],
     jobs: int,
     rules: Mapping[str, Rule],
-    attr_kinds: Mapping[str, str],
 ) -> Iterator[ShardResult]:
     """Yield the result of each shard in file order while workers read ahead."""
     methods = multiprocessing.get_all_start_methods()
     context = multiprocessing.get_context("fork" if "fork" in methods else "spawn")
     with ProcessPoolExecutor(max_workers=jobs, mp_context=context) as pool:
-        futures = [pool.submit(scan_shard, path, s, rules, attr_kinds) for s in shards]
+        futures = [pool.submit(scan_shard, path, s, rules) for s in shards]
         for future in futures:
             yield future.result()

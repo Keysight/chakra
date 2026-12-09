@@ -5,6 +5,7 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
 import logging
+import operator
 import sys
 import time
 from collections import Counter
@@ -30,65 +31,51 @@ PROGRESS_STEP = 50_000
 # Bytes read per block while counting nodes
 SCAN_BLOCK = 1 << 22
 
-# Stream that host (CPU) operators report; inferred from sample traces
-DEFAULT_STREAM = 0
-
-# Integer attributes whose values rules read
-INT_ATTRS = ("rf_id", "scope", "fw_tid", "fw_parent", "comm_size", "comm_type")
-
 # Attributes only PyTorch-derived traces carry; synthetic traces lack them
 PYTORCH_ATTRS = ("rf_id", "tid")
-
-# Attributes whose values the index stores
-TRACKED_ATTRS = frozenset(("stream", "is_cpu_op", "op_schema", *INT_ATTRS))
 
 # How the node loop treats an attribute: nothing, or store its value
 ROLE_NONE, ROLE_INT, ROLE_STREAM, ROLE_CPU_OP, ROLE_SCHEMA = range(5)
 ROLES = {"stream": ROLE_STREAM, "is_cpu_op": ROLE_CPU_OP, "op_schema": ROLE_SCHEMA}
 
 
-# Fields that merge does not fold by type: the shard that opens the file owns
-# them, or merge handles them by hand (masks follow `attr_bits`)
-MERGE_SKIP = frozenset(
-    (
-        "path",
-        "file_name",
-        "file_size",
-        "expected_nodes",
-        "header",
-        "error",
-        "attr_bits",
-        "attr_mask",
-        "total",
-        "elapsed",
-    )
-)
-
-
-# Fields that map a key to a dictionary; merge folds the inner dictionaries
-NESTED = frozenset(("int_attrs",))
-
-
-def fold(mine: Any, theirs: Any, nested: bool) -> Any:
-    """Fold the later span's value of one index field into the earlier span's."""
-    if isinstance(mine, Counter):
-        mine.update(theirs)
-    elif isinstance(mine, dict) and nested:
-        for key, values in theirs.items():
-            mine.setdefault(key, {}).update(values)
-    elif isinstance(mine, dict):
-        mine.update(theirs)
-    elif isinstance(mine, set):
-        mine |= theirs
-    elif isinstance(mine, list):
-        mine += theirs
-    elif isinstance(mine, bool):  # before int: a bool is an int
-        return mine or theirs
-    elif isinstance(mine, int):
-        return mine + theirs
-    else:
-        raise TypeError(f"cannot fold index field of type {type(mine).__name__}; add it to MERGE_SKIP")
+def merge_nested(mine: dict, theirs: dict) -> dict:
+    """Fold dictionaries of dictionaries; inner keys of the later span win."""
+    for key, inner in theirs.items():
+        mine.setdefault(key, {}).update(inner)
     return mine
+
+
+def merge_update(mine: Any, theirs: Any) -> Any:
+    """Fold a dictionary or Counter; the later span wins a repeated key."""
+    mine.update(theirs)
+    return mine
+
+
+# How merge folds one field of a later span into the earlier one; every
+# TraceIndex field declares a mode through `fact` or `own`
+MERGE_MODES: dict[str, Callable[[Any, Any], Any]] = {
+    "update": merge_update,
+    "counter": merge_update,
+    "nested": merge_nested,
+    "union": operator.or_,
+    "extend": operator.add,
+    "sum": operator.add,
+    "or": lambda mine, theirs: mine or theirs,
+}
+
+# Mode of the fields the first span owns, or that merge handles by hand
+OWN = "own"
+
+
+def fact(mode: str, factory: Callable[[], Any]) -> Any:
+    """Declare a merged index field: its empty value and how spans fold."""
+    return field(default_factory=factory, metadata={"merge": mode})
+
+
+def own(**kwargs: Any) -> Any:
+    """Declare an index field that merge leaves to the first span."""
+    return field(metadata={"merge": OWN}, **kwargs)
 
 
 class ShardConflict(Exception):
@@ -99,37 +86,37 @@ class ShardConflict(Exception):
 class TraceIndex:
     """Compact per-node facts, one dictionary per fact, keyed by node ID."""
 
-    path: Path = field(default_factory=Path)
-    file_name: str = ""
-    file_size: int = 0  # bytes
-    expected_nodes: int | None = None  # prescan count; None if unscannable
-    header: dict[str, object] = field(default_factory=dict)
-    node_type: dict[int, int] = field(default_factory=dict)
-    duration: dict[int, int] = field(default_factory=dict)
-    name: dict[int, str] = field(default_factory=dict)
-    ctrl_deps: dict[int, tuple[int, ...]] = field(default_factory=dict)
-    data_deps: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    path: Path = own(default_factory=Path)
+    file_name: str = own(default="")
+    file_size: int = own(default=0)  # bytes
+    expected_nodes: int | None = own(default=None)  # prescan count; None if unscannable
+    header: dict[str, object] = own(default_factory=dict)
+    node_type: dict[int, int] = fact("update", dict)
+    duration: dict[int, int] = fact("update", dict)
+    name: dict[int, str] = fact("update", dict)
+    ctrl_deps: dict[int, tuple[int, ...]] = fact("update", dict)
+    data_deps: dict[int, tuple[int, ...]] = fact("update", dict)
     # Bit i is set when attribute attr_bits[i] is present on the node
-    attr_mask: dict[int, int] = field(default_factory=dict)
-    attr_bits: dict[str, int] = field(default_factory=dict)
-    stream: dict[int, int] = field(default_factory=dict)
-    cpu_op: dict[int, bool] = field(default_factory=dict)
-    op_schema: dict[int, str] = field(default_factory=dict)  # non-empty only
+    attr_mask: dict[int, int] = own(default_factory=dict)  # merge renumbers it
+    attr_bits: dict[str, int] = own(default_factory=dict)  # merge extends it
+    stream: dict[int, int] = fact("update", dict)
+    cpu_op: dict[int, bool] = fact("update", dict)
+    op_schema: dict[int, str] = fact("update", dict)  # non-empty only
     # Integer attribute values, by attribute name then node ID
-    int_attrs: dict[str, dict[int, int]] = field(default_factory=dict)
+    int_attrs: dict[str, dict[int, int]] = fact("nested", dict)
     # Nodes with a wrongly typed or repeated attribute
-    bad_attr: set[int] = field(default_factory=set)
+    bad_attr: set[int] = fact("union", set)
     # Nodes recording neither input nor output values
-    no_tensor_io: set[int] = field(default_factory=set)
-    type_counts: Counter = field(default_factory=Counter)
-    duplicate_ids: list[int] = field(default_factory=list)
+    no_tensor_io: set[int] = fact("union", set)
+    type_counts: Counter = fact("counter", Counter)
+    duplicate_ids: list[int] = fact("extend", list)
     # A dependency on a higher ID; without one a graph cannot hold a cycle
-    forward_ctrl: bool = False
-    forward_data: bool = False
-    pytorch_nodes: int = 0  # nodes carrying PyTorch-only attributes
-    total: int = 0
-    elapsed: float = 0.0
-    error: Exception | None = None  # why the file could not be read
+    forward_ctrl: bool = fact("or", bool)
+    forward_data: bool = fact("or", bool)
+    pytorch_nodes: int = fact("sum", int)  # nodes carrying PyTorch-only attributes
+    total: int = own(default=0)
+    elapsed: float = own(default=0.0)
+    error: Exception | None = own(default=None)  # why the file could not be read
 
     @property
     def synthetic(self) -> bool:
@@ -161,9 +148,9 @@ class TraceIndex:
             later.attr_mask = {n: renumbered[m] for n, m in later.attr_mask.items()}
         self.attr_mask.update(later.attr_mask)
         for item in fields(self):
-            if item.name not in MERGE_SKIP:
-                mine, theirs = getattr(self, item.name), getattr(later, item.name)
-                setattr(self, item.name, fold(mine, theirs, item.name in NESTED))
+            mode = item.metadata["merge"]
+            if mode != OWN:
+                setattr(self, item.name, MERGE_MODES[mode](getattr(self, item.name), getattr(later, item.name)))
 
     def has_attr(self, node_id: int, name: str) -> bool:
         """Tell whether the node carries the named attribute."""
@@ -178,26 +165,29 @@ class IndexBuilder:
         self,
         path: Path,
         on_progress: Callable[[int, int], None] | None = None,
-        attr_kinds: Mapping[str, str] | None = None,
         families: Sequence[RuleFamily] = (),
     ) -> None:
         """
         Bind the trace path and optional collaborators.
 
         `on_progress` receives (nodes read, total) and needs the prescan.
-        `attr_kinds` maps attribute names to their required value field.
         `families` receive every node through `add` during the single pass.
         """
         self.on_progress = on_progress
-        self.attr_kinds = attr_kinds or {}
+        # What the families declare: required value kinds, integer values to store
+        self.attr_kinds: dict[str, str] = {}
+        self.int_attrs: set[str] = set()
+        for family in families:
+            clash = {n for n, k in family.attr_kinds.items() if self.attr_kinds.setdefault(n, k) != k}
+            if clash:
+                raise TypeError(f"{type(family).__name__} declares conflicting kinds for {sorted(clash)}")
+            self.int_attrs |= family.int_attrs
         self.families = tuple(f for f in families if f.reads_nodes())
         # Families to call per node type; filled on first sight of a type
         self.dispatch: dict[int, tuple[RuleFamily, ...]] = {}
         self.index = TraceIndex(path=path, file_name=path.name)
         # Attribute name to (bit, PyTorch-only, value kind, role); see `plan_for`
         self.plan: dict[str, tuple[int, bool, str | None, int]] = {}
-        for family in families:
-            family.index = self.index
 
     @property
     def path(self) -> Path:
@@ -313,7 +303,7 @@ class IndexBuilder:
             index.expected_nodes = expected
         start = time.perf_counter()
         try:
-            results = scan_shards(index.path, shards, jobs, rules, self.attr_kinds)
+            results = scan_shards(index.path, shards, jobs, rules)
             merged = self.merge_shards(results, expected)
         except Exception as exc:  # noqa: BLE001 - the one-pass reader reports real defects
             LOG.debug("parallel read of %s failed (%s); reading in one process", index.path, exc)
@@ -411,14 +401,14 @@ class IndexBuilder:
                 f for f in self.families if f.node_types is None or node.type in f.node_types
             )
         for family in families:
-            family.add(node)
+            family.add(node, index)
 
     def plan_for(self, name: str) -> tuple[int, bool, str | None, int]:
         """Build, once per attribute name, everything the node loop needs."""
         bits = self.index.attr_bits
         if name not in bits:
             bits[name] = len(bits)
-        role = ROLES.get(name, ROLE_INT if name in TRACKED_ATTRS else ROLE_NONE)
+        role = ROLES.get(name, ROLE_INT if name in self.int_attrs else ROLE_NONE)
         entry = (1 << bits[name], name in PYTORCH_ATTRS, self.attr_kinds.get(name), role)
         self.plan[name] = entry
         return entry

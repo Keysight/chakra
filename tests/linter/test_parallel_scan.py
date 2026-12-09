@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 from chakra.schema.protobuf.et_def_pb2 import COMM_COLL_NODE, COMM_SEND_NODE, COMP_NODE, Node
 from chakra.src.linter import parallel
-from chakra.src.linter.attribute_rules import AttributeRules
 from chakra.src.linter.catalog import shipped_rules
 from chakra.src.linter.index_builder import IndexBuilder, TraceIndex
 from chakra.src.linter.linter import lint_trace
@@ -53,7 +52,7 @@ def random_nodes(count: int, seed: int = 7, repeat_ids: bool = False) -> list[No
 def read(path: Path, jobs: int) -> IndexBuilder:
     """Build the index of a trace with `jobs` processes; keep the builder."""
     families = build_families(shipped_rules())
-    builder = IndexBuilder(path, None, AttributeRules.ATTR_KINDS, families)
+    builder = IndexBuilder(path, None, families)
     builder.build(jobs, shipped_rules())
     assert builder.index.error is None
     return builder
@@ -134,3 +133,12 @@ def test_index_merge_folds_every_field() -> None:
     early.merge(late)
     assert (early.node_type, early.duplicate_ids, early.forward_ctrl, early.pytorch_nodes) == ({7: 1}, [7], True, 2)
     assert early.int_attrs == {"rf_id": {7: 3}}
+
+
+def test_every_index_field_declares_how_spans_merge() -> None:
+    from dataclasses import fields
+
+    from chakra.src.linter.index_builder import MERGE_MODES, OWN, TraceIndex
+
+    modes = {f.name: f.metadata.get("merge") for f in fields(TraceIndex)}
+    assert not [name for name, mode in modes.items() if mode not in {*MERGE_MODES, OWN}]

@@ -90,13 +90,14 @@ def run_timing(synthetic: bool, groups: dict[int, tuple[int, int]], disabled: fr
     """Feed {type: (nodes, zero-duration nodes)} to the family; return hits."""
     family = TimingRules(disabled)
     index = TraceIndex(header={} if synthetic else {"pid": 1})
-    family.index = index
     node_id = 0
     for node_type, (count, zeros) in groups.items():
         index.type_counts[node_type] = count
         for i in range(count):
             node_id += 1
-            family.add(Node(id=node_id, type=node_type, duration_micros=0 if i < zeros else 5, start_time_micros=1))
+            family.add(
+                Node(id=node_id, type=node_type, duration_micros=0 if i < zeros else 5, start_time_micros=1), index
+            )
     index.total = node_id
     return family.finish(index) if node_id else []
 

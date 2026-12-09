@@ -4,8 +4,6 @@ Replay rules fed by the single pass over a trace.
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
-import ast
-import json
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
@@ -17,6 +15,7 @@ from chakra.schema.protobuf.et_def_pb2 import COMP_NODE, Node
 
 from .exempt import exempt_matcher
 from .index_builder import TraceIndex
+from .io_fields import io_counts
 from .rule_config import ERROR, PASSED, WARNING, Rule
 from .rule_family import Hit, RuleFamily, register, rule
 from .sampling import add_sample, keep_sample, merge_sample_dict, merge_samples
@@ -33,47 +32,6 @@ KERNEL_BASE = re.compile(r"^(?:void\s+)?(?:\(anonymous namespace\)::)?((?:[^<(#:
 
 # Longest family label shown; longer names truncate with an ellipsis
 FAMILY_LABEL_LIMIT = 48
-
-
-@lru_cache(maxsize=65536)
-def literal_list(text: str) -> list | None:
-    """Parse a Python literal list; None when it is not one."""
-    try:
-        value = ast.literal_eval(text)
-    except (ValueError, SyntaxError, MemoryError, RecursionError):
-        return None
-    return value if isinstance(value, list) else None
-
-
-def parse_io(text: str) -> list | None:
-    """Parse one I/O field; an empty string is an empty list, else None."""
-    if not text:
-        return []
-    # Fields are Python literals; the C JSON parser is 3x faster when it fits
-    try:
-        value = json.loads(text.replace("'", '"'))
-    except ValueError:
-        # Slow path: embedded quotes break the JSON swap; cache repeats only
-        return literal_list(text)
-    return value if isinstance(value, list) else None
-
-
-def io_length(text: str) -> int | None:
-    """Count the items of one I/O field; None when it is not a list."""
-    items = parse_io(text)
-    return None if items is None else len(items)
-
-
-# Fields repeat across nodes (about 60% of values in sample traces); cache counts
-cached_io_length = lru_cache(maxsize=65536)(io_length)
-
-
-def io_counts(info) -> int | None:
-    """Return the I/O item count; None when a field fails or counts differ."""
-    counts = cached_io_length(info.values), cached_io_length(info.shapes), cached_io_length(info.types)
-    if None in counts:
-        return None
-    return counts[0] if counts[0] == counts[1] == counts[2] else None
 
 
 def op_family(name: str) -> str:
@@ -234,6 +192,7 @@ class ReplayRules(RuleFamily):
     OPS006 = "OPS006"  # no replayable CPU operators, synthetic trace
 
     prefix = "OPS"
+    attr_kinds = {"op_schema": "string_val"}
     order = 50
 
     @classmethod
@@ -264,9 +223,9 @@ class ReplayRules(RuleFamily):
         self.io_ids: dict[str, list[int]] = {}
         self.resolved = False
 
-    def add(self, node: Node) -> None:
+    def add(self, node: Node, index: TraceIndex) -> None:
         """Record the schema, CPU status, and I/O of one node."""
-        index, node_id = self.index, node.id
+        node_id = node.id
         add_sample(self.type_ids, node.type, node_id)
         if node.type != COMP_NODE:
             return

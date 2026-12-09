@@ -84,7 +84,7 @@ class StorageRules(RuleFamily):
         self.counts.update(later.counts)
         merge_sample_dict(self.ids, later.ids)
 
-    def add(self, node: Node) -> None:
+    def add(self, node: Node, index: TraceIndex) -> None:
         """Record the storage defects of one node."""
         payload = node.WhichOneof(OP_INFO)
         expected = PAYLOAD_OF_TYPE.get(node.type)

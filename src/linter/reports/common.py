@@ -4,7 +4,6 @@ Report pieces shared by the CLI, markdown and HTML renderers.
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
-from ..catalog import shipped_rules
 from ..grading import NOT_SUITABLE, READY, REVIEW, Finding, TraceResult
 from ..rule_config import ERROR, INFO, WARNING
 
@@ -19,17 +18,11 @@ def plural(count: int, noun: str) -> str:
     return f"{count:,} {noun}{'' if count == 1 else 's'}"
 
 
-def rule_positions() -> dict[str, int]:
-    """Map each rule ID to its position in the shipped catalog."""
-    return {rule_id: i for i, rule_id in enumerate(shipped_rules())}
-
-
 def trace_findings(result: TraceResult) -> list[Finding]:
     """List every finding for one trace in catalog order."""
     if result.fatal_rule:
-        return [Finding(ERROR, result.problems[0], result.fatal_rule)]
-    order = rule_positions()
-    return sorted(result.findings, key=lambda f: order.get(f.rule, len(order)))
+        return [Finding(result.fatal_rule, ERROR, result.problems[0])]
+    return result.findings
 
 
 def stylish_rows(result: TraceResult) -> list[tuple[str, str, str]]:

@@ -18,7 +18,7 @@ from chakra.schema.protobuf.et_def_pb2 import (
 )
 
 from .index_builder import TraceIndex
-from .replay_rules import parse_io
+from .io_fields import parse_io
 from .rule_config import ERROR, INFO, WARNING
 from .rule_family import Hit, RuleFamily, register, rule
 from .sampling import add_sample, keep_sample, merge_sample_dict, merge_samples
@@ -29,6 +29,8 @@ class CommRules(RuleFamily):
     """Missing communication attributes, zero sizes, absent device-side data."""
 
     prefix = "COM"
+    attr_kinds = {**dict.fromkeys(("comm_type", "comm_size"), "int64_val"), "pg_name": "string_val"}
+    int_attrs = frozenset(("comm_type", "comm_size"))
     order = 40
 
     # Rule IDs; each names the `@rule` that declares it
@@ -88,9 +90,9 @@ class CommRules(RuleFamily):
         name = items[(0 if seq_first else 1) + 3] if len(items) > (0 if seq_first else 1) + 3 else ""
         return "".join(c for c in name.lower() if c.isalpha()) if isinstance(name, str) else ""
 
-    def add(self, node: Node) -> None:
+    def add(self, node: Node, index: TraceIndex) -> None:
         """Record missing attributes and zero sizes of one communication node."""
-        node_type, node_id, index = node.type, node.id, self.index
+        node_type, node_id = node.type, node.id
         if node_type == COMP_NODE:
             if self.HOST_COMM_NAME in index.name[node_id] and self.host_call(node) not in self.HOST_NO_TRANSFER:
                 # A call of unknown kind counts, so a bad layout hides nothing

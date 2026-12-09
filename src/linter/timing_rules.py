@@ -71,7 +71,7 @@ class TimingRules(RuleFamily):
         self.no_start += later.no_start
         merge_samples(self.no_start_ids, later.no_start_ids)
 
-    def add(self, node: Node) -> None:
+    def add(self, node: Node, index: TraceIndex) -> None:
         """Record the duration and start time of one node."""
         # The metadata node describes the trace; it executes nothing
         if node.type == METADATA_NODE:

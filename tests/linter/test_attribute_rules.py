@@ -5,15 +5,22 @@ from itertools import product
 import pytest
 from chakra.schema.protobuf.et_def_pb2 import AttributeProto
 from chakra.src.linter.attribute_rules import AttributeRules
+from chakra.src.linter.catalog import shipped_rules
+from chakra.src.linter.rule_family import build_families
 from families import attr, node, run
 
 CPU = {"is_cpu_op": True, "rf_id": 1, "fw_parent": 1, "seq_id": 1, "scope": 1, "tid": 1, "fw_tid": 1}
 CPU["op_schema"] = "aten::add() -> Tensor"
 
 
+def peers() -> list:
+    """Build the other families; the attribute kinds they declare reach ATT002."""
+    return [f for f in build_families(shipped_rules()) if not isinstance(f, AttributeRules)]
+
+
 def hits_of(nodes: list) -> dict[tuple[str, str | None], tuple]:
     """Run the family; return {rule: (count, sample ids)}."""
-    hits, _ = run(AttributeRules(), nodes)
+    hits, _ = run(AttributeRules(), nodes, others=peers())
     return {(h.rule, h.values.get("name")): (h.values["count"], h.ids) for h in hits}
 
 
@@ -98,5 +105,5 @@ def test_sample_ids_keep_first_two_then_latest() -> None:
 def test_disabled_rule_emits_nothing(off) -> None:
     built = [node(1, rf_id=0, scope=11, fw_tid=1, fw_parent=0, tid=1), node(2)]
     built[1].attr.extend([wrong("stream", "uint64_val")])
-    hits, _ = run(AttributeRules({off}), built)
+    hits, _ = run(AttributeRules({off}), built, others=peers())
     assert {h.rule for h in hits} == {"ATT001", "ATT002", "ATT003", "ATT004", "ATT005"} - {off}

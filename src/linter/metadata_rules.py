@@ -50,7 +50,7 @@ class MetadataRules(RuleFamily):
         """Fold in the counters of the next span of nodes."""
         merge_sample_dict(self.type_ids, later.type_ids)
 
-    def add(self, node: Node) -> None:
+    def add(self, node: Node, index: TraceIndex) -> None:
         """Sample the nodes of a type that the schema does not define."""
         if node.type not in NodeType.DESCRIPTOR.values_by_number:
             add_sample(self.type_ids, node.type, node.id)

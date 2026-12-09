@@ -177,7 +177,7 @@ def test_io_counts_match_the_parsed_lengths(values, shapes, types, expected) -> 
     """The cached count equals the length of the parsed lists; None on a bad field."""
     from types import SimpleNamespace
 
-    from chakra.src.linter.replay_rules import io_counts
+    from chakra.src.linter.io_fields import io_counts
 
     info = SimpleNamespace(values=values, shapes=shapes, types=types)
     assert io_counts(info) == expected

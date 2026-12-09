@@ -10,8 +10,8 @@ from typing import Self
 
 from chakra.schema.protobuf.et_def_pb2 import METADATA_NODE, Node
 
-from .index_builder import DEFAULT_STREAM, TraceIndex
-from .rule_config import ERROR, WARNING
+from .index_builder import TraceIndex
+from .rule_config import DEFAULT_STREAM, ERROR, WARNING
 from .rule_family import Hit, RuleFamily, register, rule
 from .sampling import keep_sample, merge_samples, tally
 
@@ -21,6 +21,7 @@ class KinetoRules(RuleFamily):
     """Device links of captured traces: streams and host parents."""
 
     prefix = "KIN"
+    attr_kinds = {"stream": "int64_val"}
     order = 30
 
     # Rule IDs; each names the `@rule` that declares it
@@ -41,12 +42,12 @@ class KinetoRules(RuleFamily):
         merge_samples(self.no_stream_ids, later.no_stream_ids)
         self.device_parents.update(later.device_parents)
 
-    def add(self, node: Node) -> None:
+    def add(self, node: Node, index: TraceIndex) -> None:
         """Record the stream and parents of one node."""
         # The metadata node describes the trace; it executes nothing
         if node.type == METADATA_NODE:
             return
-        index, node_id = self.index, node.id
+        node_id = node.id
         if not index.has_attr(node_id, "stream"):
             keep_sample(self.no_stream_ids, node_id)
             return

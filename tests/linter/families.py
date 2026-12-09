@@ -1,9 +1,9 @@
 """Helpers that build small generated traces and feed them to the linter."""
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from chakra.schema.protobuf.et_def_pb2 import COMP_NODE, AttributeProto, GlobalMetadata, Node
-from chakra.src.linter.attribute_rules import AttributeRules
 from chakra.src.linter.index_builder import IndexBuilder, TraceIndex
 from chakra.src.linter.rule_family import Hit, RuleFamily
 from chakra.src.third_party.utils.protolib import encodeMessage
@@ -27,9 +27,17 @@ def node(
     return built
 
 
-def run(family: RuleFamily, nodes: list[Node], header: dict[str, object] | None = None) -> tuple[list[Hit], TraceIndex]:
-    """Feed nodes to the family through a builder; return its hits and index."""
-    builder = IndexBuilder(Path("t.et"), attr_kinds=AttributeRules.ATTR_KINDS, families=[family])
+def run(
+    family: RuleFamily,
+    nodes: list[Node],
+    header: dict[str, object] | None = None,
+    others: Sequence[RuleFamily] = (),
+) -> tuple[list[Hit], TraceIndex]:
+    """Feed nodes to the family through a builder; return its hits and index.
+
+    `others` also read the nodes, so the index holds the attribute facts they declare.
+    """
+    builder = IndexBuilder(Path("t.et"), families=[family, *others])
     builder.index.header = {"pid": 1} if header is None else header
     for built in nodes:
         builder.add(built)

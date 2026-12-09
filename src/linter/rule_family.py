@@ -109,11 +109,14 @@ class RuleFamily:
     # A gate family grades first; its fatal findings stop the scan
     gate: bool = False
 
+    # Value field each attribute must use, by name; the builder flags others
+    attr_kinds: Mapping[str, str] = {}
+
+    # Integer attributes whose values the index stores for this family
+    int_attrs: frozenset[str] = frozenset()
+
     # Node types `add` needs; None means every node. Others skip the call.
     node_types: frozenset[int] | None = None
-
-    # Shared index, bound by the builder; holds the facts of the current node
-    index: "TraceIndex"
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         """Collect `@rule` methods and validate their IDs."""
@@ -143,8 +146,8 @@ class RuleFamily:
         self.enabled = frozenset(self.checks) - frozenset(disabled)
 
     def __getstate__(self) -> dict[str, object]:
-        """Drop the shared index and the name matcher; neither crosses processes."""
-        return {k: v for k, v in vars(self).items() if k not in ("index", "skip")}
+        """Drop the name matcher; it does not cross processes."""
+        return {k: v for k, v in vars(self).items() if k != "skip"}
 
     def merge(self, later: Self) -> None:
         """
@@ -164,8 +167,8 @@ class RuleFamily:
         """Build the family for a scan; override to read its rule settings."""
         return cls(disabled)
 
-    def add(self, node: Node) -> None:
-        """Update accumulators from one node."""
+    def add(self, node: Node, index: "TraceIndex") -> None:
+        """Update accumulators from one node; `index` holds its facts."""
 
     def resolve(self, index: "TraceIndex") -> None:
         """Derive facts that need the whole index; runs once, before `finish`."""

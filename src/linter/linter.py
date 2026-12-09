@@ -7,9 +7,8 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from .attribute_rules import AttributeRules
 from .catalog import shipped_rules
-from .grading import TraceResult, assign_severity, grade
+from .grading import TraceResult, grade, run_checks
 from .index_builder import IndexBuilder
 from .linter_config import UseCase, shipped_use_cases
 from .messages import Message, render, rule_messages
@@ -40,7 +39,7 @@ def lint_trace(
     use_cases = use_cases or shipped_use_cases()
     # Registered families in report order: findings list in this order
     families = build_families(rules)
-    index = IndexBuilder(path, on_progress, AttributeRules.ATTR_KINDS, families).build(jobs, rules)
+    index = IndexBuilder(path, on_progress, families).build(jobs, rules)
     for family in families:
         family.resolve(index)
     header = index.header
@@ -70,14 +69,12 @@ def lint_trace(
         return render(messages, hit.rule, facts=facts, noun=rules[hit.rule].noun, **hit.values)
 
     # A fatal hit from a gate family stops the scan before grading
-    hits = assign_severity([h for f in families if f.gate for h in f.finish(index)], rules)
+    hits = run_checks(families, index, rules)
     fatal = [h for h in hits if h.severity == FATAL]
     if fatal:
         result.problems = [say(h) for h in fatal]
         result.fatal_rule = fatal[0].rule
         return result
-    # Integrity ran first; the rest follow in report order
-    hits += assign_severity([h for f in families if not f.gate for h in f.finish(index)], rules)
     graded = grade(hits, rules, result.use_cases, say)
     result.findings, result.notes, result.gaps = graded.findings, graded.notes, graded.gaps
     return result

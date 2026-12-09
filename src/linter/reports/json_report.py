@@ -19,10 +19,10 @@ def render_json(results: list[tuple[Path, TraceResult]]) -> str:
         findings = trace_findings(result)
         messages = [
             {
-                "nodeId": f.node_ids[0] if f.node_ids else None,
-                "sampleNodeIds": f.node_ids,
+                "nodeId": f.ids[0] if f.ids else None,
+                "sampleNodeIds": f.ids,
                 "severity": f.severity,
-                "message": str(f.message),
+                "message": str(f.label),
                 "count": getattr(f.message, "total", None),
                 "ruleId": f.rule,
             }
