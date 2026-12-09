@@ -4,7 +4,7 @@
 
 A forked DataLoader worker loses the rank_tracker thread-local, so
 ``get_rank()`` returns None inside the worker and every worker's host JSON
-gets mislabeled ``host_rank0_w*.json`` on non-zero ranks — which makes the
+gets mislabeled ``host_rank0_l*_i*_w*.json`` on non-zero ranks — which makes the
 per-rank merge on the secondary host silently drop the workers' getitem/FS
 nodes. The rank is therefore captured at make_worker_init_fn() creation
 (main process, where it's valid) and baked into the picklable/inherited

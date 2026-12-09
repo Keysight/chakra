@@ -202,11 +202,18 @@ def _capture(
     wrap: bool = True,
     sentinel: Path | None = None,
     in_order: bool = True,
+    start_method: str = "fork",
+    first_iter_in_profiler: bool = False,
+    warmup_epoch: bool = False,
 ) -> dict[str, Any]:
     """Run the capture flow for one process. Return what it observed.
 
     ``in_order=False`` is passed to the loader only when this torch has the argument.
     The child reports in ``out_of_order`` whether the loader returns batches as they arrive.
+    ``first_iter_in_profiler`` makes the first ``iter()`` run inside the profile block: the workers
+    then fork while the main profiler is active.
+    ``warmup_epoch`` reads one full epoch before the profiler starts. The profiled epoch then
+    runs on a new iterator of the same loader. Use it with ``persistent=True``.
     """
     rank = _rank()
     observed: dict[str, Any] = {
@@ -231,19 +238,22 @@ def _capture(
             batch_size=BATCH_SIZE,
             sampler=sampler,
             num_workers=NUM_WORKERS,
-            multiprocessing_context="fork",
+            multiprocessing_context=start_method,
             persistent_workers=persistent,
             worker_init_fn=make_worker_init_fn(str(out)),
             **loader_options,
         )
         # Pre-spawn the workers BEFORE the main observer is registered.
-        it = iter(loader)
+        it = None if first_iter_in_profiler else iter(loader)
+        if warmup_epoch:
+            _consume(it, {"items": [], "batches": 0, "error": None})
+            it = None
         et = ExecutionTraceObserver()
         et.register_callback(str(out / f"host_rank{rank}.json"))
         prof = torch.profiler.profile(activities=[ProfilerActivity.CPU], execution_trace_observer=et)
         with prof:
             for epoch in range(epochs):
-                if epoch > 0:
+                if it is None or epoch > 0:
                     it = iter(loader)
                 _consume(it, observed, stop_after=stop_after, sentinel=sentinel)
                 if observed["error"] is not None:
@@ -253,6 +263,7 @@ def _capture(
                     break
         prof.export_chrome_trace(str(out / f"device_rank{rank}.json"))
         # Make the workers exit now, so that each one finalizes its files before the merge.
+        assert it is not None, "a scenario has at least one epoch"
         it._inner._shutdown_workers()
     finally:
         disable_storage_capture()
@@ -314,6 +325,60 @@ def _two_loaders(out: Path) -> dict[str, Any]:
     return observed
 
 
+def _two_worker_loaders(out: Path) -> dict[str, Any]:
+    """Run two persistent loaders with 2 workers each. Call ``iter()`` on both before the main observer.
+
+    Both loaders read the same items. The loader numbers are 0 and 1. Main then reads the first
+    loader to its end, and then the second one, inside the profiler.
+    """
+    rank = _rank()
+    observed: dict[str, Any] = {
+        "items": [],
+        "batches": 0,
+        "error": None,
+        "merge_error": None,
+        "merge_warnings": [],
+        "merged": None,
+        "out_of_order": False,
+        "second_items": [],
+    }
+    second_seen: dict[str, Any] = {"items": [], "batches": 0, "error": None}
+    _write_items(out)
+    before = _symbols()
+    enable_storage_capture(backend_hint="local_tmpfs")
+    try:
+        loaders = [
+            DataLoader(
+                wrap_dataset(ItemDataset(out)),
+                batch_size=BATCH_SIZE,
+                num_workers=NUM_WORKERS,
+                multiprocessing_context="fork",
+                persistent_workers=True,
+                worker_init_fn=make_worker_init_fn(str(out)),
+            )
+            for _ in range(2)
+        ]
+        # Pre-spawn the workers of both loaders BEFORE the main observer is registered.
+        first_it, second_it = (iter(loader) for loader in loaders)
+        et = ExecutionTraceObserver()
+        et.register_callback(str(out / f"host_rank{rank}.json"))
+        prof = torch.profiler.profile(activities=[ProfilerActivity.CPU], execution_trace_observer=et)
+        with prof:
+            _consume(first_it, observed)
+            _consume(second_it, second_seen)
+        prof.export_chrome_trace(str(out / f"device_rank{rank}.json"))
+        # Make the workers exit now, so that each one finalizes its files before the merge.
+        first_it._inner._shutdown_workers()
+        second_it._inner._shutdown_workers()
+    finally:
+        disable_storage_capture()
+    after = _symbols()
+    observed["not_restored"] = sorted(name for name, symbol in before.items() if after[name] is not symbol)
+    observed["second_items"] = second_seen["items"]
+    observed["error"] = observed["error"] or second_seen["error"]
+    return observed
+
+
 def _merge(out: Path, observed: dict[str, Any]) -> None:
     """Merge the traces. Report the merged files, the error if any, and the text of each warning."""
     with warnings.catch_warnings(record=True) as caught:
@@ -346,6 +411,13 @@ _SCENARIOS: dict[str, Callable[[Path], dict[str, Any]]] = {
     "unbalanced_iterable": lambda out: _capture(out, UnbalancedIterable(), wrap=False),
     "out_of_order": lambda out: _capture(out, ItemDataset(out), in_order=False),
     "two_loaders": _two_loaders,
+    "two_worker_loaders": _two_worker_loaders,
+    # The second epoch forks new workers inside the profiler.
+    "nonpersistent_two_epochs": lambda out: _capture(out, ItemDataset(out), epochs=2),
+    # One full epoch before the profiler starts, then one epoch inside it.
+    "warmup_epoch": lambda out: _capture(out, ItemDataset(out), persistent=True, warmup_epoch=True),
+    "first_iter_inside_profiler": lambda out: _capture(out, ItemDataset(out), first_iter_in_profiler=True),
+    "spawn_workers": lambda out: _capture(out, ItemDataset(out), start_method="spawn"),
     "ddp": _ddp_capture,
 }
 

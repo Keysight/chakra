@@ -84,7 +84,11 @@ def test_two_ranks_write_and_merge_their_own_traces(tmp_path):
     for rank in range(_WORLD_SIZE):
         assert seen[rank]["error"] is None
         assert seen[rank]["not_restored"] == []
-        for name in (f"host_rank{rank}.json", f"host_rank{rank}_w0.json", f"host_rank{rank}_w1.json"):
+        for name in (
+            f"host_rank{rank}.json",
+            f"host_rank{rank}_l0_i0_w0.json",
+            f"host_rank{rank}_l0_i0_w1.json",
+        ):
             # The rank tracker sets the rank and the world size. The main file and each worker file
             # say so in their metadata region. A worker gets the rank from the main process.
             assert _global_metadata(out / name) == [{"rank": str(rank), "world_size": str(_WORLD_SIZE)}], name

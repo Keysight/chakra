@@ -20,6 +20,12 @@ from chakra.src.capture.storage.dataloader_tracker import (
 from torch.utils.data import DataLoader, Dataset, DistributedSampler
 
 
+@pytest.fixture
+def no_active_profiler(monkeypatch):
+    """Run the worker loop wrapper as a worker that did not inherit an active profiler."""
+    monkeypatch.setattr(dt._emit, "_profiler_active", lambda: False)
+
+
 class _Toy(Dataset):
     def __len__(self):
         return 8
@@ -128,6 +134,31 @@ def test_emits_recipe_iter_consume_sequence(monkeypatch):
     }
 
 
+def test_the_recipe_waits_for_an_active_profiler(monkeypatch):
+    calls = []
+    active = [False]
+    monkeypatch.setattr(dt, "emit_batch", lambda **fields: calls.append(fields))
+    monkeypatch.setattr(dt._emit, "_profiler_active", lambda: active[0])
+
+    install_dataloader_tracker()
+    try:
+        loader = DataLoader(_RecipeDataset(), batch_size=4, num_workers=0)
+        for _ in loader:  # warm-up epoch: no profiler
+            pass
+        assert [c for c in calls if c["dl_kind"] == "recipe"] == []
+        assert not getattr(loader, "_chakra_capture_recipe_emitted", False)
+        active[0] = True
+        for _ in loader:
+            pass
+        for _ in loader:
+            pass
+    finally:
+        uninstall_dataloader_tracker()
+
+    assert len([c for c in calls if c["dl_kind"] == "recipe"]) == 1
+    assert loader._chakra_capture_recipe_emitted is True
+
+
 def test_install_swaps_worker_loop():
     """install_dataloader_tracker must replace torch.utils.data._utils.worker
     ._worker_loop with the patched wrapper. Workers exit via os._exit()
@@ -145,6 +176,7 @@ def test_install_swaps_worker_loop():
     assert _w._worker_loop is orig, "uninstall did not restore _worker_loop"
 
 
+@pytest.mark.usefixtures("no_active_profiler")
 def test_patched_worker_loop_calls_finalizers_in_order(monkeypatch):
     """The patched worker_loop's finally block runs:
       1. prof.stop_trace() (kineto finalize)
@@ -186,6 +218,7 @@ def test_patched_worker_loop_calls_finalizers_in_order(monkeypatch):
     assert len(remove_calls) == 1
 
 
+@pytest.mark.usefixtures("no_active_profiler")
 def test_patched_worker_loop_finalizers_run_even_on_exception(monkeypatch):
     """If the original _worker_loop raises, finalizers must still run."""
     from unittest.mock import MagicMock
@@ -222,6 +255,7 @@ def test_patched_worker_loop_finalizers_run_even_on_exception(monkeypatch):
     assert len(remove_calls) == 1
 
 
+@pytest.mark.usefixtures("no_active_profiler")
 def test_patched_worker_loop_no_op_when_no_profile(monkeypatch):
     """If _WORKER_PROFILE is None (no worker_init_fn fired), the whole
     finalize path — stop_trace, chrome-trace export, and disable — is
@@ -264,6 +298,7 @@ def _finalize_with(monkeypatch, fake_prof):
     return calls
 
 
+@pytest.mark.usefixtures("no_active_profiler")
 def test_a_failing_stop_trace_warns_and_the_export_still_runs(monkeypatch):
     from unittest.mock import MagicMock
 
@@ -278,6 +313,7 @@ def test_a_failing_stop_trace_warns_and_the_export_still_runs(monkeypatch):
     assert calls == ["disable", "remove"]
 
 
+@pytest.mark.usefixtures("no_active_profiler")
 def test_a_failing_export_warns_and_the_observer_is_still_removed(monkeypatch):
     from unittest.mock import MagicMock
 
@@ -292,6 +328,7 @@ def test_a_failing_export_warns_and_the_observer_is_still_removed(monkeypatch):
     assert calls == ["disable", "remove"]
 
 
+@pytest.mark.usefixtures("no_active_profiler")
 def test_the_worker_loop_finishes_the_other_steps_when_stop_trace_and_export_fail(monkeypatch):
     from unittest.mock import MagicMock
 
@@ -309,6 +346,7 @@ def test_the_worker_loop_finishes_the_other_steps_when_stop_trace_and_export_fai
     assert calls == ["disable", "remove"]
 
 
+@pytest.mark.usefixtures("no_active_profiler")
 def test_the_worker_loop_removes_the_observer_when_disable_fails(monkeypatch):
     from unittest.mock import MagicMock
 
@@ -401,6 +439,7 @@ def _spy_on_worker_loop(monkeypatch):
     return seen
 
 
+@pytest.mark.usefixtures("no_active_profiler")
 def test_the_worker_loop_gets_the_wrapped_queue_as_a_positional_argument(monkeypatch):
     seen = _spy_on_worker_loop(monkeypatch)
     real = _FakeQueue((2, [0]))
@@ -413,6 +452,7 @@ def test_the_worker_loop_gets_the_wrapped_queue_as_a_positional_argument(monkeyp
     assert kwargs == {}
 
 
+@pytest.mark.usefixtures("no_active_profiler")
 def test_the_worker_loop_gets_the_wrapped_queue_as_a_keyword_argument(monkeypatch):
     seen = _spy_on_worker_loop(monkeypatch)
     real = _FakeQueue((2, [0]))

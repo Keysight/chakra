@@ -10,7 +10,7 @@ The pre-spawn architecture (`make_worker_init_fn` + `_patched_worker_loop`)
 produces one host JSON per process:
 
     <out>/host_rank<R>.json            main process trace
-    <out>/host_rank<R>_w<W>.json       per-worker trace, one per worker
+    <out>/host_rank<R>_l<L>_i<I>_w<W>.json   per-worker trace, one per worker
 
 Each is independently consumable by ``chakra_converter PyTorch``. But for
 consumers that want a single ET per rank (replay tools, simulators), this
@@ -90,7 +90,7 @@ def _infer_chakra_attr_type(value: Any) -> str:
 
 # Patterns for the host-JSON shapes the overlay produces.
 _MAIN_RE = re.compile(r"^host_rank(\d+)\.json$")
-_WORKER_RE = re.compile(r"^host_rank(\d+)_w(\d+)\.json$")
+_WORKER_RE = re.compile(r"^host_rank(\d+)_l(\d+)_i(\d+)_w(\d+)\.json$")
 _MERGED_RE = re.compile(r"^host_rank(\d+)_merged\.json$")
 
 # The key of an ``iter`` marker is (loader, iterator).
@@ -171,8 +171,13 @@ def merge_per_rank(output_dir: str, rank: int) -> str:  # noqa: C901 (copied as 
     thread. All worker node ids are rebased by an offset so they don't collide
     with main's. Returns the merged file path.
 
+    A worker file is ``host_rank<R>_l<L>_i<I>_w<W>.json``: loader ``L``, the iterator ``I`` of the
+    ``iter()`` call that forked the worker, and worker id ``W``. Its kineto file is
+    ``device_rank<R>_l<L>_i<I>_w<W>.json``.
+
     Raises ``FileNotFoundError`` if the main host JSON for ``rank`` is
-    missing, and ``ValueError`` if it is not valid JSON. A worker host JSON that is
+    missing, and ``ValueError`` if it is not valid JSON, or if a worker file has the old name
+    ``host_rank<R>_w<W>.json`` (a capture from an older version: capture again). A worker host JSON that is
     not valid JSON (a worker that died leaves one) is skipped with a warning.
     """
     d = Path(output_dir)
@@ -202,14 +207,22 @@ def merge_per_rank(output_dir: str, rank: int) -> str:  # noqa: C901 (copied as 
     except StopIteration:
         raise ValueError(f"{main_path} has no process root ({_PROC_ROOT_NAME!r})") from None
 
-    next_id = max((n["id"] for n in main_nodes), default=0) + 1
-    num_workers_seen = 0
+    # A worker file without the loader and iterator numbers comes from an older capture version.
+    for old_path in sorted(d.glob(f"host_rank{rank}_w[0-9]*.json")):
+        raise ValueError(
+            f"{old_path.name} has the name of a worker file from an older capture version. "
+            "Its loader is not known: capture again."
+        )
 
-    for worker_path in sorted(d.glob(f"host_rank{rank}_w*.json")):
+    next_id = max((n["id"] for n in main_nodes), default=0) + 1
+    # The worker ids of each loader that have a merged file. A loader with no recipe uses their count.
+    worker_ids_seen: dict[int, set[int]] = {}
+
+    for worker_path in sorted(d.glob(f"host_rank{rank}_l*_i*_w*.json")):
         m = _WORKER_RE.match(worker_path.name)
         if m is None:
             continue
-        wid = int(m.group(2))
+        loader, iterator, wid = (int(m.group(i)) for i in (2, 3, 4))
 
         try:
             worker = json.loads(worker_path.read_text())
@@ -225,7 +238,9 @@ def merge_per_rank(output_dir: str, rank: int) -> str:  # noqa: C901 (copied as 
             continue
         # Backfill timing on the worker's nodes from its kineto chrome
         # trace BEFORE id rebasing, so the rf_id keys still match.
-        _enrich_with_kineto_timing(worker_nodes, d / f"device_rank{rank}_w{wid}.json", kineto_base_time_ns)
+        _enrich_with_kineto_timing(
+            worker_nodes, d / f"device_rank{rank}_l{loader}_i{iterator}_w{wid}.json", kineto_base_time_ns
+        )
 
         worker_proc_root_id = next(
             (n["id"] for n in worker_nodes if n["name"] == _PROC_ROOT_NAME),
@@ -279,7 +294,7 @@ def merge_per_rank(output_dir: str, rank: int) -> str:  # noqa: C901 (copied as 
             main_nodes.append(new_node)
 
         next_id = max(n["id"] for n in main_nodes) + 1
-        num_workers_seen += 1
+        worker_ids_seen.setdefault(loader, set()).add(wid)
 
     fold_checkpoint_totals(main_nodes)
     fold_fs_op_results(main_nodes)
@@ -289,9 +304,13 @@ def merge_per_rank(output_dir: str, rank: int) -> str:  # noqa: C901 (copied as 
     # inter_thread_dep so chakra_converter emits the edges as data_deps, and anchor
     # each produce to its iterator or prefetch slot.  The prefetch window of a loader
     # uses its own prefetch_factor and num_workers from its recipe marker
-    # (prefetch_factor 2 if absent; the count of merged worker files only when
-    # that loader has no recipe: a worker that left no usable file is still a worker).
-    _pair_batch_sync_edges(main_nodes, _recipes_from_nodes(main_nodes), num_workers_seen)
+    # (prefetch_factor 2 if absent; the count of distinct worker ids among the merged worker files of
+    # that loader only when it has no recipe: a worker that left no usable file is still a worker).
+    _pair_batch_sync_edges(
+        main_nodes,
+        _recipes_from_nodes(main_nodes),
+        {loader: len(wids) for loader, wids in worker_ids_seen.items()},
+    )
 
     # chakra_converter keeps a node's ctrl_deps only if its parent comes earlier
     # in the node list. ExecutionTraceObserver writes a node when its op ends, so
@@ -496,7 +515,7 @@ def _last_descendant_id(children: dict[int, list[int]], start_id: int) -> int:
 def _pair_batch_sync_edges(
     nodes: list[dict],
     recipes: dict[int, dict],
-    default_num_workers: int,
+    default_num_workers: dict[int, int],
 ) -> int:
     """
     Connect DataLoader batch production and consumption across threads.
@@ -569,7 +588,7 @@ def _pair_batch_sync_edges(
     The prefetch window of a loader is ``prefetch_factor * num_workers`` (PyTorch's
     default prefetch_factor is 2). Both come from the recipe of that loader
     (``recipes`` by loader number). A loader with no recipe uses prefetch_factor 2 and
-    ``default_num_workers``. A loader without workers (``num_workers`` 0) has no
+    ``default_num_workers[loader]`` (0 when absent). A loader without workers (``num_workers`` 0) has no
     hand-off, so this function sets no edge for it.
 
     Two markers of one kind with the same key get no edge, and one warning names the key.
@@ -610,7 +629,7 @@ def _pair_batch_sync_edges(
 
     def window_of(loader: int) -> int:
         recipe = recipes.get(loader) or {}
-        return (recipe.get("prefetch_factor") or 2) * recipe.get("num_workers", default_num_workers)
+        return (recipe.get("prefetch_factor") or 2) * recipe.get("num_workers", default_num_workers.get(loader, 0))
 
     children = _children_by_parent(nodes)
 

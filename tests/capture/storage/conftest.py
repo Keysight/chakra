@@ -27,6 +27,14 @@ def _reset_capture_state():
     _state.set_world_size(None)
     _state.set_batch_id(None)
     _state.batch_position.reset()
+    _state.set_worker_capture_off(False)
+
+
+@pytest.fixture(autouse=True)
+def _profiler_is_active(monkeypatch):
+    """Let the tests that fake ``record_function`` see an active profiler. A no-profiler test patches it back."""
+    if importlib.util.find_spec("torch") is not None:
+        monkeypatch.setattr("chakra.src.capture.storage._emit._profiler_active", lambda: True)
 
 
 class _MarkRecorder(marks.Listener):
