@@ -305,6 +305,35 @@ def test_multiple_global_metadata_regions_merge():
     assert 400 not in m and 401 not in m
 
 
+def test_global_metadata_of_main_and_two_workers_has_no_worker_id():
+    m = _map(
+        _node(500, "chakra_global_metadata|backend_type=local_nvme|rank=0"),
+        _node(501, "chakra_global_metadata|backend_type=local_nvme|rank=0|worker_id=0"),
+        _node(502, "chakra_global_metadata|backend_type=local_nvme|rank=0|worker_id=1"),
+    )
+    lifted = apply_storage_pass(m)
+    assert "worker_id" not in lifted
+    assert lifted["backend_type"] == "local_nvme"
+    assert lifted["rank"] == "0"
+
+
+def test_global_metadata_of_a_worker_only_trace_keeps_its_worker_id():
+    m = _map(
+        _node(510, "chakra_global_metadata|backend_type=local_nvme|worker_id=1"),
+        _node(511, "chakra_global_metadata|rank=0|worker_id=1"),
+    )
+    lifted = apply_storage_pass(m)
+    assert lifted["worker_id"] == "1"
+
+
+def test_global_metadata_of_workers_with_different_ids_and_no_main_has_no_worker_id():
+    m = _map(
+        _node(520, "chakra_global_metadata|worker_id=0"),
+        _node(521, "chakra_global_metadata|worker_id=1"),
+    )
+    assert "worker_id" not in apply_storage_pass(m)
+
+
 # ---- bridge_thread_roots ----------------------------------------------------
 
 
