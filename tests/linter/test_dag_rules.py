@@ -88,7 +88,7 @@ def test_family_needs_valid_unique_rule_ids() -> None:
 
 def test_registry_rejects_reused_rule_ids() -> None:
     with pytest.raises(TypeError):
-        rule_family.register(family("DAG001"))
+        rule_family.check_families([DagRules, family("DAG001")])
 
 
 @pytest.mark.parametrize(
@@ -108,8 +108,8 @@ def test_family_rules_must_meet_the_catalog_conventions(bad) -> None:
 
 def test_registry_rejects_reused_rule_names() -> None:
     reuse = type("Probe", (rule_family.RuleFamily,), {"prefix": "ZZZ", "check": probe_rule("ZZZ999", name="dag-cycle")})
-    with pytest.raises(TypeError, match="names"):
-        rule_family.register(reuse)
+    with pytest.raises(TypeError, match="rule name"):
+        rule_family.check_families([DagRules, reuse])
 
 
 def test_checks_follow_declaration_order() -> None:
@@ -145,4 +145,4 @@ def test_family_rules_must_carry_the_family_prefix() -> None:
 def test_registry_rejects_a_reused_prefix() -> None:
     reuse = type("Probe", (rule_family.RuleFamily,), {"prefix": "DAG", "check": probe_rule("DAG777")})
     with pytest.raises(TypeError, match="prefix"):
-        rule_family.register(reuse)
+        rule_family.check_families([DagRules, reuse])

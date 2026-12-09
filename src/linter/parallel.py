@@ -14,10 +14,10 @@ from pathlib import Path
 
 from chakra.schema.protobuf.et_def_pb2 import Node
 
-from . import catalog  # noqa: F401  (registers the families in a fresh worker)
+from .catalog import build_families
 from .index_builder import IndexBuilder, TraceIndex
 from .rule_config import Rule
-from .rule_family import RuleFamily, build_families
+from .rule_family import RuleFamily
 
 # Smaller traces decode faster in one process than they start workers
 MIN_PARALLEL_BYTES = 32 << 20

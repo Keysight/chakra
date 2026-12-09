@@ -1,14 +1,15 @@
 """The shipped rule catalog meets the conventions the decorators cannot express."""
 
 import ast
+import re
 import string
 from pathlib import Path
 
 import pytest
 from chakra.src.linter import linter
-from chakra.src.linter.catalog import shipped_rules
+from chakra.src.linter.catalog import FAMILIES, shipped_rules
 from chakra.src.linter.linter_config import shipped_use_cases
-from chakra.src.linter.rule_config import PLACEHOLDERS, Rule
+from chakra.src.linter.rule_config import COMMON_PLACEHOLDERS, Rule
 
 EXEMPT_OWNER = "OPS001"
 
@@ -48,9 +49,14 @@ def test_required_rules_are_the_fatal_ones(rules) -> None:
     assert {r.id for r in rules.values() if r.required} == {r.id for r in rules.values() if r.severity == "fatal"}
 
 
+def _declared() -> dict[str, str]:
+    """Return every placeholder that messages may use, with its meaning."""
+    return {**COMMON_PLACEHOLDERS, **{n: t for f in FAMILIES for n, t in f.placeholders.items()}}
+
+
 def _master() -> set[str]:
     """Return the placeholder names that messages may use."""
-    return set(PLACEHOLDERS)
+    return set(_declared())
 
 
 def _dict_keys(tree: ast.AST, node: ast.AST) -> set[str]:
@@ -65,6 +71,17 @@ def _dict_keys(tree: ast.AST, node: ast.AST) -> set[str]:
             ast.Constant(None),
         )
     return {k.value for k in getattr(node, "keys", []) if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+
+
+def _supplied_by_facts(folder: Path) -> set[str]:
+    """Return the names a family's `facts` method, or the driver's `trace_facts`, supplies."""
+    used: set[str] = set()
+    for path in (*folder.glob("*_rules.py"), folder / "linter.py"):
+        tree = ast.parse(path.read_text())
+        funcs = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in {"facts", "trace_facts"}]
+        for node in (d for func in funcs for d in ast.walk(func) if isinstance(d, ast.Dict)):
+            used |= _dict_keys(tree, node)
+    return used
 
 
 def _used_in_code() -> set[str]:
@@ -84,17 +101,11 @@ def _used_in_code() -> set[str]:
                 used |= {
                     kw.arg for kw in node.keywords if kw.arg and kw.arg not in {"noun", "facts"}
                 }  # no placeholders
-    tree = ast.parse((folder / "messages.py").read_text())
-    # `render` fills the version and stream when no finding supplies them
-    render = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "render")
-    for node in ast.walk(render):
-        if isinstance(node, ast.AugAssign) and isinstance(node.value, ast.Dict):
-            used |= _dict_keys(tree, node.value)
-    return used
+    return used | _supplied_by_facts(folder)
 
 
 def test_every_placeholder_has_a_description() -> None:
-    for name, text in PLACEHOLDERS.items():
+    for name, text in _declared().items():
         assert text.endswith("."), f"{name}: no description"
 
 
@@ -105,9 +116,9 @@ def test_placeholders_are_the_source_of_truth(rules) -> None:
         name for rule in rules.values() for _, name, _, _ in string.Formatter().parse(rule.message) if name is not None
     }
     used = _used_in_code()
-    assert used <= master, "code supplies a placeholder missing from PLACEHOLDERS"
-    assert in_messages <= master, "a rule message uses a placeholder missing from PLACEHOLDERS"
-    assert master <= used, "PLACEHOLDERS lists a name that no check supplies"
+    assert used <= master, "code supplies a placeholder that no family declares"
+    assert in_messages <= master, "a rule message uses a placeholder that no family declares"
+    assert master <= used, "a family declares a placeholder that no check supplies"
 
 
 def test_messages_render_with_their_checks_values(rules) -> None:
@@ -117,9 +128,14 @@ def test_messages_render_with_their_checks_values(rules) -> None:
 
 
 def test_the_catalog_registers_every_rules_module() -> None:
-    from chakra.src.linter.rule_family import FAMILIES
-
     folder = Path(linter.__file__).parent
     on_disk = {p.stem for p in folder.glob("*_rules.py")}
     registered = {f.__module__.rsplit(".", 1)[1] for f in FAMILIES}
     assert on_disk == registered
+
+
+def test_readme_lists_every_family_prefix() -> None:
+    """The prefix list in the README names each family prefix, in catalog order."""
+    text = (Path(linter.__file__).parent / "README.md").read_text()
+    line = next(row for row in text.splitlines() if "Prefixes in use" in row)
+    assert [f.prefix for f in FAMILIES] == re.findall(r"`([A-Z]{2,3})`", line)

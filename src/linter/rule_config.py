@@ -27,30 +27,17 @@ RULE_ID = re.compile(r"[A-Z]{2,3}[0-9]{3}")
 # Rule name: lowercase words joined by hyphens
 RULE_NAME = re.compile(r"[a-z][a-z0-9]*(-[a-z0-9]+)*")
 
-# Message placeholders: each {name} a message may use, and what fills it
-PLACEHOLDERS = {
+# Placeholders every message may use; a family declares the others it supplies
+COMMON_PLACEHOLDERS = {
     "count": "Number of items the finding covers, such as nodes, dependencies or attributes.",
     "total": "Population size that count is drawn from, such as all nodes or replayable operators.",
-    "error": "Text of the exception that the protobuf decoder raised.",
     "type": "Node type: schema name, or the number of a type that the installed schema does not define.",
-    "version": "Version of the installed mlc-chakra package.",
-    "field": "Dependency field that holds the cycle: ctrl_deps or data_deps.",
-    "stream": "Default stream ID (0) that all collectives use.",
-    "family": "Operator or kernel family name, derived from the node name and truncated for display.",
-    "schema": "Number of compute nodes that carry an op_schema.",
-    "name": "Name of the node or metadata attribute that is absent.",
-    "start": "Value of the start_ts metadata attribute.",
-    "finish": "Value of the finish_ts metadata attribute.",
-    "value": "Value of the metadata attribute that the converter does not support.",
+    "name": "Name of the attribute, node or item the finding concerns.",
 }
 
 
 class RuleConfigError(Exception):
     """A rule definition or an override is invalid."""
-
-
-# Stream that host (CPU) operators report; inferred from sample traces
-DEFAULT_STREAM = 0
 
 
 @dataclass
@@ -66,10 +53,17 @@ class Rule:
     exempt: list[str] = field(default_factory=list)  # name patterns, if any
     required: bool = False  # always runs, always at its severity
     noun: tuple[str, str] = ("node", "nodes")  # what the finding counts
+    # Names the message may use; the owning family fills this in
+    placeholders: frozenset[str] = frozenset(COMMON_PLACEHOLDERS)
 
     def is_gap(self) -> bool:
         """Return True when a finding lowers the impact for a use case."""
-        return self.severity not in (INFO, PASSED)
+        return lowers_impact(self.severity)
+
+
+def lowers_impact(severity: str) -> bool:
+    """Tell whether a finding of this severity can lower a use case impact."""
+    return severity not in (INFO, PASSED)
 
 
 def disabled_rules(rules: Mapping[str, Rule]) -> frozenset[str]:
@@ -77,14 +71,8 @@ def disabled_rules(rules: Mapping[str, Rule]) -> frozenset[str]:
     return frozenset(r.id for r in rules.values() if not r.enabled)
 
 
-def master_placeholders() -> frozenset[str]:
-    """Return the placeholder names that messages may use."""
-    return frozenset(PLACEHOLDERS)
-
-
-def check_template(rule_id: str, template: str) -> None:
-    """Reject a template that names a value outside `PLACEHOLDERS`."""
-    allowed = master_placeholders()
+def check_template(rule_id: str, template: str, allowed: frozenset[str]) -> None:
+    """Reject a template that names a value outside the rule's placeholders."""
     names = ", ".join(f"{{{n}}}" for n in sorted(allowed))
     where = f"rule {rule_id} message"
     try:
@@ -112,7 +100,7 @@ def check_rule(rule: Rule) -> None:
         raise RuleConfigError(f"{where}: description must end with a period")
     if rule.severity not in SEVERITIES:
         raise RuleConfigError(f"{where}: severity {rule.severity!r} not in {', '.join(SEVERITIES)}")
-    check_template(rule.id, rule.message)
+    check_template(rule.id, rule.message, rule.placeholders)
 
 
 def resolve_selectors(rules: Mapping[str, Rule], selectors: list[str]) -> tuple[list[str], list[str]]:
@@ -152,7 +140,7 @@ def set_field(rule: Rule, key: str, value: str) -> Rule:
             raise RuleConfigError(f"{where}: {value!r} not in {', '.join(SEVERITIES)}")
         return replace(rule, severity=value)
     if key == "message":
-        check_template(rule.id, value)
+        check_template(rule.id, value, rule.placeholders)
         return replace(rule, message=value)
     if key == "exempt":
         if not rule.exempt:

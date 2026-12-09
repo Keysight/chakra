@@ -7,13 +7,25 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from .catalog import shipped_rules
+from .catalog import build_families, shipped_rules
 from .grading import TraceResult, grade, run_checks
-from .index_builder import IndexBuilder
+from .index_builder import IndexBuilder, TraceIndex
 from .linter_config import UseCase, shipped_use_cases
 from .messages import Message, render, rule_messages
 from .rule_config import FATAL, Rule
-from .rule_family import GradedHit, build_families
+from .rule_family import GradedHit, RuleFamily
+
+
+def trace_facts(families: list[RuleFamily], index: TraceIndex) -> dict[str, object]:
+    """Collect the trace-wide message values; a family supplies only its own placeholders."""
+    facts: dict[str, object] = {"total": index.type_counts.total()}
+    for family in families:
+        supplied = family.facts(index)
+        stray = sorted(supplied.keys() - family.placeholders.keys())
+        if stray:
+            raise TypeError(f"{type(family).__name__} supplies undeclared placeholders {stray}")
+        facts.update(supplied)
+    return {k: v for k, v in facts.items() if v is not None}
 
 
 def lint_trace(
@@ -42,26 +54,14 @@ def lint_trace(
     index = IndexBuilder(path, on_progress, families).build(jobs, rules)
     for family in families:
         family.resolve(index)
-    header = index.header
-    facts = {
-        k: v
-        for k, v in {
-            "start": header.get("start_ts"),
-            "finish": header.get("finish_ts"),
-            "total": index.type_counts.total(),
-            **{k: v for f in families for k, v in f.facts().items()},
-        }.items()
-        if v is not None
-    }
+    facts = trace_facts(families, index)
     result = TraceResult(
         use_cases=dict(use_cases),
         values=facts,
         total=index.type_counts.total(),
         type_counts=index.type_counts,
         elapsed=index.elapsed,
-        pytorch_nodes=index.pytorch_nodes,
-        # No capture markers and no device data: generated, so no merge applies
-        synthetic=index.synthetic,
+        origin=index.origin,
     )
     messages = rule_messages(rules)
 

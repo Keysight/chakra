@@ -6,7 +6,6 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 
 from collections import Counter
 from collections.abc import Iterable
-from typing import Self
 
 from chakra.schema.protobuf.et_def_pb2 import (
     DATA_OP_NODE,
@@ -18,8 +17,8 @@ from chakra.schema.protobuf.storage_pb2 import BlockOp, FsOp, PageOp, StorageLev
 
 from .index_builder import TraceIndex
 from .rule_config import ERROR, WARNING
-from .rule_family import Hit, RuleFamily, register, rule
-from .sampling import add_sample, merge_sample_dict
+from .rule_family import Hit, RuleFamily, rule
+from .sampling import SampleMap
 
 # Oneof field of Node that carries type-specific information
 OP_INFO = "op_info"
@@ -41,12 +40,10 @@ FS_DATA_OPS = frozenset((FsOp.FS_OP_READ, FsOp.FS_OP_WRITE, FsOp.FS_OP_PREAD, Fs
 BLOCK_DATA_OPS = frozenset((BlockOp.BLOCK_OP_READ, BlockOp.BLOCK_OP_WRITE))
 
 
-@register
 class StorageRules(RuleFamily):
     """Malformed storage nodes and storage-related data operation nodes."""
 
     prefix = "STO"
-    order = 45
 
     # Rule IDs; each names the `@rule` that declares it
     STO001 = "STO001"  # storage node without StorageInfo
@@ -72,17 +69,14 @@ class StorageRules(RuleFamily):
         """Start with no storage defects."""
         super().__init__(disabled)
         self.counts: Counter = Counter()  # (rule ID, node type) to nodes
-        self.ids: dict[object, list[int]] = {}
+        self.ids = SampleMap()
 
     def flag(self, rule_id: str, node: Node) -> None:
         """Count one defective node and keep a sample of its ID."""
+        if rule_id not in self.checks:
+            raise KeyError(f"{type(self).__name__} flags {rule_id}, which has no @rule")
         self.counts[(rule_id, node.type)] += 1
-        add_sample(self.ids, (rule_id, node.type), node.id)
-
-    def merge(self, later: Self) -> None:
-        """Fold in the counters of the next span of nodes."""
-        self.counts.update(later.counts)
-        merge_sample_dict(self.ids, later.ids)
+        self.ids.add((rule_id, node.type), node.id)
 
     def add(self, node: Node, index: TraceIndex) -> None:
         """Record the storage defects of one node."""

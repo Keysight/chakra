@@ -23,7 +23,7 @@ def render_json(results: list[tuple[Path, TraceResult]]) -> str:
                 "sampleNodeIds": f.ids,
                 "severity": f.severity,
                 "message": str(f.label),
-                "count": getattr(f.message, "total", None),
+                "count": f.count,
                 "ruleId": f.rule,
             }
             for f in findings

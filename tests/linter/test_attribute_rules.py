@@ -5,8 +5,7 @@ from itertools import product
 import pytest
 from chakra.schema.protobuf.et_def_pb2 import AttributeProto
 from chakra.src.linter.attribute_rules import AttributeRules
-from chakra.src.linter.catalog import shipped_rules
-from chakra.src.linter.rule_family import build_families
+from chakra.src.linter.catalog import build_families, shipped_rules
 from families import attr, node, run
 
 CPU = {"is_cpu_op": True, "rf_id": 1, "fw_parent": 1, "seq_id": 1, "scope": 1, "tid": 1, "fw_tid": 1}

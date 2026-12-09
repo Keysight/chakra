@@ -5,26 +5,32 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
 from collections.abc import Iterable
-from typing import Self
 
 from chakra.schema.protobuf.et_def_pb2 import Node, NodeType
 from chakra.src.host_trace.errors import HostTraceError
 from chakra.src.host_trace.versions import MIN_SUPPORTED, parse_schema
 
+from .environment import chakra_version
 from .index_builder import TraceIndex
+from .origin import TraceOrigin
 from .rule_config import ERROR, FATAL, INFO, WARNING
-from .rule_family import Hit, RuleFamily, register, rule
-from .sampling import add_sample, merge_sample_dict
+from .rule_family import Hit, RuleFamily, rule
+from .sampling import SampleMap
 
 
-@register
 class MetadataRules(RuleFamily):
     """Unreadable files, empty traces, unknown node types, and capture metadata."""
 
     # Leads the report: the fatal rules MET009 and MET010 run before the others
     prefix = "MET"
-    order = 10
     gate = True
+    placeholders = {
+        "error": "Text of the exception that the protobuf decoder raised.",
+        "version": "Version of the installed mlc-chakra package.",
+        "start": "Value of the start_ts metadata attribute.",
+        "finish": "Value of the finish_ts metadata attribute.",
+        "value": "Value of the metadata attribute that the converter does not support.",
+    }
 
     # Rule IDs; each names the `@rule` that declares it
     MET001 = "MET001"  # version: required, every trace
@@ -44,16 +50,20 @@ class MetadataRules(RuleFamily):
     def __init__(self, disabled: Iterable[str] = ()) -> None:
         """Start with no unknown types."""
         super().__init__(disabled)
-        self.type_ids: dict[int, list[int]] = {}  # sample node IDs per unknown type
+        self.type_ids = SampleMap()  # sample node IDs per unknown type
 
-    def merge(self, later: Self) -> None:
-        """Fold in the counters of the next span of nodes."""
-        merge_sample_dict(self.type_ids, later.type_ids)
+    def facts(self, index: TraceIndex) -> dict[str, object]:
+        """Supply the capture times and the installed version to every message."""
+        return {
+            "start": index.header.get("start_ts"),
+            "finish": index.header.get("finish_ts"),
+            "version": chakra_version(),
+        }
 
     def add(self, node: Node, index: TraceIndex) -> None:
         """Sample the nodes of a type that the schema does not define."""
         if node.type not in NodeType.DESCRIPTOR.values_by_number:
-            add_sample(self.type_ids, node.type, node.id)
+            self.type_ids.add(node.type, node.id)
 
     @staticmethod
     def schema_supported(value: str) -> bool:
@@ -75,7 +85,7 @@ class MetadataRules(RuleFamily):
     def missing_attr(self, index: TraceIndex, rule_id: str) -> list[Hit]:
         """Report one converter attribute absent from a PyTorch header."""
         name = self.METADATA_ATTRS[rule_id]
-        if index.pytorch_nodes and name not in index.header:
+        if index.origin is TraceOrigin.PYTORCH and name not in index.header:
             return [Hit(rule_id, [], {"name": name})]
         return []
 
@@ -189,7 +199,12 @@ class MetadataRules(RuleFamily):
     def inverted_times(self, index: TraceIndex) -> list[Hit]:
         """Report a capture that finishes before it starts."""
         start, finish = index.header.get("start_ts"), index.header.get("finish_ts")
-        if index.pytorch_nodes and isinstance(start, int) and isinstance(finish, int) and finish < start:
+        if (
+            index.origin is TraceOrigin.PYTORCH
+            and isinstance(start, int)
+            and isinstance(finish, int)
+            and finish < start
+        ):
             return [Hit(self.MET007, [], {"start": start, "finish": finish})]
         return []
 
@@ -207,7 +222,7 @@ class MetadataRules(RuleFamily):
     def unsupported_schema(self, index: TraceIndex) -> list[Hit]:
         """Report a schema value that the converter does not support."""
         value = index.header.get("schema")
-        if index.pytorch_nodes and isinstance(value, str) and not self.schema_supported(value):
+        if index.origin is TraceOrigin.PYTORCH and isinstance(value, str) and not self.schema_supported(value):
             return [Hit(self.MET008, [], {"value": value})]
         return []
 

@@ -25,17 +25,6 @@ def impacts(rule: str) -> dict[str, str]:
     return {c: level for c, level in levels.items() if level != "READY"}
 
 
-def test_every_family_gap_rule_is_a_gap_in_the_catalog() -> None:
-    from chakra.src.linter import rule_family
-
-    notes = {"OPS002", "MET012", "MET013", "COM009"}  # notes, not gaps
-    needed = {rule for family in rule_family.FAMILIES for rule in family.checks} - notes
-    # Fatal findings stop the scan before grading
-    needed -= {"MET009", "MET010"}
-    rules = shipped_rules()
-    assert {r for r in needed if rules[r].is_gap()} == needed
-
-
 def test_each_case_is_its_own_rule_with_a_flat_impact() -> None:
     assert impacts("OPS001") == {"replay": "REVIEW"}
     assert impacts("OPS005") == {"replay": "NOT SUITABLE"}

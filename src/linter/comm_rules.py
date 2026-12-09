@@ -6,7 +6,7 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 
 from collections import Counter
 from collections.abc import Iterable
-from typing import Self
+from typing import Any
 
 from chakra.schema.protobuf.et_def_pb2 import (
     COMM_COLL_NODE,
@@ -20,18 +20,16 @@ from chakra.schema.protobuf.et_def_pb2 import (
 from .index_builder import TraceIndex
 from .io_fields import parse_io
 from .rule_config import ERROR, INFO, WARNING
-from .rule_family import Hit, RuleFamily, register, rule
-from .sampling import add_sample, keep_sample, merge_sample_dict, merge_samples
+from .rule_family import Hit, RuleFamily, rule
+from .sampling import SampleMap, Samples
 
 
-@register
 class CommRules(RuleFamily):
     """Missing communication attributes, zero sizes, absent device-side data."""
 
     prefix = "COM"
     attr_kinds = {**dict.fromkeys(("comm_type", "comm_size"), "int64_val"), "pg_name": "string_val"}
-    int_attrs = frozenset(("comm_type", "comm_size"))
-    order = 40
+    stored_attrs = frozenset(("comm_type", "comm_size"))
 
     # Rule IDs; each names the `@rule` that declares it
     COM001 = "COM001"  # host-side comm operators, no device-side comm node
@@ -68,12 +66,12 @@ class CommRules(RuleFamily):
     def __init__(self, disabled: Iterable[str] = ()) -> None:
         """Start with no communication defects."""
         super().__init__(disabled)
-        # Per node type: count of nodes missing each attribute or size
-        self.missing: dict[int, Counter] = {t: Counter() for t in self.TYPE_ORDER}
-        self.ids: dict[tuple[int, str], list[int]] = {}
+        # Nodes missing each attribute or size, by (node type, name)
+        self.missing: Counter = Counter()
+        self.ids = SampleMap()
         self.device_comm = 0  # device-side communication nodes
         self.host_comm = 0  # host-side communication operators
-        self.host_ids: list[int] = []
+        self.host_ids = Samples()
 
     @classmethod
     def host_call(cls, node: Node) -> str:
@@ -97,35 +95,26 @@ class CommRules(RuleFamily):
             if self.HOST_COMM_NAME in index.name[node_id] and self.host_call(node) not in self.HOST_NO_TRANSFER:
                 # A call of unknown kind counts, so a bad layout hides nothing
                 self.host_comm += 1
-                keep_sample(self.host_ids, node_id)
+                self.host_ids.keep(node_id)
             return
         self.device_comm += 1
         required = self.COLL_ATTRS if node_type == COMM_COLL_NODE else self.P2P_ATTRS
         missing = [name for name in required if not index.has_attr(node_id, name)]
-        if index.int_attrs.get("comm_size", {}).get(node_id) == 0:
+        if index.value("comm_size", node_id) == 0:
             missing.append("zero_size")
-        comm_type = index.int_attrs.get("comm_type", {}).get(node_id)
+        comm_type = index.value("comm_type", node_id)
         if node_type == COMM_COLL_NODE and comm_type is not None and comm_type not in self.COMM_TYPES:
             missing.append("unknown_type")
-        self.missing[node_type].update(missing)
         for name in missing:
-            add_sample(self.ids, (node_type, name), node_id)
-
-    def merge(self, later: Self) -> None:
-        """Fold in the counters of the next span of nodes."""
-        for node_type, counts in later.missing.items():
-            self.missing[node_type].update(counts)
-        merge_sample_dict(self.ids, later.ids)
-        self.device_comm += later.device_comm
-        self.host_comm += later.host_comm
-        merge_samples(self.host_ids, later.host_ids)
+            self.missing[node_type, name] += 1
+            self.ids.add((node_type, name), node_id)
 
     def missing_hits(self, rule_id: str, key: str) -> list[Hit]:
         """List one hit per node type that lacks the named attribute."""
         return [
-            Hit(rule_id, self.ids.get((t, key), []), {"count": self.missing[t][key]}, t)
+            Hit(rule_id, self.ids.get((t, key), []), {"count": self.missing[t, key]}, t)
             for t in self.TYPE_ORDER
-            if self.missing[t][key]
+            if self.missing[t, key]
         ]
 
     @rule(
@@ -262,7 +251,7 @@ class CommRules(RuleFamily):
         """Report the collective count of each comm_type present in the trace."""
         if index.error:
             return []
-        comm_types = index.int_attrs.get("comm_type", {})
+        comm_types: dict[int, Any] = index.values.get("comm_type", {})
         # Collectives without comm_type are skipped
         counts = Counter(
             comm_types[node_id]

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, cast
 from chakra.schema.protobuf.et_def_pb2 import GlobalMetadata, Node
 from chakra.src.third_party.utils.protolib import decodeMessage, openFileRd
 
+from .origin import TraceOrigin, infer_origin
 from .rule_config import Rule
 from .rule_family import RuleFamily
 
@@ -31,13 +32,6 @@ PROGRESS_STEP = 50_000
 # Bytes read per block while counting nodes
 SCAN_BLOCK = 1 << 22
 
-# Attributes only PyTorch-derived traces carry; synthetic traces lack them
-PYTORCH_ATTRS = ("rf_id", "tid")
-
-# How the node loop treats an attribute: nothing, or store its value
-ROLE_NONE, ROLE_INT, ROLE_STREAM, ROLE_CPU_OP, ROLE_SCHEMA = range(5)
-ROLES = {"stream": ROLE_STREAM, "is_cpu_op": ROLE_CPU_OP, "op_schema": ROLE_SCHEMA}
-
 
 def merge_nested(mine: dict, theirs: dict) -> dict:
     """Fold dictionaries of dictionaries; inner keys of the later span win."""
@@ -47,7 +41,15 @@ def merge_nested(mine: dict, theirs: dict) -> dict:
 
 
 def merge_update(mine: Any, theirs: Any) -> Any:
-    """Fold a dictionary or Counter; the later span wins a repeated key."""
+    """Fold a Counter: counts add per key."""
+    mine.update(theirs)
+    return mine
+
+
+def merge_disjoint(mine: dict, theirs: dict) -> dict:
+    """Fold a dictionary keyed by node ID; a repeated key sends the scan to one pass."""
+    if not mine.keys().isdisjoint(theirs):
+        raise ShardConflict("a fact key repeats across shards; use mode `counter` for counts")
     mine.update(theirs)
     return mine
 
@@ -55,22 +57,28 @@ def merge_update(mine: Any, theirs: Any) -> Any:
 # How merge folds one field of a later span into the earlier one; every
 # TraceIndex field declares a mode through `fact` or `own`
 MERGE_MODES: dict[str, Callable[[Any, Any], Any]] = {
-    "update": merge_update,
+    "update": merge_disjoint,
     "counter": merge_update,
     "nested": merge_nested,
     "union": operator.or_,
     "extend": operator.add,
-    "sum": operator.add,
-    "or": lambda mine, theirs: mine or theirs,
 }
 
 # Mode of the fields the first span owns, or that merge handles by hand
 OWN = "own"
 
+# Mode of the fields the builder sets before the shards merge; `adopt` keeps them
+HELD = "held"
+
 
 def fact(mode: str, factory: Callable[[], Any]) -> Any:
     """Declare a merged index field: its empty value and how spans fold."""
     return field(default_factory=factory, metadata={"merge": mode})
+
+
+def held(**kwargs: Any) -> Any:
+    """Declare an index field the builder sets itself, such as a header fact."""
+    return field(metadata={"merge": HELD}, **kwargs)
 
 
 def own(**kwargs: Any) -> Any:
@@ -86,11 +94,13 @@ class ShardConflict(Exception):
 class TraceIndex:
     """Compact per-node facts, one dictionary per fact, keyed by node ID."""
 
-    path: Path = own(default_factory=Path)
-    file_name: str = own(default="")
-    file_size: int = own(default=0)  # bytes
-    expected_nodes: int | None = own(default=None)  # prescan count; None if unscannable
-    header: dict[str, object] = own(default_factory=dict)
+    path: Path = held(default_factory=Path)
+    file_name: str = held(default="")
+    file_size: int = held(default=0)  # bytes
+    expected_nodes: int | None = held(default=None)  # prescan count; None if unscannable
+    header: dict[str, object] = held(default_factory=dict)
+    # Attribute names whose values the index stores; `value` reads only these
+    stored: frozenset[str] = held(default_factory=frozenset)
     node_type: dict[int, int] = fact("update", dict)
     duration: dict[int, int] = fact("update", dict)
     name: dict[int, str] = fact("update", dict)
@@ -99,29 +109,27 @@ class TraceIndex:
     # Bit i is set when attribute attr_bits[i] is present on the node
     attr_mask: dict[int, int] = own(default_factory=dict)  # merge renumbers it
     attr_bits: dict[str, int] = own(default_factory=dict)  # merge extends it
-    stream: dict[int, int] = fact("update", dict)
-    cpu_op: dict[int, bool] = fact("update", dict)
-    op_schema: dict[int, str] = fact("update", dict)  # non-empty only
-    # Integer attribute values, by attribute name then node ID
-    int_attrs: dict[str, dict[int, int]] = fact("nested", dict)
+    # Values of the attributes that families store, by attribute name then node ID
+    values: dict[str, dict[int, object]] = fact("nested", dict)
     # Nodes with a wrongly typed or repeated attribute
     bad_attr: set[int] = fact("union", set)
-    # Nodes recording neither input nor output values
-    no_tensor_io: set[int] = fact("union", set)
     type_counts: Counter = fact("counter", Counter)
+    # IDs that overwrote an earlier node; the index holds one node per ID
     duplicate_ids: list[int] = fact("extend", list)
-    # A dependency on a higher ID; without one a graph cannot hold a cycle
-    forward_ctrl: bool = fact("or", bool)
-    forward_data: bool = fact("or", bool)
-    pytorch_nodes: int = fact("sum", int)  # nodes carrying PyTorch-only attributes
     total: int = own(default=0)
     elapsed: float = own(default=0.0)
-    error: Exception | None = own(default=None)  # why the file could not be read
+    error: Exception | None = held(default=None)  # why the file could not be read
 
     @property
-    def synthetic(self) -> bool:
-        """Tell whether the trace was generated: no capture markers, no streams."""
-        return not (self.header or self.pytorch_nodes or self.stream)
+    def origin(self) -> TraceOrigin:
+        """Tell how the trace was produced, from its header and attribute names."""
+        return infer_origin(self.attr_bits, bool(self.header))
+
+    def value(self, name: str, node_id: int, default: object = None) -> Any:
+        """Return the stored value of an attribute on a node, or `default`."""
+        if name not in self.stored:
+            raise KeyError(f"attribute {name!r} is not in any family's stored_attrs")
+        return self.values.get(name, {}).get(node_id, default)
 
     def merge(self, later: "TraceIndex") -> None:
         """
@@ -149,7 +157,7 @@ class TraceIndex:
         self.attr_mask.update(later.attr_mask)
         for item in fields(self):
             mode = item.metadata["merge"]
-            if mode != OWN:
+            if mode not in (OWN, HELD):
                 setattr(self, item.name, MERGE_MODES[mode](getattr(self, item.name), getattr(later, item.name)))
 
     def has_attr(self, node_id: int, name: str) -> bool:
@@ -174,20 +182,21 @@ class IndexBuilder:
         `families` receive every node through `add` during the single pass.
         """
         self.on_progress = on_progress
-        # What the families declare: required value kinds, integer values to store
+        # What the families declare: required value kinds, and values to store
         self.attr_kinds: dict[str, str] = {}
-        self.int_attrs: set[str] = set()
+        self.stored_attrs: set[str] = set()
         for family in families:
             clash = {n for n, k in family.attr_kinds.items() if self.attr_kinds.setdefault(n, k) != k}
             if clash:
                 raise TypeError(f"{type(family).__name__} declares conflicting kinds for {sorted(clash)}")
-            self.int_attrs |= family.int_attrs
+            self.stored_attrs |= family.stored_attrs
         self.families = tuple(f for f in families if f.reads_nodes())
         # Families to call per node type; filled on first sight of a type
         self.dispatch: dict[int, tuple[RuleFamily, ...]] = {}
-        self.index = TraceIndex(path=path, file_name=path.name)
-        # Attribute name to (bit, PyTorch-only, value kind, role); see `plan_for`
-        self.plan: dict[str, tuple[int, bool, str | None, int]] = {}
+        self.index = TraceIndex(path=path, file_name=path.name, stored=frozenset(self.stored_attrs))
+        self.parallel = False  # true once a multiprocess read has been adopted
+        # Attribute name to (bit, value kind, value store); see `plan_for`
+        self.plan: dict[str, tuple[int, str | None, dict[int, object] | None]] = {}
 
     @property
     def path(self) -> Path:
@@ -311,6 +320,7 @@ class IndexBuilder:
         with openFileRd(str(index.path)) as raw:
             self.read_header(cast(BinaryIO, raw))
         self.adopt(merged)
+        self.parallel = True
         index.elapsed = time.perf_counter() - start
         index.total = index.type_counts.total()
         return True
@@ -333,14 +343,13 @@ class IndexBuilder:
         return merged
 
     def adopt(self, merged: "ShardResult") -> None:
-        """Take the merged facts; the path, header and size stay as they are."""
-        keep = {"path", "file_name", "file_size", "expected_nodes", "header", "error"}
+        """Take the merged facts; fields declared with `held` stay as they are."""
         for item in fields(TraceIndex):
-            if item.name not in keep:
+            if item.metadata["merge"] != HELD:
                 setattr(self.index, item.name, getattr(merged.index, item.name))
         built = {type(f): f for f in merged.families}
         for family in self.families:
-            vars(family).update(vars(built[type(family)]))
+            family.merge(built[type(family)])
 
     def decode(self) -> None:
         """Decode every node exactly once; prescan only for progress."""
@@ -372,8 +381,6 @@ class IndexBuilder:
         index = self.index
         node_id = node.id
         index.type_counts[node.type] += 1
-        if not (node.inputs.values or node.outputs.values):
-            index.no_tensor_io.add(node_id)
         # A repeated ID overwrites the earlier node; record it for DAG rules
         if node_id in index.node_type:
             index.duplicate_ids.append(node_id)
@@ -385,12 +392,10 @@ class IndexBuilder:
         ctrl, data = node.ctrl_deps, node.data_deps
         if ctrl:
             index.ctrl_deps[node_id] = tuple(ctrl)
-            index.forward_ctrl |= max(ctrl) > node_id
         else:
             index.ctrl_deps[node_id] = ()
         if data:
             index.data_deps[node_id] = tuple(data)
-            index.forward_data |= max(data) > node_id
         else:
             index.data_deps[node_id] = ()
         # One pass over attributes: presence bits plus the few values rules read
@@ -403,55 +408,48 @@ class IndexBuilder:
         for family in families:
             family.add(node, index)
 
-    def plan_for(self, name: str) -> tuple[int, bool, str | None, int]:
+    def plan_for(self, name: str) -> tuple[int, str | None, dict[int, object] | None]:
         """Build, once per attribute name, everything the node loop needs."""
         bits = self.index.attr_bits
         if name not in bits:
             bits[name] = len(bits)
-        role = ROLES.get(name, ROLE_INT if name in self.int_attrs else ROLE_NONE)
-        entry = (1 << bits[name], name in PYTORCH_ATTRS, self.attr_kinds.get(name), role)
+        store = self.index.values.setdefault(name, {}) if name in self.stored_attrs else None
+        entry = (1 << bits[name], self.attr_kinds.get(name), store)
         self.plan[name] = entry
         return entry
 
-    def _add_attrs(self, node: Node) -> int:  # noqa: C901 - the hot loop stays inline
-        """Record attribute facts of one node; return its presence mask."""
+    def _add_attrs(self, node: Node) -> int:
+        """
+        Record attribute facts of one node; return its presence mask.
+
+        A stored attribute keeps its value when it has the declared kind; an
+        empty string counts as absent.
+        """
         index = self.index
         node_id = node.id
         mask = 0
-        bad = pytorch = False
+        bad = False
         plan = self.plan
         attrs = node.attr
         for attr in attrs:
             name = attr.name
-            entry = plan.get(name) or self.plan_for(name)
-            bit, is_pytorch, kind, role = entry
+            bit, kind, store = plan.get(name) or self.plan_for(name)
             mask |= bit
-            pytorch |= is_pytorch
             # Untracked attributes without a declared kind need no value read
-            if not (kind or role):
+            if not kind:
                 continue
             which = attr.WhichOneof("value")
-            if kind:
-                bad |= which != kind
-            if role == ROLE_INT:
-                if which == "int64_val":
-                    values = index.int_attrs.get(name)
-                    if values is None:
-                        values = index.int_attrs[name] = {}
-                    values[node_id] = attr.int64_val
-            elif role == ROLE_STREAM:
-                index.stream[node_id] = attr.int64_val
-            elif role == ROLE_CPU_OP:
-                index.cpu_op[node_id] = bool(getattr(attr, which)) if which else False
-            elif role == ROLE_SCHEMA:
-                schema = getattr(attr, which) if which else None
-                if schema:  # empty schema is absent
-                    index.op_schema[node_id] = sys.intern(str(schema))
+            bad |= which != kind
+            if store is not None and which == kind:
+                value = getattr(attr, kind)
+                if kind == "string_val":
+                    value = sys.intern(value)
+                if value != "":
+                    store[node_id] = value
         # A repeated name sets its bit twice, so the set bits fall short
         bad |= mask.bit_count() != len(attrs)
         if bad:
             index.bad_attr.add(node_id)
-        index.pytorch_nodes += pytorch
         return mask
 
 

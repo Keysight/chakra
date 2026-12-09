@@ -10,9 +10,9 @@ from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
 
+from ..environment import chakra_version, package_version
 from ..grading import READY, TraceResult
 from ..linter_config import UseCase, shipped_use_cases
-from ..messages import chakra_version, package_version
 from ..rule_config import ERROR, Rule, disabled_rules
 from ..sampling import SAMPLE_LIMIT
 from .common import block_rows

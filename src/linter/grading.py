@@ -13,14 +13,15 @@ from chakra.schema.protobuf.et_def_pb2 import NodeType
 
 from .linter_config import UseCase, shipped_use_cases
 from .messages import Message, sample_text
+from .origin import TraceOrigin
 from .rule_config import (
     FATAL,  # noqa: F401  (names are re-exported)
-    INFO,
     NOT_SUITABLE,
     PASSED,
     READY,
     REVIEW,
     Rule,
+    lowers_impact,
 )
 from .rule_family import GradedHit, Hit, RuleFamily
 
@@ -42,6 +43,7 @@ class Finding:
     message: str
     ids: list[int] = field(default_factory=list)  # sample node IDs
     node_type: int | None = None  # node type the finding concerns, if any
+    count: int | None = None  # items the finding covers, if it counts any
 
     @property
     def label(self) -> Message:
@@ -49,7 +51,7 @@ class Finding:
         if self.node_type is None:
             return self.message
         text = f"{self.type_name(self.node_type)}: {self.message}"
-        return Message(text, getattr(self.message, "total", None), getattr(self.message, "noun", ("node", "nodes")))
+        return Message(text, self.count, getattr(self.message, "noun", ("node", "nodes")))
 
     def text(self) -> str:
         """Return the labeled message with its node count and sample node IDs."""
@@ -66,7 +68,7 @@ class Finding:
     @classmethod
     def of(cls, hit: GradedHit, message: Message) -> "Finding":
         """Turn a graded hit and its rendered message into a finding."""
-        return cls(hit.rule, hit.severity, message, hit.ids, hit.node_type)
+        return cls(hit.rule, hit.severity, message, hit.ids, hit.node_type, message.total)
 
 
 # --- Trace result --------------------------------------------------------
@@ -83,8 +85,7 @@ class TraceResult:
     type_counts: Counter = field(default_factory=Counter)
     gaps: list[Finding] = field(default_factory=list)
     notes: list[Finding] = field(default_factory=list)  # informational only
-    synthetic: bool = False  # generated, not captured; no device merge
-    pytorch_nodes: int = 0  # nodes carrying PyTorch-only attributes
+    origin: TraceOrigin = TraceOrigin.SYNTHETIC  # how the trace was produced
     fatal_rule: str = ""  # rule that stopped the scan, if any
     findings: list[Finding] = field(default_factory=list)  # shown hits
     use_cases: dict[str, UseCase] = field(default_factory=shipped_use_cases)
@@ -168,7 +169,7 @@ def grade(
         finding = Finding.of(hit, say(hit))
         if hit.severity != PASSED:
             graded.findings.append(finding)
-        if hit.severity in (INFO, PASSED):
+        if not lowers_impact(hit.severity):
             # Info and pass lower no use case impact; they only inform
             graded.notes.append(finding)
         if rules[hit.rule].is_gap() or (hit.severity != PASSED and hit.rule in regraded):

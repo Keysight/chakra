@@ -5,7 +5,8 @@ from pathlib import Path
 import pytest
 from chakra.src.linter import index_builder, linter, reports
 from chakra.src.linter.catalog import shipped_rules
-from chakra.src.linter.messages import chakra_version, default_messages, render, rule_messages
+from chakra.src.linter.environment import chakra_version
+from chakra.src.linter.messages import default_messages, render, rule_messages
 from chakra.src.linter.rule_config import apply_overrides
 from families import node, write_trace
 
@@ -59,7 +60,7 @@ def test_block_lists_path_then_count_then_rules(tmp_path) -> None:
 def test_count_and_empty_trace_are_separate_rules(tmp_path) -> None:
     messages = default_messages()
     assert messages["MET012"] == "read and decoded {count} nodes with mlc-chakra {version}"
-    text = render(messages, "MET012", facts={}, count=1234)
+    text = render(messages, "MET012", facts={"version": chakra_version()}, count=1234)
     assert text == f"read and decoded 1,234 nodes with mlc-chakra {chakra_version()}"
     empty = trace(tmp_path / "e.et", 0)
     rows = reports.stylish_block(empty, linter.lint_trace(empty), color=False)
@@ -69,4 +70,4 @@ def test_count_and_empty_trace_are_separate_rules(tmp_path) -> None:
 def test_count_wording_comes_from_the_rule_settings() -> None:
     rules = apply_overrides(shipped_rules(), ["MET012.message={count} read"])
     messages = rule_messages(rules)
-    assert render(messages, "MET012", facts={}, count=1234) == "1,234 read"
+    assert render(messages, "MET012", facts={"version": chakra_version()}, count=1234) == "1,234 read"

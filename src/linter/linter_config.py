@@ -14,14 +14,13 @@ from pathlib import Path
 from .rule_config import (
     ERROR,
     FATAL,
-    INFO,
     NOT_SUITABLE,
-    PASSED,
     READY,
     REVIEW,
     SEVERITIES,
     Rule,
     RuleConfigError,
+    lowers_impact,
 )
 
 # Configuration file shipped with the linter; --config names another
@@ -56,7 +55,7 @@ class UseCase:
         """Return the impact a finding of `rule_id` at `severity` sets."""
         severity = self.severity.get(rule_id, severity)
         # Info and pass are not gaps, so they never lower a verdict
-        if severity in (INFO, PASSED):
+        if not lowers_impact(severity):
             return READY
         if rule_id in self.suitable:
             return NOT_SUITABLE if severity in (ERROR, FATAL) else REVIEW

@@ -8,10 +8,9 @@ import re
 import string
 from collections.abc import Mapping
 from functools import cache
-from importlib.metadata import PackageNotFoundError, version
 
 from .catalog import shipped_rules
-from .rule_config import DEFAULT_STREAM, LOG, Rule, RuleConfigError, master_placeholders
+from .rule_config import LOG, Rule, RuleConfigError
 
 # Message template per rule ID
 Messages = dict[str, str]
@@ -80,16 +79,13 @@ def render(
     """
     Fill a rule's message template; keep the count and its `noun` for the CLI suffix.
 
-    Every placeholder of the schema list is available to every message:
-    the finding's own values win, then the trace-wide `facts` (start, finish,
-    total, schema), then the version and stream, then `n/a`. A template field
-    that none of them fills is logged, because the check should have given it.
+    A field takes the finding's own value, else the trace-wide `facts` that
+    the families supply, else `n/a`. A template field that neither fills is
+    logged, because the check should have given it.
     """
-    merged = {name: NOT_AVAILABLE for name in master_placeholders()}
-    merged |= {"version": chakra_version(), "stream": DEFAULT_STREAM}
-    merged |= {**facts, **values}
     used = {name for _, name, _, _ in string.Formatter().parse(messages[rule_id]) if name}
-    unfilled = sorted(used - {"version", "stream"} - facts.keys() - values.keys())
+    merged = {name: NOT_AVAILABLE for name in used} | {**facts, **values}
+    unfilled = sorted(used - facts.keys() - values.keys())
     if unfilled:
         LOG.warning("rule %s message has no value for %s", rule_id, ", ".join(unfilled))
     text = {key: placeholder_text(value) for key, value in merged.items()}
@@ -103,18 +99,3 @@ def render(
         count if isinstance(count, int) and not isinstance(count, bool) else None,
         noun,
     )
-
-
-def package_version(name: str) -> str:
-    """Return an installed package version, or 'not installed'."""
-    try:
-        return version(name)
-    except PackageNotFoundError:
-        return "not installed"
-
-
-@cache
-def chakra_version() -> str:
-    """Return the Chakra version; PyPI says mlc-chakra, source says chakra."""
-    found = (package_version(name) for name in ("mlc-chakra", "chakra"))
-    return next((v for v in found if v != "not installed"), "not installed")

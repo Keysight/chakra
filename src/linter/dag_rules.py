@@ -6,22 +6,20 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 
 from collections.abc import Iterable, Mapping
 from itertools import chain
-from typing import Self
 
 from chakra.schema.protobuf.et_def_pb2 import Node
 
 from .index_builder import TraceIndex
 from .rule_config import ERROR
-from .rule_family import Hit, RuleFamily, register, rule
-from .sampling import keep_sample, merge_samples, tally
+from .rule_family import Hit, RuleFamily, rule
+from .sampling import Samples, tally
 
 
-@register
 class DagRules(RuleFamily):
     """Duplicate IDs, dangling, self and repeated dependencies, cycles."""
 
     prefix = "DAG"
-    order = 20
+    placeholders = {"field": "Dependency field that holds the cycle: ctrl_deps or data_deps."}
 
     # Rule IDs; each names the `@rule` that declares it
     DAG001 = "DAG001"  # duplicate node ID
@@ -57,16 +55,12 @@ class DagRules(RuleFamily):
         """Start with no self-references and no repeated dependencies."""
         super().__init__(disabled)
         self.self_refs = 0
-        self.self_ids: list[int] = []
+        self.self_ids = Samples()
         self.dup_edges = 0
-        self.dup_edge_ids: list[int] = []
-
-    def merge(self, later: Self) -> None:
-        """Fold in the counters of the next span of nodes."""
-        self.self_refs += later.self_refs
-        merge_samples(self.self_ids, later.self_ids)
-        self.dup_edges += later.dup_edges
-        merge_samples(self.dup_edge_ids, later.dup_edge_ids)
+        self.dup_edge_ids = Samples()
+        # A dependency on a higher ID; without one a graph cannot hold a cycle
+        self.forward_ctrl = False
+        self.forward_data = False
 
     def add(self, node: Node, index: TraceIndex) -> None:
         """Count a node that lists itself or repeats a parent in one field."""
@@ -74,13 +68,15 @@ class DagRules(RuleFamily):
         if not (node.ctrl_deps or node.data_deps):
             return
         node_id = node.id
+        self.forward_ctrl |= bool(node.ctrl_deps) and max(node.ctrl_deps) > node_id
+        self.forward_data |= bool(node.data_deps) and max(node.data_deps) > node_id
         if self.DAG003 in self.enabled and (node_id in node.ctrl_deps or node_id in node.data_deps):
             self.self_refs += 1
-            keep_sample(self.self_ids, node_id)
+            self.self_ids.keep(node_id)
         # Same ID in both fields is valid; repeats within one field are not
         if self.DAG004 in self.enabled and any(len(set(d)) != len(d) for d in (node.ctrl_deps, node.data_deps)):
             self.dup_edges += 1
-            keep_sample(self.dup_edge_ids, node_id)
+            self.dup_edge_ids.keep(node_id)
 
     @rule(
         DAG001,
@@ -91,9 +87,9 @@ class DagRules(RuleFamily):
     )
     def duplicate_nodes(self, index: TraceIndex) -> list[Hit]:
         """Report node IDs that appear more than once."""
-        ids: list[int] = []
+        ids = Samples()
         for node_id in index.duplicate_ids:
-            keep_sample(ids, node_id)
+            ids.keep(node_id)
         return [Hit(self.DAG001, ids, {"count": len(index.duplicate_ids)})] if ids else []
 
     @rule(
@@ -159,8 +155,8 @@ class DagRules(RuleFamily):
         """Report nodes in or behind a cycle; each field is its own graph."""
         hits: list[Hit] = []
         graphs = (
-            ("ctrl_deps", index.ctrl_deps, index.forward_ctrl),
-            ("data_deps", index.data_deps, index.forward_data),
+            ("ctrl_deps", index.ctrl_deps, self.forward_ctrl),
+            ("data_deps", index.data_deps, self.forward_data),
         )
         for name, deps, forward in graphs:
             # Every parent ID below its child ID leaves no way to close a loop

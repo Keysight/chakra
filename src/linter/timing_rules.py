@@ -6,7 +6,6 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 
 from collections import Counter
 from collections.abc import Iterable
-from typing import Self
 
 from chakra.schema.protobuf.et_def_pb2 import (
     COMM_COLL_NODE,
@@ -18,9 +17,10 @@ from chakra.schema.protobuf.et_def_pb2 import (
 )
 
 from .index_builder import TraceIndex
+from .origin import TraceOrigin
 from .rule_config import WARNING
-from .rule_family import Hit, RuleFamily, register, rule
-from .sampling import add_sample, keep_sample, merge_sample_dict, merge_samples
+from .rule_family import Hit, RuleFamily, rule
+from .sampling import SampleMap, Samples
 
 # Share of zero-duration nodes above which timing is absent for a trace
 ZERO_WARN_RATIO = 0.5
@@ -37,12 +37,10 @@ CHECKED_TYPES = {
 }
 
 
-@register
 class TimingRules(RuleFamily):
     """Zero durations and missing start times of captured traces."""
 
     prefix = "TIM"
-    order = 35
 
     # Rule IDs; each names the `@rule` that declares it
     TIM001 = "TIM001"  # no node has a duration
@@ -56,20 +54,10 @@ class TimingRules(RuleFamily):
         self.counted = 0  # nodes judged here: every node but metadata
         self.zero = 0  # nodes with zero duration
         self.zero_by_type: Counter = Counter()
-        self.zero_node_ids: list[int] = []
-        self.zero_type_ids: dict[int, list[int]] = {}
+        self.zero_node_ids = Samples()
+        self.zero_type_ids = SampleMap()
         self.no_start = 0  # nodes whose start_time_micros is missing or 0
-        self.no_start_ids: list[int] = []
-
-    def merge(self, later: Self) -> None:
-        """Fold in the counters of the next span of nodes."""
-        self.counted += later.counted
-        self.zero += later.zero
-        self.zero_by_type.update(later.zero_by_type)
-        merge_samples(self.zero_node_ids, later.zero_node_ids)
-        merge_sample_dict(self.zero_type_ids, later.zero_type_ids)
-        self.no_start += later.no_start
-        merge_samples(self.no_start_ids, later.no_start_ids)
+        self.no_start_ids = Samples()
 
     def add(self, node: Node, index: TraceIndex) -> None:
         """Record the duration and start time of one node."""
@@ -79,17 +67,17 @@ class TimingRules(RuleFamily):
         self.counted += 1
         if node.start_time_micros == 0:
             self.no_start += 1
-            keep_sample(self.no_start_ids, node.id)
+            self.no_start_ids.keep(node.id)
         if node.duration_micros == 0:
             self.zero += 1
             self.zero_by_type[node.type] += 1
-            keep_sample(self.zero_node_ids, node.id)
-            add_sample(self.zero_type_ids, node.type, node.id)
+            self.zero_node_ids.keep(node.id)
+            self.zero_type_ids.add(node.type, node.id)
 
     def absent_types(self, index: TraceIndex) -> list[tuple[int, int]]:
         """List (type, count) of checked types whose nodes all lack duration."""
         # A trace with no durations at all reports once, at trace level
-        if index.synthetic or self.zero == self.counted:
+        if index.origin is TraceOrigin.SYNTHETIC or self.zero == self.counted:
             return []
         return [
             (node_type, count)
@@ -117,7 +105,7 @@ class TimingRules(RuleFamily):
         hits = [
             Hit(self.TIM001, self.zero_type_ids.get(t, []), {"count": count, "total": count}, t) for t, count in absent
         ]
-        if index.synthetic:
+        if index.origin is TraceOrigin.SYNTHETIC:
             return hits
         ratio = {"count": self.zero, "total": self.counted}
         # Per-type reports already cover the trace; only a full-zero trace adds one
@@ -137,7 +125,7 @@ class TimingRules(RuleFamily):
     )
     def timing_partial(self, index: TraceIndex) -> list[Hit]:
         """Report a share of zero durations between the partial and absent bars."""
-        if index.synthetic or not self.counted or self.absent_types(index):
+        if index.origin is TraceOrigin.SYNTHETIC or not self.counted or self.absent_types(index):
             return []
         if self.zero / self.counted > ZERO_WARN_RATIO or self.zero / self.counted <= ZERO_PARTIAL_RATIO:
             return []
@@ -155,7 +143,7 @@ class TimingRules(RuleFamily):
     )
     def synthetic_timing(self, index: TraceIndex) -> list[Hit]:
         """Report a generated trace whose every duration is zero."""
-        if index.synthetic and self.counted and self.zero == self.counted:
+        if index.origin is TraceOrigin.SYNTHETIC and self.counted and self.zero == self.counted:
             return [Hit(self.TIM003, self.zero_node_ids, {"count": self.zero, "total": self.counted})]
         return []
 
@@ -173,6 +161,6 @@ class TimingRules(RuleFamily):
     )
     def start_time_missing(self, index: TraceIndex) -> list[Hit]:
         """Report nodes of a captured trace with no start time."""
-        if index.synthetic or not self.no_start:
+        if index.origin is TraceOrigin.SYNTHETIC or not self.no_start:
             return []
         return [Hit(self.TIM004, self.no_start_ids, {"count": self.no_start, "total": self.counted})]

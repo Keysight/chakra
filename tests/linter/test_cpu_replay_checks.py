@@ -79,4 +79,4 @@ def test_replay_family_takes_its_exempt_names_from_the_rules() -> None:
 
     rules = apply_overrides(shipped_rules(), ["OPS001.exempt=mine*"])
     family = replay_rules.ReplayRules.create((), rules)
-    assert family.skip("mine_op") and not family.skip("ProfilerStep#3")
+    assert family._skip("mine_op") and not family._skip("ProfilerStep#3")

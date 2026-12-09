@@ -4,7 +4,7 @@ import ast
 from pathlib import Path
 
 import pytest
-from chakra.src.linter import catalog, cli, grading, linter, messages, reports, rule_config, rule_family
+from chakra.src.linter import catalog, cli, grading, linter, messages, reports, rule_config
 
 ROOT = Path(__file__).resolve().parents[2] / "src" / "linter"
 
@@ -44,7 +44,7 @@ def test_list_rules_groups_rules_by_family(capsys) -> None:
     blocks = capsys.readouterr().out.split("\n\n")
     heads = [b.splitlines()[0] for b in blocks[:-1]]
     assert heads[0].startswith("Metadata:") and heads[1].startswith("Dag:")
-    assert len(heads) == len(rule_family.FAMILIES)
+    assert len(heads) == len(catalog.FAMILIES)
     dag = next(b for b in blocks if b.startswith("Dag:")).splitlines()
     assert dag[0].endswith("(5 rules)") and dag[1].split()[0] == "DAG001"
 
@@ -100,50 +100,40 @@ def test_rule_ids_and_names_are_unique(shipped_rules) -> None:
 @pytest.mark.allow_unfilled
 def test_any_schema_placeholder_renders_in_any_message() -> None:
     """Placeholders a check omits take trace-wide values, else `n/a`."""
-    template = " ".join(f"{{{name}}}" for name in sorted(rule_config.master_placeholders()))
+    names = sorted(rule_config.COMMON_PLACEHOLDERS | {n: "" for f in catalog.FAMILIES for n in f.placeholders})
+    template = " ".join(f"{{{name}}}" for name in names)
     text = messages.render({"DAG001": template}, "DAG001", facts={}, count=2)
     assert "n/a" in text and "{" not in text
 
 
-@pytest.mark.allow_unfilled
 def test_unknown_placeholder_is_a_config_error() -> None:
     with pytest.raises(rule_config.RuleConfigError, match=r"rule DAG001.*\{bogus\}"):
-        messages.render({"DAG001": "bad {bogus}"}, "DAG001", facts={}, count=2)
+        rule_config.check_template("DAG001", "bad {bogus}", frozenset(rule_config.COMMON_PLACEHOLDERS))
 
 
 def test_every_rule_has_an_owner(shipped_rules) -> None:
     """Each rule of the catalog belongs to one family."""
-    from chakra.src.linter import rule_family
-
-    owned = {rule for family in rule_family.FAMILIES for rule in family.checks}
+    owned = {rule for family in catalog.FAMILIES for rule in family.checks}
     assert owned == set(shipped_rules)
 
 
 def test_every_rules_module_registers_a_family() -> None:
     """A *_rules.py module that registers nothing never runs in a scan."""
-    from chakra.src.linter import rule_family
-
-    modules = {f.__module__.rpartition(".")[2] for f in rule_family.FAMILIES}
+    modules = {f.__module__.rpartition(".")[2] for f in catalog.FAMILIES}
     files = {p.stem for p in Path(linter.__file__).parent.glob("*_rules.py")}
     assert files == modules
 
 
-def test_family_orders_are_unique_and_integrity_leads() -> None:
-    """Report order is explicit: no ties, metadata and integrity first."""
-    from chakra.src.linter import rule_family
-
-    orders = [f.order for f in rule_family.FAMILIES]
-    assert len(orders) == len(set(orders))
-    assert min(rule_family.FAMILIES, key=lambda f: f.order).__name__ == "MetadataRules"
+def test_integrity_leads_the_report() -> None:
+    """Report order is the catalog order: metadata and integrity first."""
+    assert catalog.FAMILIES[0].__name__ == "MetadataRules"
 
 
 def test_gate_family_is_metadata_and_runs_first() -> None:
     """Only the integrity family gates the scan, and it leads the report."""
-    from chakra.src.linter import rule_family
-
-    gates = [f for f in rule_family.FAMILIES if f.gate]
+    gates = [f for f in catalog.FAMILIES if f.gate]
     assert [f.__name__ for f in gates] == ["MetadataRules"]
-    assert gates[0].order == min(f.order for f in rule_family.FAMILIES)
+    assert gates[0] is catalog.FAMILIES[0]
 
 
 def test_driver_has_no_family_type_lookup() -> None:

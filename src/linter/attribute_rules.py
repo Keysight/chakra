@@ -6,22 +6,20 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 
 from collections import Counter
 from collections.abc import Iterable
-from typing import Self
 
 from chakra.schema.protobuf.et_def_pb2 import Node
 
 from .index_builder import TraceIndex
+from .origin import TraceOrigin
 from .rule_config import WARNING
-from .rule_family import Hit, RuleFamily, register, rule
-from .sampling import add_sample, keep_sample, merge_sample_dict, merge_samples
+from .rule_family import Hit, RuleFamily, rule
+from .sampling import SampleMap, Samples
 
 
-@register
 class AttributeRules(RuleFamily):
     """Missing, mistyped, and invalid converter attributes."""
 
     prefix = "ATT"
-    order = 70
 
     # Rule IDs; each names the `@rule` that declares it
     ATT001 = "ATT001"  # missing converter attribute
@@ -48,7 +46,7 @@ class AttributeRules(RuleFamily):
         **dict.fromkeys(("rf_id", "fw_parent", "seq_id", "scope", "tid", "fw_tid"), "int64_val"),
         "is_cpu_op": "bool_val",
     }
-    int_attrs = frozenset(("rf_id", "scope", "fw_tid", "fw_parent"))
+    stored_attrs = frozenset(("rf_id", "scope", "fw_tid", "fw_parent", "is_cpu_op"))
 
     # RecordScope values 0 to 9; NUM_SCOPES (10) is a sentinel, not a scope
     MAX_SCOPE = 9
@@ -60,38 +58,26 @@ class AttributeRules(RuleFamily):
         """Start with no attribute defects."""
         super().__init__(disabled)
         self.missing: Counter = Counter()  # converter attributes absent, by name
-        self.missing_ids: dict[str, list[int]] = {}
+        self.missing_ids = SampleMap()
         self.bad = 0  # nodes with a wrongly typed or repeated attribute
-        self.bad_ids: list[int] = []
+        self.bad_ids = Samples()
         self.values: Counter = Counter()  # ATT003 to ATT005 defects, by rule
-        self.value_ids: dict[str, list[int]] = {}
-        self.bits_seen = -1  # attribute count when `masks` was built
-        self.masks = (0, 0, True)
+        self.value_ids = SampleMap()
+        self._bits_seen = -1  # attribute count when `_masks` was built
+        self._masks = (0, 0, True)
 
     def value_rules(self, index: TraceIndex, node_id: int) -> list[str]:
         """Return the value rules (ATT003 to ATT005) that a node breaks."""
-        ints = index.int_attrs
-        rf_ids, scopes = ints.get("rf_id"), ints.get("scope")
-        tids, parents = ints.get("fw_tid"), ints.get("fw_parent")
         hits = []
-        rf_id = rf_ids.get(node_id) if rf_ids is not None else None
+        rf_id = index.value("rf_id", node_id)
         if node_id == 0 or (rf_id == 0 and not index.name[node_id].startswith(self.ROOT_NAME_PREFIX)):
             hits.append(self.ATT003)
-        scope = scopes.get(node_id) if scopes is not None else None
+        scope = index.value("scope", node_id)
         if scope is not None and not 0 <= scope <= self.MAX_SCOPE:
             hits.append(self.ATT004)
-        if tids is not None and tids.get(node_id) and parents is not None and parents.get(node_id) == 0:
+        if index.value("fw_tid", node_id) and index.value("fw_parent", node_id) == 0:
             hits.append(self.ATT005)
         return hits
-
-    def merge(self, later: Self) -> None:
-        """Fold in the counters of the next span of nodes."""
-        self.missing.update(later.missing)
-        merge_sample_dict(self.missing_ids, later.missing_ids)
-        self.bad += later.bad
-        merge_samples(self.bad_ids, later.bad_ids)
-        self.values.update(later.values)
-        merge_sample_dict(self.value_ids, later.value_ids)
 
     def required_masks(self, index: TraceIndex) -> tuple[int, int, bool]:
         """
@@ -101,20 +87,20 @@ class AttributeRules(RuleFamily):
         node lacks it. The result is cached until a new attribute name appears.
         """
         bits = index.attr_bits
-        if len(bits) != self.bits_seen:
-            self.bits_seen = len(bits)
+        if len(bits) != self._bits_seen:
+            self._bits_seen = len(bits)
             base = 1 << bits["is_cpu_op"] if "is_cpu_op" in bits else 0
             cpu = base
             for name in self.CONVERTER_ATTRS:
                 cpu |= 1 << bits[name] if name in bits else 0
             unknown = "is_cpu_op" not in bits or any(n not in bits for n in self.CONVERTER_ATTRS)
-            self.masks = (base, cpu, unknown)
-        return self.masks
+            self._masks = (base, cpu, unknown)
+        return self._masks
 
     def add(self, node: Node, index: TraceIndex) -> None:
         """Record absent, mistyped, and invalid attributes of one node."""
         node_id = node.id
-        is_cpu = index.cpu_op.get(node_id, False)
+        is_cpu = index.value("is_cpu_op", node_id, False)
         base, cpu, unknown = self.required_masks(index)
         # Skip the per-name walk when every required bit is set
         if unknown or (cpu if is_cpu else base) & ~index.attr_mask[node_id]:
@@ -122,14 +108,14 @@ class AttributeRules(RuleFamily):
             for name in {"is_cpu_op", *required}:
                 if not index.has_attr(node_id, name):
                     self.missing[name] += 1
-                    add_sample(self.missing_ids, name, node_id)
+                    self.missing_ids.add(name, node_id)
         # Only attributes with a declared kind can have the wrong one
         if node_id in index.bad_attr:
             self.bad += 1
-            keep_sample(self.bad_ids, node_id)
+            self.bad_ids.keep(node_id)
         for rule_id in self.value_rules(index, node_id):
             self.values[rule_id] += 1
-            add_sample(self.value_ids, rule_id, node_id)
+            self.value_ids.add(rule_id, node_id)
 
     @rule(
         ATT001,
@@ -146,7 +132,7 @@ class AttributeRules(RuleFamily):
     )
     def missing_attrs(self, index: TraceIndex) -> list[Hit]:
         """Report converter attributes absent from nodes; PyTorch traces only."""
-        if not index.pytorch_nodes:
+        if index.origin is not TraceOrigin.PYTORCH:
             return []
         return [
             Hit(self.ATT001, self.missing_ids[name], {"count": self.missing[name], "name": name})
@@ -155,7 +141,7 @@ class AttributeRules(RuleFamily):
 
     def value_hit(self, rule_id: str, index: TraceIndex) -> list[Hit]:
         """Report one invalid-value rule; PyTorch traces only."""
-        if index.pytorch_nodes and self.values[rule_id]:
+        if index.origin is TraceOrigin.PYTORCH and self.values[rule_id]:
             return [Hit(rule_id, self.value_ids[rule_id], {"count": self.values[rule_id]})]
         return []
 

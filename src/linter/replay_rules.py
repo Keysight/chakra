@@ -16,9 +16,10 @@ from chakra.schema.protobuf.et_def_pb2 import COMP_NODE, Node
 from .exempt import exempt_matcher
 from .index_builder import TraceIndex
 from .io_fields import io_counts
+from .origin import TraceOrigin
 from .rule_config import ERROR, PASSED, WARNING, Rule
-from .rule_family import Hit, RuleFamily, register, rule
-from .sampling import add_sample, keep_sample, merge_sample_dict, merge_samples
+from .rule_family import Hit, RuleFamily, rule
+from .sampling import SampleMap, Samples
 
 # Argument list of an op_schema, such as "aten::add.Tensor(...) -> Tensor"
 SCHEMA_ARGS = re.compile(r"^[^(]*\((.*)\)\s*->")
@@ -179,7 +180,6 @@ EXEMPT_ANNOTATIONS = [
 ]
 
 
-@register
 class ReplayRules(RuleFamily):
     """Operator schemas, recorded I/O, and idle compute nodes."""
 
@@ -192,8 +192,12 @@ class ReplayRules(RuleFamily):
     OPS006 = "OPS006"  # no replayable CPU operators, synthetic trace
 
     prefix = "OPS"
-    attr_kinds = {"op_schema": "string_val"}
-    order = 50
+    attr_kinds = {"op_schema": "string_val", "is_cpu_op": "bool_val"}
+    stored_attrs = frozenset(("op_schema", "is_cpu_op"))
+    placeholders = {
+        "family": "Operator or kernel family name, derived from the node name and truncated for display.",
+        "schema": "Number of compute nodes that carry an op_schema.",
+    }
 
     @classmethod
     def create(cls, disabled: Iterable[str], rules: Mapping[str, Rule]) -> Self:
@@ -203,7 +207,7 @@ class ReplayRules(RuleFamily):
     def __init__(self, disabled: Iterable[str] = (), skip: Callable[[str], bool] = lambda name: False) -> None:
         """Start empty; `skip` names childless CPU annotations needing no schema."""
         super().__init__(disabled)
-        self.skip = skip
+        self._skip = skip
         self.comp_schema = 0  # compute nodes with an op_schema
         self.cpu_ids: list[int] = []  # CPU compute nodes, in file order
         self.cpu_parents: set[int] = set()  # CPU nodes that parent a CPU node
@@ -213,26 +217,27 @@ class ReplayRules(RuleFamily):
         self.kernels = FamilyTally()  # GPU kernels lacking op_schema
         self.gpu_comp = 0  # compute nodes flagged as not CPU
         self.idle = 0  # compute nodes with neither I/O nor duration
-        self.idle_ids: list[int] = []
-        self.type_ids: dict[int, list[int]] = {}  # sample node IDs per node type
+        self.idle_ids = Samples()
+        self.type_ids = SampleMap()  # sample node IDs per node type
         # Set by resolve(): replay units, those lacking a schema, and their names
         self.replayable = 0
         self.missing_ops = 0
         self.op_families = FamilyTally()
         self.io_hits: Counter = Counter()
-        self.io_ids: dict[str, list[int]] = {}
-        self.resolved = False
+        self.io_ids = SampleMap()
+        self._resolved = False
 
     def add(self, node: Node, index: TraceIndex) -> None:
         """Record the schema, CPU status, and I/O of one node."""
         node_id = node.id
-        add_sample(self.type_ids, node.type, node_id)
+        self.type_ids.add(node.type, node_id)
         if node.type != COMP_NODE:
             return
-        has_schema = node_id in index.op_schema
+        schema = index.value("op_schema", node_id, "")
+        has_schema = bool(schema)
         self.comp_schema += has_schema
         cpu_flag = index.has_attr(node_id, "is_cpu_op")
-        is_cpu = index.cpu_op.get(node_id, False)
+        is_cpu = index.value("is_cpu_op", node_id, False)
         if cpu_flag and is_cpu:
             # Replay runs CPU operators; leaf status is known after the pass
             self.cpu_ids.append(node_id)
@@ -241,7 +246,7 @@ class ReplayRules(RuleFamily):
                 self.schema_ids.add(node_id)
             else:
                 self.no_schema[node_id] = index.name[node_id]
-            broken = check_io(node, index.op_schema.get(node_id, ""))
+            broken = check_io(node, schema)
             if broken:
                 self.cpu_io[node_id] = broken
         elif cpu_flag:
@@ -249,29 +254,15 @@ class ReplayRules(RuleFamily):
             self.gpu_comp += 1
             if not has_schema:
                 self.kernels.add(index.name[node_id], node_id)
-        if node_id in index.no_tensor_io and node.duration_micros == 0:
+        if not (node.inputs.values or node.outputs.values) and node.duration_micros == 0:
             self.idle += 1
-            keep_sample(self.idle_ids, node_id)
-
-    def merge(self, later: Self) -> None:
-        """Fold in the counters of the next span of nodes."""
-        self.comp_schema += later.comp_schema
-        self.cpu_ids += later.cpu_ids
-        self.cpu_parents |= later.cpu_parents
-        self.no_schema.update(later.no_schema)
-        self.schema_ids |= later.schema_ids
-        self.cpu_io.update(later.cpu_io)
-        self.kernels.merge(later.kernels)
-        self.gpu_comp += later.gpu_comp
-        self.idle += later.idle
-        merge_samples(self.idle_ids, later.idle_ids)
-        merge_sample_dict(self.type_ids, later.type_ids)
+            self.idle_ids.keep(node_id)
 
     def resolve(self, index: TraceIndex) -> None:
         """Find the replay units: outermost CPU nodes with a schema, or leaves."""
-        if self.resolved:
+        if self._resolved:
             return
-        self.resolved = True
+        self._resolved = True
         cpu_set = set(self.cpu_ids)
         under: dict[int, bool] = {}  # node has an op_schema ancestor
         for op_id in self.cpu_ids:
@@ -282,16 +273,16 @@ class ReplayRules(RuleFamily):
                 self.replayable += 1
                 if op_id in self.cpu_io:
                     self.io_hits[self.cpu_io[op_id]] += 1
-                    add_sample(self.io_ids, self.cpu_io[op_id], op_id)
+                    self.io_ids.add(self.cpu_io[op_id], op_id)
             elif op_id not in self.cpu_parents:
                 # No schema and no children: replay finds nothing to call here
                 name = self.no_schema[op_id]
-                if not self.skip(name):
+                if not self._skip(name):
                     self.replayable += 1
                     self.missing_ops += 1
                     self.op_families.add(name, op_id)
 
-    def facts(self) -> dict[str, object]:
+    def facts(self, index: TraceIndex) -> dict[str, object]:
         """Report the compute nodes that carry an op_schema."""
         return {"schema": self.comp_schema}
 
@@ -359,7 +350,7 @@ class ReplayRules(RuleFamily):
     )
     def no_cpu_ops(self, index: TraceIndex) -> list[Hit]:
         """Report a captured trace with no CPU operator to replay."""
-        return [] if index.synthetic else self.no_cpu_hits(index, self.OPS003)
+        return [] if index.origin is TraceOrigin.SYNTHETIC else self.no_cpu_hits(index, self.OPS003)
 
     def no_cpu_hits(self, index: TraceIndex, rule_id: str) -> list[Hit]:
         """Report a trace with no CPU operator to replay."""
@@ -434,7 +425,7 @@ class ReplayRules(RuleFamily):
     def idle_compute(self, index: TraceIndex) -> list[Hit]:
         """Report compute nodes with no I/O and no duration; captured traces only."""
         # Modeled synthetic durations may be zero, so only captured traces count
-        if self.idle and not index.synthetic:
+        if self.idle and index.origin is not TraceOrigin.SYNTHETIC:
             return [Hit(self.OPS004, self.idle_ids, {"count": self.idle}, COMP_NODE)]
         return []
 
@@ -468,4 +459,4 @@ class ReplayRules(RuleFamily):
     )
     def no_cpu_ops_synthetic(self, index: TraceIndex) -> list[Hit]:
         """Report a synthetic trace with no CPU operator to replay."""
-        return self.no_cpu_hits(index, self.OPS006) if index.synthetic else []
+        return self.no_cpu_hits(index, self.OPS006) if index.origin is TraceOrigin.SYNTHETIC else []

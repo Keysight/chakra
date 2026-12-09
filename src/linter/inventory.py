@@ -4,11 +4,10 @@ Listings for --list-rules and --list-use-cases.
 Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 """
 
-from .catalog import shipped_rules
+from .catalog import FAMILIES, shipped_rules
 from .linter_config import UseCase
 from .reports.common import FINDING_STYLE, paint, plural
 from .rule_config import Rule, changed_fields
-from .rule_family import FAMILIES
 
 
 def rule_inventory(rules: dict[str, Rule]) -> str:
@@ -18,8 +17,7 @@ def rule_inventory(rules: dict[str, Rule]) -> str:
     name_width = max(len(rule.name) for rule in rules.values())
     severity_width = max(len(rule.severity) for rule in rules.values())
     # Families in report order; rules no family declares fall under "Other"
-    ordered = sorted(FAMILIES, key=lambda f: f.order)
-    groups = [(f.__name__.removesuffix("Rules"), f.__doc__ or "", set(f.rules)) for f in ordered]
+    groups = [(f.__name__.removesuffix("Rules"), f.__doc__ or "", set(f.rules)) for f in FAMILIES]
     claimed = set().union(*(ids for _, _, ids in groups))
     groups.append(("Other", "", set(rules) - claimed))
     blocks = []

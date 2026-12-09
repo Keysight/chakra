@@ -6,23 +6,26 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 
 from collections import Counter
 from collections.abc import Iterable
-from typing import Self
 
 from chakra.schema.protobuf.et_def_pb2 import METADATA_NODE, Node
 
 from .index_builder import TraceIndex
-from .rule_config import DEFAULT_STREAM, ERROR, WARNING
-from .rule_family import Hit, RuleFamily, register, rule
-from .sampling import keep_sample, merge_samples, tally
+from .origin import TraceOrigin
+from .rule_config import ERROR, WARNING
+from .rule_family import Hit, RuleFamily, rule
+from .sampling import Samples, tally
+
+# Stream that host (CPU) operators report; inferred from sample traces
+DEFAULT_STREAM = 0
 
 
-@register
 class KinetoRules(RuleFamily):
     """Device links of captured traces: streams and host parents."""
 
     prefix = "KIN"
     attr_kinds = {"stream": "int64_val"}
-    order = 30
+    stored_attrs = frozenset(("stream",))
+    placeholders = {"stream": "Default stream ID (0) that host operators report."}
 
     # Rule IDs; each names the `@rule` that declares it
     KIN001 = "KIN001"  # no stream attribute on any node
@@ -33,14 +36,12 @@ class KinetoRules(RuleFamily):
         """Start with no stream data."""
         super().__init__(disabled)
         self.streams: Counter = Counter()
-        self.no_stream_ids: list[int] = []
+        self.no_stream_ids = Samples()
         self.device_parents: dict[int, tuple[int, ...]] = {}  # off the default stream
 
-    def merge(self, later: Self) -> None:
-        """Fold in the counters of the next span of nodes."""
-        self.streams.update(later.streams)
-        merge_samples(self.no_stream_ids, later.no_stream_ids)
-        self.device_parents.update(later.device_parents)
+    def facts(self, index: TraceIndex) -> dict[str, object]:
+        """Supply the default stream to messages."""
+        return {"stream": DEFAULT_STREAM}
 
     def add(self, node: Node, index: TraceIndex) -> None:
         """Record the stream and parents of one node."""
@@ -49,9 +50,10 @@ class KinetoRules(RuleFamily):
             return
         node_id = node.id
         if not index.has_attr(node_id, "stream"):
-            keep_sample(self.no_stream_ids, node_id)
+            self.no_stream_ids.keep(node_id)
             return
-        stream = index.stream[node_id]
+        # A mistyped stream reads as the default stream; ATT002 reports it
+        stream = index.value("stream", node_id, DEFAULT_STREAM)
         self.streams[stream] += 1
         if stream != DEFAULT_STREAM:
             self.device_parents[node_id] = index.ctrl_deps[node_id]
@@ -69,13 +71,13 @@ class KinetoRules(RuleFamily):
     )
     def no_streams(self, index: TraceIndex) -> list[Hit]:
         """Report a trace in which no node has a stream attribute."""
-        if index.synthetic or self.streams:
+        if index.origin is TraceOrigin.SYNTHETIC or self.streams:
             return []
         return [Hit(self.KIN001, self.no_stream_ids, {})]
 
     def parent_hit(self, rule_id: str, multi: bool, index: TraceIndex) -> list[Hit]:
         """Report device nodes with no parent, or several."""
-        if index.synthetic or not self.streams:
+        if index.origin is TraceOrigin.SYNTHETIC or not self.streams:
             return []
         ids = index.ctrl_deps
         if multi:

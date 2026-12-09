@@ -115,20 +115,22 @@ chakra_linter traces/ --report-output report.md
 | `linter.py` | Library entry point: `lint_trace` builds the families, scans, collects hits, and grades them. |
 | `cli.py` | Command line: parses options, loads the rule settings, lints each trace, prints reports; the `chakra_linter` entry point. |
 | `*_rules.py` | One rule family each; fills accumulators and returns hits. |
-| `index_builder.py` | Makes the pass over one trace or one byte range, merges range results, and holds the shared `TraceIndex`. |
+| `index_builder.py` | Makes the pass over one trace or one byte range, merges range results, and holds the shared `TraceIndex`: generic node facts plus the attribute values that families ask it to store. |
 | `parallel.py` | Splits a large trace into byte ranges, decodes them in worker processes, and yields the results in file order. |
 | `io_fields.py` | Parses and counts the I/O fields of a node; shared by the replay and communication families. |
-| `rule_family.py` | Defines the `@rule` decorator, `Hit` and `GradedHit`, the `RuleFamily` base class, and the family registry. |
+| `rule_family.py` | Defines the `@rule` decorator, `Hit` and `GradedHit`, the `RuleFamily` base class with its self-merging accumulators, and the cross-family checks. |
 | `exempt.py` | Matches annotation names against the shell-style patterns of a rule's `exempt` list. |
-| `sampling.py` | Keeps a few sample node IDs per defect. |
+| `sampling.py` | `Samples` and `SampleMap` keep a few sample node IDs per defect and merge themselves across byte ranges. |
+| `origin.py` | Infers the trace origin (`PYTORCH`, `CAPTURED`, `SYNTHETIC`) once, from the header and the attribute names seen. |
+| `environment.py` | Reports the installed Chakra and package versions. |
 | `grading.py` | Grades hits: `run_checks` runs the gate families first and stops on a fatal hit; `assign_severity` and `grade` sort them into findings, notes and gaps; holds the single `Finding` record and `TraceResult` and the per-use-case impact. |
 | `linter_config.py` | Loads and validates `linter.toml`; maps a rule and severity to an impact per use case, honoring its severity overrides. |
 | `linter.toml` | Holds the global rule settings and each use case: the rules it reads, in `suitable` and `review` lists, and its severity overrides. |
 | `messages.py` | Fills message templates from the rule catalog, with the values of the hit and the trace-wide facts passed in, and appends the count and sample node IDs (`sample_text`). |
 | `reports/` | One module per format: `markdown.py`, `html_page.py`, `stylish.py` (CLI text), `json_report.py`, `sarif.py`; `common.py` holds the shared rows, and `__init__.py` registers the formats. |
 | `inventory.py` | Prints the `--list-rules` and `--list-use-cases` listings. |
-| `rule_config.py` | Defines `Rule` and `PLACEHOLDERS`, validates them, and applies rule setting overrides. |
-| `catalog.py` | Imports every family and lists the shipped rules in family `order`. |
+| `rule_config.py` | Defines `Rule` and the common placeholders, validates them, and applies rule setting overrides. |
+| `catalog.py` | Lists the shipped families in report order and builds them; it holds the shipped rules. |
 
 - A hit carries a severity: `fatal` stops the scan; `error`, `warning`, and `info` show the message; `pass` shows nothing. For suitability, `info` counts as `pass`: it lowers no use case impact. A use case reads a rule through its `suitable` or `review` list: a `suitable` rule gives `NOT SUITABLE` at `error` and `REVIEW` at `warning`; a `review` rule gives `REVIEW` at either severity.
 
@@ -150,14 +152,14 @@ sequenceDiagram
     CFG-->>CLI: effective rules, message templates
 
     rect rgb(255, 224, 178)
-    Note over CFG: Recipe 2, step 2: declare any new placeholder<br/>in PLACEHOLDERS before a message uses it
+    Note over CFG: Recipe 2, step 2: declare any new placeholder<br/>in the family's placeholders before a message uses it
     end
 
-    CLI->>FAM: build_families(rules) in order, one per registered family; a family reads its own rule settings
+    CLI->>FAM: build_families(rules) in catalog order, one per family; a family reads its own rule settings
     FAM->>CFG: import time: check_rule() validates each @rule
 
     rect rgb(255, 224, 178)
-    Note over FAM: Recipe 2, step 3: add an @rule("ID") method to a family<br/>Recipe 3: or add a new @register RuleFamily subclass<br/>with a unique prefix and order and a merge method
+    Note over FAM: Recipe 2, step 3: add an @rule("ID") method to a family<br/>Recipe 3: or add a new RuleFamily subclass<br/>with a unique prefix, listed in catalog.py
     end
 
     CLI->>IDX: IndexBuilder(path, families).build(jobs, rules)
@@ -170,7 +172,7 @@ sequenceDiagram
     end
 
     rect rgb(255, 224, 178)
-    Note over IDX: Recipe 4: a fact several families need<br/>becomes a TraceIndex field filled here
+    Note over IDX: Recipe 4: a value a family needs<br/>joins its stored_attrs and the builder fills it here
     end
 
     IDX-->>CLI: TraceIndex
@@ -216,7 +218,7 @@ def example(self, index: TraceIndex) -> list[Hit]: ...
 | ID (positional) | Yes    | Two or three capital letters plus three digits, such as `ABC001`.   |
 | `name`        | Yes      | Kebab-case label, unique across rules.                              |
 | `severity`    | Yes      | `fatal`, `error`, `warning`, `info`, or `pass`. One fixed value; a case that differs is a separate rule. |
-| `message`     | Yes      | Report text. `{placeholders}` must appear in `PLACEHOLDERS`.        |
+| `message`     | Yes      | Report text. `{placeholders}` must be common or declared by the family. |
 | `description` | Yes      | What the rule checks and why it matters. Ends with a period.        |
 | `enabled`     | No       | Default `True`; `False` drops the rule's findings before grading.   |
 | `required`    | No       | `True` for rules that cannot be disabled or re-graded. |
@@ -230,7 +232,7 @@ def example(self, index: TraceIndex) -> list[Hit]: ...
 ### Source of Truth
 
 - Rule family modules (`*_rules.py`) own detection and the rule declarations. Each family class fills accumulators during the single pass over the trace, and its `@rule` methods turn them into findings.
-- `PLACEHOLDERS` in `rule_config.py` is the master list of placeholder names, each with a description.
+- `COMMON_PLACEHOLDERS` in `rule_config.py` lists the placeholders every message may use (`count`, `total`, `type`, `name`). A family declares any other placeholder it supplies in its `placeholders` mapping, with a description, and supplies trace-wide values from `facts(index)`.
 - `linter.toml` holds one entry per use case: its ID, name, text, the rules it reads in `[<use_case>.suitable]` and `[<use_case>.review]`, and optional severity overrides in `[<use_case>.severity]`.
 - `linter.toml` also holds the global rule settings in `[rules.<selector>]` tables; `rules` is not a use case name.
 - Each rule has one default severity. A check never overrides it. A case that differs is a separate rule.
@@ -248,8 +250,8 @@ def example(self, index: TraceIndex) -> list[Hit]: ...
 | Enabled by default        | `@rule(enabled=...)`            |
 | Exempt annotation names   | `exempt=` on the rule that uses them |
 | Detection logic           | `*_rules.py` (one family per category) |
-| Placeholder names, meaning | `PLACEHOLDERS` in `rule_config.py` |
-| Report order of families  | `order` on the family class     |
+| Placeholder names, meaning | `COMMON_PLACEHOLDERS` in `rule_config.py`, or `placeholders` on the family class |
+| Report order of families  | `FAMILIES` in `catalog.py`      |
 | Rule ID prefix of a family | `prefix` on the family class   |
 
 ### Traceability
@@ -267,13 +269,13 @@ One rule ID links a Hit to its outputs.
 
 - Import time: each `@rule` is validated when its family class is created. A bad ID, name, severity, description or message placeholder raises `TypeError`, and the linter does not start.
 - Config file: `load_use_cases` rejects an unknown rule ID, a rule listed twice or in both sections, a duplicate use case ID or name, an unknown key, a bad or `fatal` severity override, an override of a required rule, and a malformed file. `load_rule_settings` rejects a `rules` entry that is not a table per rule. The linter exits with code 2.
-- Registration: `@register` rejects a reused rule ID or name.
-- Family: `RuleFamily` rejects a rule ID outside its `prefix`, and `register` rejects a reused prefix, rule ID or rule name.
+- Family: `RuleFamily` rejects a rule ID outside its `prefix`, a stored attribute without a declared kind, a placeholder that shadows a common one, and a message that uses an undeclared placeholder.
+- Catalog: `check_families` rejects a reused prefix, rule ID, rule name or placeholder when `catalog.py` loads.
 - Rule settings: `[rules.*]` entries and `--set` entries are checked before any trace scan; an unsupported entry logs a warning and is skipped. An unreadable config file stops the run.
 - `tests/linter/test_rule_catalog.py` enforces the criteria that the decorator cannot express:
   - IDs and names are unique.
   - Prefix groups are contiguous and numbered from 001.
-  - Placeholders match what each check supplies.
+  - Placeholder names are declared by a family. A check that omits a value prints `n/a`; a test that renders the message catches it.
   - `exempt` belongs to one rule only.
   - Required rules are exactly the fatal ones.
 - `tests/linter/test_rule_inventory.py` confirms that the catalog and the CLI agree.
@@ -364,12 +366,13 @@ chakra_linter traces/ --set KIN001.enabled=false --set STO007.severity=info
    - Run `chakra_linter --list-rules`, find the prefix of the area, and take the next number. Numbers stay contiguous from `001`.
    - Never reuse the ID of a retired rule.
 2. **Declare any new placeholder.**
-   - Add the name and a description to `PLACEHOLDERS` in `rule_config.py`.
-   - Skip this step when the message uses only existing placeholders, such as `{count}`.
+   - Add the name and a description to the `placeholders` mapping of the family; a placeholder name has one owner across all families.
+   - Supply its value in the `Hit` values, or from the family's `facts(index)` for a trace-wide value.
+   - Skip this step when the message uses only common placeholders, such as `{count}`.
 3. **Write the check in the family.**
    - Name the ID as a class constant.
    - Update accumulators in `add`. Call `flag` or the family's counting helper, and never keep `node`.
-   - Add a `@rule` method that returns the hits. Resolve cross-node checks in this method, which runs from `finish`.
+   - Add a `@rule` method that returns the hits. Each hit carries the ID of its own rule; `finish` raises `TypeError` for any other ID, and `flag` raises `KeyError` for an ID without a `@rule`. Resolve cross-node checks in this method, which runs from `finish`.
 4. **Grade the rule per use case.**
    - Add the ID to the `suitable` or `review` list of each use case that depends on it, in `linter.toml`.
    - A rule in no list never changes a verdict.
@@ -411,33 +414,38 @@ rules = [
 ```
 
 - `add` and the counters carry the detection; the `@rule` method and `linter.toml` carry the policy.
-- The new rule needs no change to `merge`, because `StorageRules.merge` already folds `counts` and `ids`. A rule that adds a new accumulator must also fold it in `merge`.
+- The new rule needs no merge code: `counts` is a `Counter` and `ids` is a `SampleMap`, and the base class folds both. A new accumulator of a supported type folds the same way.
 
 ### 3. Add a Family
 
 1. Create `<area>_rules.py` with a `RuleFamily` subclass.
-   - Decorate it with `@register`.
-   - Set a unique `prefix` (the letters of its rule IDs) and a unique `order`, which fixes the report position.
+   - Set a unique `prefix` (the letters of its rule IDs).
    - Set `node_types` to the node types that `add` needs; `None` reads every node.
 2. Declare at least one `@rule` method. A family without rules raises `TypeError`.
 3. Implement the family contract:
    - `__init__` creates the accumulators and calls `super().__init__(disabled)`.
    - `add(node, index)` runs once per node; it keeps only counters, samples, and scalars. `index` holds the facts of that node.
-   - Set `attr_kinds` (attribute name to required value field) and `int_attrs` (integer attributes whose values the index stores) when the family reads attributes; the builder takes the union over all families.
-   - `merge(later)` folds in a family that scanned the next byte range. The merged result must equal that of one pass over both ranges.
-   - `resolve(index)` and `facts()` are optional hooks for derived facts and trace-wide placeholders.
+   - Set `attr_kinds` (attribute name to required value field) and `stored_attrs` (attributes whose values the index stores, each with a kind) when the family reads attributes; the builder takes the union over all families. Read a stored value with `index.value(name, node_id, default)`.
+   - Call `super().__init__(disabled)`; `build_families` rejects a family that enables a disabled rule.
+   - Do not write `merge`. The base class folds every public attribute set in `__init__` by its type: numbers add, flags combine with or, `Counter` adds per key, `set` and `list` extend, and `Samples`, `SampleMap` and any object with its own `merge` fold themselves. A plain `dict` must not repeat a key across shards (a node-ID map never does); a repeat raises `TypeError`. Keep a maximum in a `Peak` (`peak.see(value)`); a bare number would add across shards. A name that starts with an underscore holds configuration or a cache and is skipped.
+   - Use `index.origin` (a `TraceOrigin`) to branch on captured versus generated traces; never re-derive it.
+   - `resolve(index)` and `facts(index)` are optional hooks for derived facts and trace-wide placeholders; `facts` may supply only the placeholders the family declares.
    - `finish(index)` runs once after the pass; the default runs every enabled `@rule` method.
-   - Override `create(disabled, rules)` only when the family needs a setting of its rules, as `ReplayRules` reads the `exempt` list of OPS001.
-4. Import the module in `catalog.py`. The family `order` sets where its rules appear.
+   - Override `create(disabled, rules)` only when the family needs a setting of its rules, as `ReplayRules` reads the `exempt` list of OPS001. `exempt` takes a tuple of patterns, and only OPS001 uses it today; another owner also needs `EXEMPT_OWNER` in `test_rule_catalog.py`.
+4. Add the class to `FAMILIES` in `catalog.py`. Its position sets where its rules appear in the report.
 5. List the rules in `linter.toml`, as in recipe 2, step 4.
-6. Read [storage_rules.py](storage_rules.py) as the reference family: it holds counters in `add`, folds them in `merge`, and builds hits in one helper.
+6. Read [storage_rules.py](storage_rules.py) as the reference family: it holds counters in `add` and builds hits in one helper.
 
 ### 4. Add a Shared Fact
 
-- Use this recipe when two or more families need the same value from a node.
-- Add a field to `TraceIndex` and fill it in `IndexBuilder` in [index_builder.py](index_builder.py).
-- Declare the field with `fact(mode, factory)` and name how ranges fold (`update`, `nested`, `counter`, `union`, `extend`, `sum`, `or`), or with `own(...)` when the first range owns it.
+- Use this recipe for a value that every family reads from every node, such as a node name or a dependency list.
+- A value of one attribute needs no index change: list the attribute in `stored_attrs` of the family and read it with `index.value`.
+- Otherwise add a field to `TraceIndex` and fill it in `IndexBuilder` in [index_builder.py](index_builder.py).
+- Declare the field with `fact(mode, factory)` and name how ranges fold (`update`, `nested`, `counter`, `union`, `extend`). `update` is for maps keyed by node ID: a repeated key sends the scan to one pass. Use `counter` for counts.
+- Declare a value that the builder sets itself, such as a header fact, with `held(...)`; the parallel read keeps it. Use `own(...)` only for values that `merge` handles by hand.
+- Read a stored attribute with `index.value`; the name must be in `stored_attrs` of a family, or the call raises `KeyError`.
   - A field without a declared mode fails `test_every_index_field_declares_how_spans_merge`.
+- A fact that one family alone needs belongs in that family as an accumulator, not in the index.
 - Never copy nodes into a family as a substitute.
 
 ### Verification Checklist
@@ -446,8 +454,8 @@ rules = [
 - Add a test beside the family, such as [test_storage_rules.py](../../tests/linter/test_storage_rules.py).
   - Build a minimal `Node`, run the family, and assert on the rule IDs that fire.
   - Cover one clean node and one defective node.
-- `test_rule_catalog.py` fails on a duplicate ID or name, a gap in the numbering, a placeholder mismatch, or a required rule that is not fatal.
-- `test_parallel_scan.py` confirms that a family merges correctly; a new accumulator without a `merge` entry fails here.
+- `test_rule_catalog.py` fails on a duplicate ID or name, a gap in the numbering, a placeholder name that no family declares, or a required rule that is not fatal.
+- `test_parallel_scan.py` confirms that shards merge to the one-pass result, and that every accumulator of every family has a type that `merge` can fold.
 - `tests/linter/conftest.py` fails any test whose rendered message lacks a value for a template field; a check must supply every placeholder its message uses.
 - Run `chakra_linter --list-rules` and confirm the new rule, severity, and state.
 - Run `chakra_linter --list-use-cases` and confirm each use case lists the rule.

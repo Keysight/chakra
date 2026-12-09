@@ -7,10 +7,10 @@ from pathlib import Path
 import pytest
 from chakra.schema.protobuf.et_def_pb2 import COMM_COLL_NODE, COMM_SEND_NODE, COMP_NODE, Node
 from chakra.src.linter import parallel
-from chakra.src.linter.catalog import shipped_rules
+from chakra.src.linter.catalog import build_families, shipped_rules
+from chakra.src.linter.dag_rules import DagRules
 from chakra.src.linter.index_builder import IndexBuilder, TraceIndex
 from chakra.src.linter.linter import lint_trace
-from chakra.src.linter.rule_family import build_families
 from families import node, write_trace
 
 ATTR_NAMES = ["rf_id", "fw_parent", "seq_id", "scope", "tid", "fw_tid", "op_schema", "is_cpu_op", "stream"]
@@ -71,7 +71,7 @@ def state(builder: IndexBuilder) -> dict[str, object]:
     facts = {f.name: listed(getattr(index, f.name)) for f in fields(TraceIndex) if f.name != "elapsed"}
     for family in builder.families:
         for key, value in vars(family).items():
-            if key not in ("index", "skip", "bits_seen", "masks"):
+            if not key.startswith("_"):
                 facts[f"{type(family).__name__}.{key}"] = listed(vars(value) if hasattr(value, "counts") else value)
     return facts
 
@@ -87,12 +87,26 @@ def test_shards_merge_to_the_one_pass_index(tmp_path: Path, force_shards: None, 
     path = write_trace(tmp_path / "t.et", random_nodes(600))
     assert len(parallel.split_trace(path, jobs * parallel.RANGES_PER_JOB) or []) > 1
     one, many = read(path, 1), read(path, jobs)
+    assert many.parallel, "the multiprocess read fell back to one pass"
     assert state(many) == state(one)
 
 
 def test_repeated_ids_across_shards_fall_back_to_one_pass(tmp_path: Path, force_shards: None) -> None:
     path = write_trace(tmp_path / "t.et", random_nodes(600, repeat_ids=True))
     assert state(read(path, 3)) == state(read(path, 1))
+
+
+def test_a_broken_worker_fails_the_equivalence_test(
+    tmp_path: Path, force_shards: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shard tests must notice when the multiprocess read never completes."""
+
+    def broken(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("worker is broken")
+
+    monkeypatch.setattr(parallel, "scan_shards", broken)
+    path = write_trace(tmp_path / "t.et", random_nodes(600))
+    assert not read(path, 3).parallel
 
 
 def test_lint_result_does_not_depend_on_jobs(tmp_path: Path, force_shards: None) -> None:
@@ -118,27 +132,33 @@ def test_forward_dependency_flags(tmp_path: Path) -> None:
     ascending = [node(1), node(2), node(3)]
     ascending[2].ctrl_deps.extend([1, 2])
     ascending[1].data_deps.append(1)
-    index = read(write_trace(tmp_path / "a.et", ascending), 1).index
-    assert not (index.forward_ctrl or index.forward_data)
+    dag = next(f for f in read(write_trace(tmp_path / "a.et", ascending), 1).families if isinstance(f, DagRules))
+    assert not (dag.forward_ctrl or dag.forward_data)
     ascending[0].ctrl_deps.append(3)
-    index = read(write_trace(tmp_path / "b.et", ascending), 1).index
-    assert index.forward_ctrl and not index.forward_data
+    dag = next(f for f in read(write_trace(tmp_path / "b.et", ascending), 1).families if isinstance(f, DagRules))
+    assert dag.forward_ctrl and not dag.forward_data
 
 
 def test_index_merge_folds_every_field() -> None:
     """A field of a type that `fold` cannot merge fails here, not in a scan."""
     early, late = TraceIndex(), TraceIndex()
-    late.node_type[7], late.duplicate_ids, late.forward_ctrl, late.pytorch_nodes = 1, [7], True, 2
-    late.int_attrs["rf_id"] = {7: 3}
+    late.node_type[7], late.duplicate_ids = 1, [7]
+    late.values["rf_id"] = {7: 3}
     early.merge(late)
-    assert (early.node_type, early.duplicate_ids, early.forward_ctrl, early.pytorch_nodes) == ({7: 1}, [7], True, 2)
-    assert early.int_attrs == {"rf_id": {7: 3}}
+    assert (early.node_type, early.duplicate_ids) == ({7: 1}, [7])
+    assert early.values == {"rf_id": {7: 3}}
 
 
 def test_every_index_field_declares_how_spans_merge() -> None:
     from dataclasses import fields
 
-    from chakra.src.linter.index_builder import MERGE_MODES, OWN, TraceIndex
+    from chakra.src.linter.index_builder import HELD, MERGE_MODES, OWN, TraceIndex
 
     modes = {f.name: f.metadata.get("merge") for f in fields(TraceIndex)}
-    assert not [name for name, mode in modes.items() if mode not in {*MERGE_MODES, OWN}]
+    assert not [name for name, mode in modes.items() if mode not in {*MERGE_MODES, OWN, HELD}]
+
+
+def test_every_family_accumulator_merges() -> None:
+    """A family attribute of a type that `merge` cannot fold fails here, not in a scan."""
+    for early, late in zip(build_families(shipped_rules()), build_families(shipped_rules()), strict=True):
+        early.merge(late)
