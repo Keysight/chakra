@@ -19,9 +19,15 @@ from pathlib import Path
 from typing import Any
 
 import _capture_child
+import networkx
 import pytest
 from chakra.src.capture.storage._patterns import name_worker_id, parse
+from chakra.src.capture.storage.storage_pass import StoragePass
 from chakra.src.capture.storage.trace_merge import MAIN_PROCESS_WORKER_ID
+from chakra.src.converter.pytorch_converter import PyTorchConverter
+from chakra.src.host_trace.names import PROCESS_ANNOTATION, THREAD_ANNOTATION
+
+from tests.test_pipeline_outputs import decode_et
 
 _TIMEOUT_SECONDS = 120
 _NUM_ITEMS = 8
@@ -681,3 +687,74 @@ def test_spawn_workers_record_nothing_and_warn(tmp_path):
     assert seen["merge_warnings"] == []
     nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
     _assert_no_worker_data(nodes, 0)
+
+
+# The converter removes the process root and the worker_proc nodes (they have no data dependency). It keeps the
+# ctrl_deps of their children, so those ctrl_deps name a node that is not in the file. That is how the converter works.
+_REMOVED_ROOT_PREFIXES = (PROCESS_ANNOTATION, "[chakra_capture|worker_proc")
+
+
+def _converted_worker_id(node: dict) -> int:
+    """Return the worker_id attribute of a node of a converted file. The converter types it int64 or uint64."""
+    (attr,) = (a for a in node["attr"] if a["name"] == "worker_id")
+    return int(attr.get("int64_val", attr.get("uint64_val")))
+
+
+def _dependency_graph(nodes: list[dict]) -> tuple[networkx.DiGraph, list[tuple[int, str, int]]]:
+    """Return the graph of a converted file and its dangling dependencies.
+
+    The graph has one node for each file node and an edge dep -> node for each ctrl_deps and data_deps entry that
+    names a file node. A dangling dependency is (node id, field, dependency id) of an entry that names no file node.
+    """
+    ids = {int(node["id"]) for node in nodes}
+    graph = networkx.DiGraph()
+    graph.add_nodes_from(ids)
+    dangling = []
+    for node in nodes:
+        for field in ("ctrl_deps", "data_deps"):
+            for dep in map(int, node.get(field, [])):
+                if dep in ids:
+                    graph.add_edge(dep, int(node["id"]), field=field)
+                else:
+                    dangling.append((int(node["id"]), field, dep))
+    return graph, dangling
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("scenario", ["normal", "two_worker_loaders"])
+def test_converted_merged_trace_is_one_acyclic_graph_with_cross_process_edges(scenario, tmp_path):
+    """Convert the merged trace of a real capture with the storage pass. Check the dependency graph of the .et file.
+
+    The graph has an edge for each ctrl_deps and data_deps entry. The test checks that:
+    - no data_deps entry names a missing node, and a ctrl_deps entry names a missing node only when the node that
+      has the entry is a thread root and the missing node is a removed root (a process root or a worker_proc node);
+    - the graph of ctrl_deps and data_deps has no cycle;
+    - the graph of the data_deps edges only (all nodes kept) is one weakly connected component, because a simulator
+      follows only data_deps;
+    - the main process has a data_deps entry that names a node of each worker (the batch edge), and each worker has
+      one that names a node of the main process: the worker ids seen in each direction are {0, 1}. A node is of a
+      worker when its worker_id attribute is not the main process id.
+    """
+    _run_scenario(scenario, tmp_path)
+    merged = tmp_path / "host_rank0_merged.json"
+    et = tmp_path / "merged.et"
+    PyTorchConverter().convert(str(merged), str(et), False, passes=[StoragePass()])
+    nodes = decode_et(et)["nodes"]
+    graph, dangling = _dependency_graph(nodes)
+
+    names = {int(n["id"]): n["name"] for n in nodes}
+    removed = {n["id"] for n in _load(merged)["nodes"] if n["name"].startswith(_REMOVED_ROOT_PREFIXES)}
+    bad = [d for d in dangling if d[1] == "data_deps" or names[d[0]] != THREAD_ANNOTATION or d[2] not in removed]
+    assert bad == []
+    assert networkx.is_directed_acyclic_graph(graph)
+    data_graph = networkx.DiGraph([(u, v) for u, v, f in graph.edges(data="field") if f == "data_deps"])
+    data_graph.add_nodes_from(graph)
+    components = sorted(networkx.weakly_connected_components(data_graph), key=len, reverse=True)
+    assert len(components) == 1, [(len(c), sorted(names[i] for i in c)[:3]) for c in components]
+
+    process = {int(n["id"]): _converted_worker_id(n) for n in nodes}
+    data_edges = [(u, v) for u, v in data_graph.edges]
+    main_on_worker = {process[u] for u, v in data_edges if process[u] != _MAIN_PROCESS and process[v] == _MAIN_PROCESS}
+    worker_on_main = {process[v] for u, v in data_edges if process[u] == _MAIN_PROCESS and process[v] != _MAIN_PROCESS}
+    assert main_on_worker == {0, 1}
+    assert worker_on_main == {0, 1}
