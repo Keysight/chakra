@@ -5,7 +5,9 @@ import io
 import pytest
 import torch
 from chakra.src.capture.storage import torch_save_patch
+from chakra.src.capture.storage._patterns import parse
 from chakra.src.capture.storage._state import suppress_capture
+from chakra.src.capture.storage.checkpoint_total import fold_checkpoint_totals
 from chakra.src.capture.storage.torch_save_patch import (
     install_torch_save_patch,
     uninstall_torch_save_patch,
@@ -129,3 +131,43 @@ def test_a_hooked_save_and_load_work_with_no_profiler_active(tmp_path):
     target = tmp_path / "ckpt.pt"
     torch.save({"x": torch.arange(5)}, target.as_posix())
     assert torch.load(target.as_posix(), weights_only=False)["x"].tolist() == [0, 1, 2, 3, 4]
+
+
+@pytest.mark.usefixtures("patched")
+def test_a_failed_save_raises_its_error_and_still_sends_the_total_bytes_marker(
+    monkeypatch, capture_record_function, tmp_path
+):
+    captured = capture_record_function(monkeypatch)
+    target = tmp_path / "missing_dir" / "ckpt.pt"
+    with pytest.raises((OSError, RuntimeError)) as failure:
+        torch.save({"x": torch.arange(3)}, target.as_posix())
+    assert "missing_dir" in str(failure.value)
+    checkpoints = [parse(n)[1] for n in captured.names() if n.startswith("checkpoint|")]
+    (region,) = [f for f in checkpoints if "op_id" in f]
+    (marker,) = [f for f in checkpoints if "total_bytes" in f]
+    assert marker["checkpoint_id"] == region["checkpoint_id"]
+    assert marker["total_bytes"] == "-1"
+
+
+@pytest.mark.usefixtures("patched")
+def test_a_failed_save_raises_the_error_of_the_original_save(monkeypatch, tmp_path):
+    error = RuntimeError("the save failed")
+
+    def _failing_save(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(torch_save_patch, "_ORIG_SAVE", _failing_save)
+    with pytest.raises(RuntimeError) as failure:
+        torch.save({"x": torch.arange(3)}, (tmp_path / "ckpt.pt").as_posix())
+    assert failure.value is error
+
+
+@pytest.mark.usefixtures("patched")
+def test_the_region_and_marker_of_a_failed_save_fold_in_the_merge(monkeypatch, capture_record_function, tmp_path):
+    captured = capture_record_function(monkeypatch)
+    with pytest.raises((OSError, RuntimeError)):
+        torch.save({"x": torch.arange(3)}, (tmp_path / "missing_dir" / "ckpt.pt").as_posix())
+    nodes = [dict(node) for node in captured._nodes]
+    assert fold_checkpoint_totals(nodes) == 1
+    (region,) = [n for n in nodes if n["name"].startswith("checkpoint|")]
+    assert parse(region["name"])[1]["total_bytes"] == "-1"

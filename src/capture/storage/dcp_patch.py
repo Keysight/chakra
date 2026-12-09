@@ -124,11 +124,15 @@ def _patched_dcp_save(*args, **kwargs):
     directory = _target_dir(kwargs)
     uri = f"file://{directory}" if directory is not None else "file:///<unknown>"
     cid = f"dcp_save:{next(_CHECKPOINT_COUNTER)}"
-    with checkpoint_region(uri=uri, func="dcp.save", checkpoint_id=cid):
-        result = _ORIG_DCP_SAVE(*args, **kwargs)
-    # Post-write metadata marker (zero-duration), like the torch.save hook's.
-    emit_checkpoint(uri=uri, func="dcp.save", checkpoint_id=cid, total_bytes=_bytes_written(directory, _this_rank()))
-    return result
+    try:
+        with checkpoint_region(uri=uri, func="dcp.save", checkpoint_id=cid):
+            return _ORIG_DCP_SAVE(*args, **kwargs)
+    finally:
+        # Post-write metadata marker (zero-duration), like the torch.save hook's. A failed save
+        # sends it too: the merge needs one marker for each region.
+        emit_checkpoint(
+            uri=uri, func="dcp.save", checkpoint_id=cid, total_bytes=_bytes_written(directory, _this_rank())
+        )
 
 
 def install_dcp_patch() -> bool:

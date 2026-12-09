@@ -55,20 +55,22 @@ def _patched_save(obj, f, *args, **kwargs):
     # descendants in the dep graph. checkpoint_id stamps all three so the
     # a converter can
     # GROUP BY checkpoint_id even when the same path is overwritten.
-    with (
-        checkpoint_region(uri=uri, func="torch.save", checkpoint_id=cid),
-        storage_op_region(
-            storage_level="fs", fs_op="write", func="torch.save", pathname=uri, sync=True, checkpoint_id=cid
-        ),
-    ):
-        result = _ORIG_SAVE(obj, f, *args, **kwargs)
-    # Post-write metadata marker (zero-duration; nothing nested under it).
     try:
-        size = os.path.getsize(path)
-    except OSError:
-        size = -1
-    emit_checkpoint(uri=uri, func="torch.save", total_bytes=size, checkpoint_id=cid)
-    return result
+        with (
+            checkpoint_region(uri=uri, func="torch.save", checkpoint_id=cid),
+            storage_op_region(
+                storage_level="fs", fs_op="write", func="torch.save", pathname=uri, sync=True, checkpoint_id=cid
+            ),
+        ):
+            return _ORIG_SAVE(obj, f, *args, **kwargs)
+    finally:
+        # Post-write metadata marker (zero-duration; nothing nested under it). A failed save
+        # sends it too: the merge needs one marker for each region.
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = -1
+        emit_checkpoint(uri=uri, func="torch.save", total_bytes=size, checkpoint_id=cid)
 
 
 def _patched_load(f, *args, **kwargs):
