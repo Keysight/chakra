@@ -28,6 +28,14 @@ Two coupled monkey-patches are installed by ``install_dataloader_tracker``:
    returns, which bypasses Python's ``atexit`` handlers — so we can't
    use ``atexit`` for finalization.
 
+Limit: a worker that forks while the main profiler is active records no storage data, and warns.
+Its host trace would write into the main trace file. The fix is to call ``iter(loader)`` before the
+profiler starts and to use ``persistent_workers=True``. The workers must be created before the trace
+observer is registered. A worker that forks after the observer is registered, but before the profiler
+records (for example in the wait step of a profiler schedule), is not detected and can damage the main
+trace file. A ``spawn`` or ``forkserver`` worker also
+records no storage data, and warns: the worker-loop patch is not active in its process.
+
 Limit: a multi-process loader with ``in_order=False`` returns batches in the order they arrive.
 Its ``consume`` marker has no ``seq``, and the merge sets no data-return edge on it.
 
@@ -58,13 +66,15 @@ from torch.profiler.profiler import (
 )
 from torch.utils.data import DataLoader
 
-from . import marks
+from . import _emit, marks
 from ._emit import emit_batch
 from ._state import (
     batch_position,
     get_rank,
     set_batch_id,
+    set_worker_capture_off,
     set_worker_id,
+    worker_capture_off,
 )
 from .recipe import recipe_b64
 
@@ -148,7 +158,8 @@ def _wrapped_iter(self: DataLoader):
                 # live observer. Recipe is one-shot per loader; iter is per epoch --
                 # the per-epoch _epoch_seq==0 (a fresh iterator per epoch) is what
                 # makes iter fire once each epoch.
-                if not getattr(self._loader, "_chakra_capture_recipe_emitted", False):
+                # A warm-up epoch before the profiler does not use up the recipe: it waits for a profiler.
+                if not getattr(self._loader, "_chakra_capture_recipe_emitted", False) and _emit._profiler_active():
                     # recipe_b64 returns base64 (not raw JSON): the name is serialized
                     # unescaped into the host/chrome trace JSON, and JSON's '"' would
                     # corrupt them.
@@ -222,7 +233,7 @@ def _patched_worker_loop(*args, **kwargs):
     Order:
       1. ``prof.stop_trace`` — finalizes kineto and disables the ET observer.
       2. ``prof.export_chrome_trace`` — kineto-side dump to
-         ``device_rank<R>_w<W>.json``. C-level; doesn't import
+         ``device_rank<R>_l<L>_i<I>_w<W>.json``. C-level; doesn't import
          inductor.
       3. ``_disable_execution_trace_observer`` — flips C state.
       4. ``_remove_execution_trace_observer`` — closes the host JSON
@@ -243,8 +254,34 @@ def _patched_worker_loop(*args, **kwargs):
 
     Before the loop runs, the index queue argument (the third positional argument
     ``index_queue``, or the keyword) is replaced by an ``_IndexQueueSpy``.
+
+    Two workers record nothing. Both warn once and turn the worker capture off, so that
+    ``_WorkerInitFn`` starts no profile:
+
+    - A worker in a ``spawn`` or ``forkserver`` child. The module is new there and has no
+      original loop. It runs the torch loop, which is the original in that child.
+    - A worker that forked while the main profiler was active. It inherited the main trace
+      observer. It disables that observer (never removes it), or it writes into the main host file.
     """
-    if len(args) > 2:
+    if _ORIG_WORKER_LOOP is None:
+        set_worker_capture_off(True)
+        warnings.warn(
+            "The storage capture supports only the fork start method: this worker records no storage data.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return _torch_worker_mod._worker_loop(*args, **kwargs)
+    if _emit._profiler_active():
+        with suppress(Exception):
+            _disable_execution_trace_observer()
+        set_worker_capture_off(True)
+        warnings.warn(
+            "This DataLoader worker forked while the profiler was active: it records no storage data. "
+            "Call iter(loader) before the profiler starts, and use persistent_workers=True.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    elif len(args) > 2:
         args = (*args[:2], _IndexQueueSpy(args[2]), *args[3:])
     elif "index_queue" in kwargs:
         kwargs = {**kwargs, "index_queue": _IndexQueueSpy(kwargs["index_queue"])}
@@ -324,11 +361,16 @@ class _WorkerInitFn:
     Picklable callable run once per DataLoader worker process.
 
     Each worker enters its own ``torch.profiler.profile()`` context with
-    its own ``ExecutionTraceObserver`` writing to ``host_rank<R>_w<W>.json``.
+    its own ``ExecutionTraceObserver`` writing to ``host_rank<R>_l<L>_i<I>_w<W>.json``.
+    ``L`` is the loader number and ``I`` the iterator number of the ``iter()`` call that forked
+    the worker (see ``_wrapped_iter``), so two loaders never share a file name.
     The profiler records CPU activity only; the wrapped ``_worker_loop``
-    exports its kineto chrome trace to ``device_rank<R>_w<W>.json`` when
+    exports its kineto chrome trace to ``device_rank<R>_l<L>_i<I>_w<W>.json`` when
     the worker exits, and the merge takes the worker nodes' ``ts`` and
     duration from it.
+
+    A worker that records no storage data (see ``_patched_worker_loop``) writes no file:
+    ``__call__`` returns at once.
 
     For this to register cleanly, the workload must pre-spawn workers
     (call ``iter(loader)``) BEFORE registering main's ETObserver:
@@ -344,7 +386,7 @@ class _WorkerInitFn:
 
     Defined at module top level so it pickles (closures over locals do not).
     Workers still need the ``fork`` start method: with ``spawn`` or ``forkserver``
-    the worker-loop patch is not active in the child.
+    the worker-loop patch is not active in the child, and the worker records no storage data.
     """
 
     __slots__ = ("_output_dir", "_rank")
@@ -359,11 +401,15 @@ class _WorkerInitFn:
 
     def __call__(self, worker_id: int) -> None:
         global _WORKER_PROFILE, _WORKER_DEVICE_PATH
+        if worker_capture_off():
+            return
         out = Path(self._output_dir)
         out.mkdir(parents=True, exist_ok=True)
         rank = self._rank
-        host_path = out / f"host_rank{rank}_w{worker_id}.json"
-        device_path = out / f"device_rank{rank}_w{worker_id}.json"
+        # The worker inherited the loader number and the iterator number from the iter() call that forked it.
+        name = f"rank{rank}_l{batch_position.loader}_i{batch_position.iterator}_w{worker_id}.json"
+        host_path = out / f"host_{name}"
+        device_path = out / f"device_{name}"
 
         # Make worker_id available to _emit so the worker's
         # chakra_global_metadata region carries it.
@@ -392,8 +438,8 @@ def make_worker_init_fn(output_dir: str | None):
 
     The returned callable, when invoked at worker start, enters a
     per-worker ``profile()`` context writing the host JSON to
-    ``<output_dir>/host_rank<R>_w<W>.json`` and, at worker exit, the
-    CPU-only kineto chrome trace to ``<output_dir>/device_rank<R>_w<W>.json``.
+    ``<output_dir>/host_rank<R>_l<L>_i<I>_w<W>.json`` and, at worker exit, the
+    CPU-only kineto chrome trace to ``<output_dir>/device_rank<R>_l<L>_i<I>_w<W>.json``.
 
     REQUIREMENT: the workload MUST pre-spawn workers via
     ``iter(loader)`` BEFORE registering main's ETObserver, otherwise

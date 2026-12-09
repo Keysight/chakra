@@ -26,6 +26,7 @@ import threading
 from contextlib import contextmanager
 from typing import Iterator
 
+import torch
 from torch.profiler import record_function
 
 from . import marks
@@ -51,6 +52,18 @@ from .fs_op_result import RESULT_FS_OP
 _local = threading.local()
 
 
+def _profiler_active() -> bool:
+    """
+    Return True while a profiler records, in any thread.
+
+    A one-time mark sent at any other time is lost. The flag of ``torch.autograd`` is per thread:
+    it is true only in the thread that entered the profiler. The trace observer records every
+    thread, so the flag of the whole process is also tested. A torch version without that
+    flag uses the per-thread flag alone.
+    """
+    return getattr(torch.autograd.profiler, "_is_profiler_enabled", False) or torch.autograd._profiler_enabled()
+
+
 def reset_global_metadata_flag() -> None:
     """
     Clear the per-thread "metadata already emitted" guard.
@@ -67,7 +80,8 @@ def _ensure_global_metadata_emitted() -> None:
 
     Lazily emit the ``chakra_global_metadata`` region exactly once per
     enable cycle, on the first storage event that fires inside an active
-    profiler.
+    profiler. While no profiler is active (a warm-up epoch, for example),
+    do nothing and leave the flag unset: the next event tries again.
 
     Per-trace identity (``backend_type``, ``target``, ``rank``, ``world_size``)
     is emitted here once and can be lifted by a converter
@@ -76,6 +90,8 @@ def _ensure_global_metadata_emitted() -> None:
     the same rank/world_size, so emitting them N times would be redundant.
     """
     if getattr(_local, "global_emitted", False):
+        return
+    if not _profiler_active():
         return
     bh = get_backend_hint()
     tg = get_target()

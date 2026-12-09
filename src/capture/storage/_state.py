@@ -149,6 +149,20 @@ def get_target() -> str | None:
     return _target
 
 
+# True in a DataLoader worker that records no storage data. The worker loop sets it. Process-wide, not
+# thread-local: a worker process has one capture state.
+_worker_capture_off = False
+
+
+def set_worker_capture_off(v: bool) -> None:
+    global _worker_capture_off
+    _worker_capture_off = v
+
+
+def worker_capture_off() -> bool:
+    return _worker_capture_off
+
+
 class BatchPosition:
     """
     The process-local numbers of the batch that this process fetches now.

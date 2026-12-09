@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import multiprocessing
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -33,15 +34,20 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _run_scenario(scenario: str, out: Path) -> dict[str, Any]:
-    """Run one scenario in a child interpreter. Return what the child printed on its last line."""
+def _run_child(scenario: str, out: Path) -> subprocess.CompletedProcess[str]:
+    """Run one scenario in a child interpreter. Return the finished child."""
     command = [sys.executable, str(_capture_child.CHILD_PATH), scenario, str(out)]
     try:
         (done,) = _capture_child.run_children([command], timeout=_TIMEOUT_SECONDS)
     except _capture_child.ChildHang as hang:
         pytest.fail(f"scenario {scenario!r} hung\n{hang}")
     assert done.returncode == 0, f"scenario {scenario!r} exited with {done.returncode}\nstderr:\n{done.stderr}"
-    return _capture_child.last_json_line(done.stdout)
+    return done
+
+
+def _run_scenario(scenario: str, out: Path) -> dict[str, Any]:
+    """Run one scenario in a child interpreter. Return what the child printed on its last line."""
+    return _capture_child.last_json_line(_run_child(scenario, out).stdout)
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -153,10 +159,15 @@ def _assert_prefetch_edges(nodes: list[dict], loader: int = 0) -> None:
         assert produce["inter_thread_dep"] == expected["id"], (iterator, seq)
 
 
-def _assert_worker_files_parse(out: Path) -> None:
+def _worker_file(kind: str, worker: int, loader: int = 0, iterator: int = 0) -> str:
+    """Return the name of the host or device file of a worker of rank 0."""
+    return f"{kind}_rank0_l{loader}_i{iterator}_w{worker}.json"
+
+
+def _assert_worker_files_parse(out: Path, loader: int = 0) -> None:
     for kind in ("host", "device"):
         for worker in (0, 1):
-            _load(out / f"{kind}_rank0_w{worker}.json")
+            _load(out / _worker_file(kind, worker, loader))
 
 
 @pytest.mark.integration
@@ -171,12 +182,12 @@ def test_normal_run_merges_both_workers(tmp_path):
     assert seen["batches"] == _NUM_BATCHES
     assert seen["files"] == [
         "device_rank0.json",
-        "device_rank0_w0.json",
-        "device_rank0_w1.json",
+        _worker_file("device", 0),
+        _worker_file("device", 1),
         "host_rank0.json",
+        "host_rank0_l0_i0_w0.json",
+        "host_rank0_l0_i0_w1.json",
         "host_rank0_merged.json",
-        "host_rank0_w0.json",
-        "host_rank0_w1.json",
     ]
     _assert_worker_files_parse(tmp_path)
 
@@ -268,10 +279,10 @@ def test_persistent_workers_keep_one_set_of_files_over_two_epochs(tmp_path):
     assert seen["batches"] == 2 * _NUM_BATCHES
     assert sorted(seen["items"]) == sorted(list(range(_NUM_ITEMS)) * 2)
     assert [name for name in seen["files"] if "_w" in name] == [
-        "device_rank0_w0.json",
-        "device_rank0_w1.json",
-        "host_rank0_w0.json",
-        "host_rank0_w1.json",
+        _worker_file("device", 0),
+        _worker_file("device", 1),
+        _worker_file("host", 0),
+        _worker_file("host", 1),
     ]
     _assert_worker_files_parse(tmp_path)
 
@@ -290,6 +301,30 @@ def test_persistent_workers_keep_one_set_of_files_over_two_epochs(tmp_path):
         _assert_data_edge(nodes, consume, produces[key])
         assert _worker_id(produces[key]) == key[1] % 2
     _assert_prefetch_edges(nodes)
+
+
+@pytest.mark.integration
+def test_a_warmup_epoch_before_the_profiler_does_not_use_up_the_one_time_marks(tmp_path):
+    seen = _run_scenario("warmup_epoch", tmp_path)
+
+    assert seen["error"] is None
+    assert seen["not_restored"] == []
+    assert seen["merge_error"] is None
+    assert seen["merged"] == ["host_rank0_merged.json"]
+    assert seen["batches"] == _NUM_BATCHES
+
+    merged = _load(tmp_path / "host_rank0_merged.json")
+    nodes = merged["nodes"]
+    assert len(_marks(nodes, "recipe")) == 1
+    assert [(int(m["epoch"]), int(m["iterator"])) for m in _marks(nodes, "iter")] == [(1, 1)]
+    # Main sends its own metadata node (no worker_id), next to the node of each worker.
+    metadata = [
+        fields
+        for node in nodes
+        if (parsed := parse(node["name"])) and parsed[0] == "chakra_global_metadata"
+        for fields in [parsed[1]]
+    ]
+    assert any("worker_id" not in fields for fields in metadata), metadata
 
 
 @pytest.mark.integration
@@ -342,18 +377,18 @@ def test_worker_that_dies_raises_in_main_and_does_not_hang(tmp_path):
     # Index 5 is in batch 2, and worker 0 fetches it, so worker 0 dies. Its host file has no
     # closing brackets and does not parse, and it wrote no device file. Worker 1 and main finish
     # their files.
-    assert "device_rank0_w0.json" not in seen["files"]
+    assert _worker_file("device", 0) not in seen["files"]
     with pytest.raises(json.JSONDecodeError):
-        _load(tmp_path / "host_rank0_w0.json")
-    _load(tmp_path / "host_rank0_w1.json")
-    _load(tmp_path / "device_rank0_w1.json")
+        _load(tmp_path / _worker_file("host", 0))
+    _load(tmp_path / _worker_file("host", 1))
+    _load(tmp_path / _worker_file("device", 1))
     _load(tmp_path / "host_rank0.json")
 
     # The merge skips the file of worker 0 and says so. The rest of the rank is merged.
     assert seen["merge_error"] is None
     assert seen["merged"] == ["host_rank0_merged.json"]
     (warning,) = seen["merge_warnings"]
-    assert "host_rank0_w0.json" in warning
+    assert _worker_file("host", 0) in warning
     assert "worker trace is skipped" in warning
     nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
     assert _process_ids(nodes) == {_MAIN_PROCESS, 1}
@@ -538,3 +573,111 @@ def test_two_loaders_in_one_process_keep_their_own_edges(tmp_path):
     train_ids = {node["id"] for node in (*train_consumes.values(), *train_produces.values())}
     assert set(edges) == train_ids
     assert not set(edges.values()) & eval_ids
+
+
+_PROFILER_WARNING = "forked while the profiler was active"
+
+
+def _assert_no_worker_data(nodes: list[dict], iterator: int) -> None:
+    """The iterator has consume marks without an edge, and no produce marks."""
+    consumes = [fields for fields in _marks(nodes, "consume") if int(fields["iterator"]) == iterator]
+    assert len(consumes) == _NUM_BATCHES
+    assert not [fields for fields in _marks(nodes, "produce") if int(fields["iterator"]) == iterator]
+    for node, fields in _marks_with_nodes(nodes, "consume"):
+        if int(fields["iterator"]) == iterator:
+            assert "inter_thread_dep" not in node
+
+
+@pytest.mark.integration
+def test_workers_that_fork_in_the_second_epoch_record_nothing_and_warn(tmp_path):
+    done = _run_child("nonpersistent_two_epochs", tmp_path)
+    seen = _capture_child.last_json_line(done.stdout)
+
+    assert seen["error"] is None
+    assert seen["not_restored"] == []
+    assert seen["batches"] == 2 * _NUM_BATCHES
+    assert sorted(seen["items"]) == sorted(list(range(_NUM_ITEMS)) * 2)
+    assert done.stderr.count(_PROFILER_WARNING) == _capture_child.NUM_WORKERS  # one for each worker
+    # The workers of the second epoch forked with the profiler active: they wrote no file, and
+    # they did not write into the main trace. The workers of the first epoch wrote their files.
+    assert [name for name in seen["files"] if "_w" in name] == [
+        _worker_file("device", 0),
+        _worker_file("device", 1),
+        _worker_file("host", 0),
+        _worker_file("host", 1),
+    ]
+    _load(tmp_path / "host_rank0.json")
+    _assert_worker_files_parse(tmp_path)
+
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    produces = _by_key(nodes, "produce")
+    # Iterator 0 has its data edge on every consume. Iterator 1 has consume marks without an edge.
+    consumes = _by_key(nodes, "consume")
+    assert sorted(consumes) == [(iterator, seq) for iterator in range(2) for seq in range(_NUM_BATCHES)]
+    for key, consume in consumes.items():
+        if key[0] == 0:
+            _assert_data_edge(nodes, consume, produces[key])
+    _assert_no_worker_data(nodes, 1)
+
+
+@pytest.mark.integration
+def test_workers_of_the_first_iter_in_the_profiler_record_nothing_and_warn(tmp_path):
+    done = _run_child("first_iter_inside_profiler", tmp_path)
+    seen = _capture_child.last_json_line(done.stdout)
+
+    assert seen["error"] is None
+    assert seen["not_restored"] == []
+    assert sorted(seen["items"]) == list(range(_NUM_ITEMS))
+    assert done.stderr.count(_PROFILER_WARNING) == _capture_child.NUM_WORKERS  # one for each worker
+    assert [name for name in seen["files"] if "_w" in name] == []
+    _load(tmp_path / "host_rank0.json")
+
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    assert _process_ids(nodes) == {_MAIN_PROCESS}
+    _assert_no_worker_data(nodes, 0)
+
+
+@pytest.mark.integration
+def test_two_loaders_with_workers_keep_their_own_worker_files(tmp_path):
+    seen = _run_scenario("two_worker_loaders", tmp_path)
+
+    assert seen["error"] is None
+    assert seen["not_restored"] == []
+    assert sorted(seen["items"]) == sorted(seen["second_items"]) == list(range(_NUM_ITEMS))
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    host_files = sorted(name for name in seen["files"] if name.startswith("host_rank0_l"))
+    assert host_files == [_worker_file("host", worker, loader) for loader in range(2) for worker in range(2)]
+    for loader in range(2):
+        _assert_worker_files_parse(tmp_path, loader)
+
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    keys = [(0, seq) for seq in range(_NUM_BATCHES)]
+    for loader in range(2):
+        produces = _by_key(nodes, "produce", loader)
+        consumes = _by_key(nodes, "consume", loader)
+        assert sorted(produces) == sorted(consumes) == keys, loader
+        for key, consume in consumes.items():
+            _assert_data_edge(nodes, consume, produces[key])
+            assert _worker_id(produces[key]) == key[1] % 2
+        _assert_prefetch_edges(nodes, loader)
+
+
+@pytest.mark.integration
+def test_spawn_workers_record_nothing_and_warn(tmp_path):
+    done = _run_child("spawn_workers", tmp_path)
+    seen = _capture_child.last_json_line(done.stdout)
+
+    assert seen["error"] is None
+    assert seen["not_restored"] == []
+    assert sorted(seen["items"]) == list(range(_NUM_ITEMS))
+    assert done.stderr.count("supports only the fork start method") == _capture_child.NUM_WORKERS  # one for each worker
+    assert [name for name in seen["files"] if "_w" in name] == []
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    _assert_no_worker_data(nodes, 0)

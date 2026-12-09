@@ -132,8 +132,13 @@ def enable_storage_capture(
 
     Limits: PyTorch 2.4 or later. Older versions lack ``torch.distributed.checkpoint.save``, the
     ``execution_trace_observer`` argument of the profiler, or the time base in the trace.
-    DataLoader workers must use the ``fork`` start method. With ``spawn`` or
-    ``forkserver`` the worker fails, because the worker-loop patch is not active in the child.
+    DataLoader workers must use the ``fork`` start method. A ``spawn`` or ``forkserver`` worker
+    records no storage data and warns. A worker that forks while the profiler is active also
+    records no storage data and warns. Training still runs. To avoid this, call ``iter(loader)``
+    before the profiler starts, and use ``persistent_workers=True``. Create the workers before the
+    trace observer is registered. A worker that forks after the observer is registered, but before the
+    profiler records (for example in the wait step of a profiler schedule), is not detected and can
+    damage the main trace file.
     """
     # Reset the metadata-emission guard so a new enable cycle re-emits.
     reset_global_metadata_flag()

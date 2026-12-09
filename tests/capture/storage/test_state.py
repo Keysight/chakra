@@ -17,6 +17,9 @@ from chakra.src.capture.storage._state import (
     suppress_capture,
 )
 
+# Read at import, before the autouse fixture patches it.
+_REAL_PROFILER_ACTIVE = _emit._profiler_active
+
 
 def test_batch_id_default_is_none():
     assert get_batch_id() is None
@@ -165,3 +168,59 @@ def test_an_emit_after_a_suppressed_one_still_sends_the_metadata_region(monkeypa
     finally:
         set_worker_id(None)
     assert captured.names()[0] == "chakra_global_metadata|worker_id=1"
+
+
+@pytest.mark.usefixtures("fresh_metadata_flag")
+def test_no_metadata_region_is_sent_while_no_profiler_is_active_and_the_flag_stays_unset(
+    monkeypatch, capture_record_function
+):
+    captured = capture_record_function(monkeypatch)
+    monkeypatch.setattr(_emit, "_profiler_active", lambda: False)
+    set_worker_id(2)
+    try:
+        _emit._ensure_global_metadata_emitted()
+        assert captured.names() == []
+        assert _emit._local.global_emitted is False
+    finally:
+        set_worker_id(None)
+
+
+@pytest.mark.usefixtures("fresh_metadata_flag")
+def test_the_metadata_region_is_sent_by_the_first_emit_after_a_profiler_starts(monkeypatch, capture_record_function):
+    captured = capture_record_function(monkeypatch)
+    active = [False]
+    monkeypatch.setattr(_emit, "_profiler_active", lambda: active[0])
+    set_worker_id(2)
+    try:
+        _emit.emit_batch(dl_kind="iter")  # warm-up: no profiler
+        active[0] = True
+        _emit.emit_batch(dl_kind="iter")
+        _emit.emit_batch(dl_kind="iter")
+    finally:
+        set_worker_id(None)
+    metadata = [name for name in captured.names() if name.startswith("chakra_global_metadata|")]
+    assert metadata == ["chakra_global_metadata|worker_id=2"]
+    assert _emit._local.global_emitted is True
+
+
+def test_the_profiler_is_active_only_inside_a_profile_block(monkeypatch):
+    from torch.profiler import ProfilerActivity, profile
+
+    monkeypatch.setattr(_emit, "_profiler_active", _REAL_PROFILER_ACTIVE)
+    assert _emit._profiler_active() is False
+    with profile(activities=[ProfilerActivity.CPU]):
+        assert _emit._profiler_active() is True
+    assert _emit._profiler_active() is False
+
+
+def test_the_profiler_is_active_in_a_thread_that_did_not_enter_the_profile(monkeypatch):
+    from torch.profiler import ProfilerActivity, profile
+
+    monkeypatch.setattr(_emit, "_profiler_active", _REAL_PROFILER_ACTIVE)
+    seen = []
+    with profile(activities=[ProfilerActivity.CPU]):
+        thread = threading.Thread(target=lambda: seen.append(_emit._profiler_active()))
+        thread.start()
+        thread.join()
+    assert seen == [True]
+    assert _emit._profiler_active() is False

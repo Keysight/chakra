@@ -5,11 +5,16 @@ that the captured Kineto trace JSON contains overlay-emitted user_annotation
 events with the expected name patterns."""
 
 import json
+import threading
 
 import torch
+from chakra.src.capture.storage import _emit
 from chakra.src.capture.storage.dataset_wrapper import wrap_dataset
 from chakra.src.capture.storage.enable import disable_storage_capture, enable_storage_capture
 from torch.utils.data import DataLoader, Dataset
+
+# Read at import, before the autouse fixture patches it.
+_REAL_PROFILER_ACTIVE = _emit._profiler_active
 
 
 class _ToyDataset(Dataset):
@@ -130,3 +135,31 @@ def test_inner_storage_ops_are_nested_under_dataset_region(tmp_path):  # noqa: C
         assert found, (
             f"inner op {op['name']!r} (id={op['id']}) has no ancestor dataset region; ctrl_deps chain: {parents_of(op)}"
         )
+
+
+def test_the_one_time_marks_are_sent_when_the_loop_runs_in_a_thread_that_did_not_enter_the_profiler(
+    monkeypatch, tmp_path
+):
+    """The profiler flag is per thread; the trace observer records every thread."""
+    monkeypatch.setattr(_emit, "_profiler_active", _REAL_PROFILER_ACTIVE)
+    host_path = tmp_path / "host_0.json"
+    enable_storage_capture(backend_hint="local_tmpfs")
+    try:
+        loader = DataLoader(wrap_dataset(_ToyDataset(tmp_path)), batch_size=4, num_workers=0)
+        et_obs = torch.profiler.ExecutionTraceObserver()
+        et_obs.register_callback(host_path.as_posix())
+
+        def _train():
+            for _ in loader:
+                pass
+
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU], execution_trace_observer=et_obs):
+            thread = threading.Thread(target=_train)
+            thread.start()
+            thread.join()
+    finally:
+        disable_storage_capture()
+
+    names = [n["name"] for n in json.loads(host_path.read_text())["nodes"]]
+    assert len([n for n in names if n.startswith("batch|") and "dl_kind=recipe" in n]) == 1
+    assert len([n for n in names if n.startswith("chakra_global_metadata|")]) == 1
