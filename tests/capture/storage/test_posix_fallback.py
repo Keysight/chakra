@@ -10,7 +10,8 @@ from typing import Any
 import pytest
 from chakra.src.capture.storage import marks, posix_fallback
 from chakra.src.capture.storage._patterns import parse
-from chakra.src.capture.storage._state import set_dataset_idx, suppress_capture
+from chakra.src.capture.storage._state import checkpoint_scope, set_dataset_idx, suppress_capture
+from chakra.src.capture.storage.enable import disable_storage_capture, enable_storage_capture
 from chakra.src.capture.storage.posix_fallback import (
     _mode_flags,
     install_posix_fallback,
@@ -843,3 +844,42 @@ def test_first_emit_with_only_the_posix_hook_imported_does_not_import_enable(tmp
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
+
+
+def _write_file(path) -> None:
+    with open(path, "wb") as handle:
+        handle.write(b"ckpt")
+
+
+def test_a_file_written_in_a_checkpoint_is_captured_when_no_root_is_set(monkeypatch, tmp_path, capture_record_function):
+    tmp_path = tmp_path.resolve()  # the capture names the real path
+    captured = capture_record_function(monkeypatch)
+    enable_storage_capture()
+    try:
+        with checkpoint_scope():
+            _write_file(tmp_path / "in.bin")
+        _write_file(tmp_path / "out.bin")
+    finally:
+        disable_storage_capture()
+    pathnames = [parse(n)[1]["pathname"] for n in captured.names() if n.startswith("storage_op|")]
+    assert pathnames, captured
+    assert all(p == f"file://{tmp_path}/in.bin" for p in pathnames), pathnames
+    assert {parse(n)[1]["fs_op"] for n in captured.names() if n.startswith("storage_op|")} >= {"open", "write"}
+
+
+def test_a_file_outside_the_dataset_root_is_captured_in_a_checkpoint_and_not_outside_it(
+    monkeypatch, tmp_path, capture_record_function
+):
+    tmp_path = tmp_path.resolve()  # the capture names the real path
+    root = tmp_path / "dataset"
+    root.mkdir()
+    captured = capture_record_function(monkeypatch)
+    enable_storage_capture(dataset_root=str(root))
+    try:
+        with checkpoint_scope():
+            _write_file(tmp_path / "in.bin")
+        _write_file(tmp_path / "out.bin")
+    finally:
+        disable_storage_capture()
+    pathnames = {parse(n)[1]["pathname"] for n in captured.names() if n.startswith("storage_op|")}
+    assert pathnames == {f"file://{tmp_path}/in.bin"}
