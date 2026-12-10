@@ -43,7 +43,7 @@ message InferenceRequestInfo {
   string conversation_id = 1;
   uint64 turn_index = 2;
   uint64 input_token_count = 3;
-  // The request's input chunks, whether or not any cache operation touched them.
+  // Every chunk of the request's input.
   // A partial chunk with no recorded chunk_hash is left out.
   repeated KVChunk input_chunks = 4;
 }
@@ -57,6 +57,6 @@ message InferenceDecodeStartInfo {
 
 // Actual computation remains COMP_NODEs within the span this opens
 message InferencePrefillComputeInfo {
-  optional uint64 computed_token_count = 1;
-  optional uint64 cached_token_count = 2;
+  uint64 computed_token_count = 1;
+  uint64 cached_token_count = 2;
 }
