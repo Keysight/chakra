@@ -119,6 +119,7 @@ def lint_traces(
     color: bool,
     show_cli: bool,
     jobs: int = 1,
+    gate: str = "",
 ) -> list[tuple[Path, TraceResult]]:
     """Lint each trace in order; print its rows as soon as it is graded."""
     # A full scan takes minutes; show progress on a terminal only
@@ -143,7 +144,7 @@ def lint_traces(
             show_progress("")
         results.append((trace, result))
         if show_cli:
-            print(*stylish_block(trace, result, color), sep="\n", flush=True)
+            print(*stylish_block(trace, result, color, gate), sep="\n", flush=True)
     return results
 
 
@@ -166,6 +167,37 @@ def require_scan_arguments(parser: argparse.ArgumentParser, args: argparse.Names
         parser.error("the following arguments are required: paths")
     if not args.use_case:
         parser.error("the following arguments are required: --use-case")
+
+
+def unusable_run(args: argparse.Namespace) -> str:
+    """Name what stops a scan before it starts: a missing input or output folder."""
+    for path in args.paths:
+        if not path.exists():
+            return f"input path does not exist: {path}"
+    for output in (args.cli_output, args.report_output):
+        if output and str(output) != "-" and not output.resolve().parent.is_dir():
+            return f"output folder does not exist: {output.parent}"
+    return ""
+
+
+def write_outputs(
+    args: argparse.Namespace, results: list[tuple[Path, TraceResult]], rules: dict[str, Rule], show_cli: bool
+) -> bool:
+    """Write the CLI file and the report; return False when a write fails."""
+    try:
+        if args.cli_output:
+            args.cli_output.write_text(CLI_FORMATS[args.cli_format](results, rules) + "\n")
+        if args.report_output:
+            report = REPORT_FORMATS[args.report_format](results, rules)
+            if show_cli:
+                args.report_output.write_text(report + "\n")
+            else:
+                print(report)
+    except OSError as exc:
+        # Exit 1 means NOT SUITABLE, so a failed write cannot share it
+        print(f"error: cannot write output: {exc}", file=sys.stderr)
+        return False
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -192,17 +224,18 @@ def main(argv: list[str] | None = None) -> int:
     # The report on stdout replaces the CLI output
     show_cli = str(args.report_output) != "-"
     color = args.cli_color == "always" or (args.cli_color == "auto" and sys.stdout.isatty())
+    problem = unusable_run(args)
+    if problem:
+        print(f"error: {problem}", file=sys.stderr)
+        return 2
     traces = collect_traces(args.paths, args.recursive)
+    if not traces:
+        print("error: no .et traces found; check the paths or add --recursive", file=sys.stderr)
+        return 2
     jobs = args.jobs if args.jobs > 0 else default_jobs()
-    results = lint_traces(traces, rules, use_cases, color, show_cli, jobs)
-    if args.cli_output:
-        args.cli_output.write_text(CLI_FORMATS[args.cli_format](results, rules) + "\n")
-    if args.report_output:
-        report = REPORT_FORMATS[args.report_format](results, rules)
-        if show_cli:
-            args.report_output.write_text(report + "\n")
-        else:
-            print(report)
+    results = lint_traces(traces, rules, use_cases, color, show_cli, jobs, gate)
+    if not write_outputs(args, results, rules, show_cli):
+        return 2
     if show_cli:
         print(stylish_summary(results, color))
     # The gate: only a NOT SUITABLE verdict for the chosen use case fails

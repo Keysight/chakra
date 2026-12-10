@@ -68,3 +68,41 @@ def test_an_unknown_use_case_returns_2(tmp_path, capsys) -> None:
 @pytest.mark.parametrize("flag", ["--list-rules", "--list-use-cases"])
 def test_the_listings_need_no_use_case(flag) -> None:
     assert cli.main([flag]) == 0
+
+
+def gate_args(trace: Path) -> list[str]:
+    """Arguments that gate one path on the replay use case."""
+    return [str(trace), "--use-case", "replay", "--cli-color", "never"]
+
+
+def test_a_folder_without_traces_returns_2(tmp_path, capsys) -> None:
+    assert cli.main(gate_args(tmp_path)) == 2
+    assert "no .et traces" in capsys.readouterr().err
+
+
+def test_traces_only_in_subfolders_return_2_until_recursive(tmp_path) -> None:
+    (tmp_path / "sub").mkdir()
+    write_trace(tmp_path / "sub" / "t.et", [node(1)])
+    assert cli.main(gate_args(tmp_path)) == 2
+    assert cli.main([*gate_args(tmp_path), "--recursive"]) != 2
+
+
+def test_a_missing_input_path_returns_2(tmp_path, capsys) -> None:
+    assert cli.main(gate_args(tmp_path / "typo")) == 2
+    assert "does not exist" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--report-output", "--cli-output"])
+def test_an_unwritable_output_returns_2_before_the_scan(tmp_path, flag, capsys) -> None:
+    trace = write_trace(tmp_path / "t.et", [node(1)])
+    assert cli.main([*gate_args(trace), flag, str(tmp_path / "none" / "out.md")]) == 2
+    assert "output folder" in capsys.readouterr().err
+
+
+def test_cli_rows_mark_the_use_cases_that_do_not_gate(tmp_path, capsys) -> None:
+    trace = write_trace(tmp_path / "t.et", [node(1)])
+    cli.main([*gate_args(trace)])
+    rows = {line.split()[0]: line for line in capsys.readouterr().out.splitlines() if line.strip().startswith("SUI")}
+    assert "(not gating)" not in rows["SUI001"]
+    assert "(not gating)" in rows["SUI002"]
+    assert "(not gating)" in rows["SUI003"]

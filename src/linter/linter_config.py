@@ -192,5 +192,5 @@ def shipped_use_cases() -> dict[str, UseCase]:
     from .catalog import shipped_rules
 
     paths = sorted(USE_CASES_DIR.glob("*.toml"))
-    by_id = {path: read_config(path).get("id", "") for path in paths}
+    by_id = {path: str(read_config(path).get("id", "")) for path in paths}
     return load_use_cases(sorted(paths, key=by_id.__getitem__), shipped_rules())

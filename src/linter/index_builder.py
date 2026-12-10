@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
 from chakra.schema.protobuf.et_def_pb2 import GlobalMetadata, Node
-from chakra.src.third_party.utils.protolib import _DecodeVarint32, openFileRd
+from chakra.src.third_party.utils.protolib import openFileRd
 
 from .origin import TraceOrigin, infer_origin
 from .rule_config import Rule
@@ -33,15 +33,39 @@ PROGRESS_STEP = 50_000
 SCAN_BLOCK = 1 << 22
 
 
+def read_prefix(handle: BinaryIO) -> int | None:
+    """
+    Read one varint length prefix; None at a clean end of file.
+
+    Raises EOFError when the file ends inside the prefix.
+    """
+    size = shift = 0
+    while True:
+        byte = handle.read(1)
+        if not byte:
+            if shift:
+                raise EOFError("trace ends inside a length prefix")
+            return None
+        size |= (byte[0] & 0x7F) << shift
+        if not byte[0] & 0x80:
+            return size
+        shift += 7
+        if shift >= 64:
+            raise ValueError("length prefix too long")
+
+
 def read_message(handle: BinaryIO, message: Any) -> bool:
     """
     Read one length-prefixed message; False at the end marker or end of file.
 
-    Raises EOFError when the file ends inside a message, so a cut trace is
-    reported as undecodable instead of read as a shorter node.
+    Raises EOFError when the file ends inside a prefix or a message, and
+    ValueError when bytes follow a zero prefix, so a cut or damaged trace is
+    reported as undecodable instead of read as a shorter trace.
     """
-    size, _ = _DecodeVarint32(handle)
-    if size <= 0:
+    size = read_prefix(handle)
+    if not size:
+        if size == 0 and handle.read(1):
+            raise ValueError("trace holds bytes after a zero length prefix")
         return False
     buf = handle.read(size)
     if len(buf) < size:
@@ -140,7 +164,8 @@ class TraceIndex:
     @property
     def origin(self) -> TraceOrigin:
         """Tell how the trace was produced, from its header and attribute names."""
-        return infer_origin(self.attr_bits, bool(self.header))
+        # The schema version is information only: generators write it too
+        return infer_origin(self.attr_bits, any(name != "version" for name in self.header))
 
     def value(self, name: str, node_id: int, default: object = None) -> Any:
         """Return the stored value of an attribute on a node, or `default`."""
@@ -302,7 +327,16 @@ class IndexBuilder:
         """Decode the first message, the metadata header, into the index."""
         index = self.index
         metadata = GlobalMetadata()
-        read_message(handle, metadata)
+        # A generated trace writes an empty header as a zero length prefix
+        size = read_prefix(handle)
+        if size:
+            buf = handle.read(size)
+            if len(buf) < size:
+                raise EOFError("trace ends inside the metadata header")
+            metadata.ParseFromString(buf)
+            # A first message with no metadata field is a node: the header is missing
+            if not metadata.ListFields():
+                raise ValueError("trace has no metadata header; the first message is not one")
         index.header = {a.name: _value(a) for a in metadata.attr}
         # The version is a field of the message, not an attribute
         if metadata.version:

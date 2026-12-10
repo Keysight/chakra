@@ -253,7 +253,8 @@ class MetadataRules(RuleFamily):
     )
     def empty_trace(self, index: TraceIndex) -> list[Hit]:
         """Report a readable trace that holds no nodes."""
-        return [Hit(self.MET010, [], {"count": 0})] if not index.error and not index.total else []
+        operators = index.total - index.type_counts[NodeType.METADATA_NODE]
+        return [Hit(self.MET010, [], {"count": 0})] if not index.error and operators <= 0 else []
 
     @rule(
         MET011,

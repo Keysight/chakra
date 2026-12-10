@@ -96,6 +96,8 @@ def split_trace(path: Path, ranges: int) -> list[Shard] | None:
                 node_start = pos
                 size, pos = read_prefix(data, pos)
                 if size == 0:
+                    if pos < total:
+                        return None  # bytes after a zero prefix: the one-pass reader reports it
                     stop = node_start  # the reader stops at a zero prefix
                     break
                 if pos + size > total:
