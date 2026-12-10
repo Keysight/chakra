@@ -97,11 +97,13 @@ def has_schema_ancestor(
     Tell whether a CPU ancestor of the node carries an op_schema.
 
     Follows the first CPU parent upward; `under` memoizes the answers.
+    A parent cycle ends the walk with no ancestor found; DAG rules report it.
     """
     path = [node_id]
+    visited = {node_id}
     while True:
         parent = next((p for p in parents.get(path[-1], ()) if p in cpu_set), None)
-        if parent is None:
+        if parent is None or parent in visited:
             found = False
         elif parent in schema_ids:
             found = True
@@ -109,6 +111,7 @@ def has_schema_ancestor(
             found = under[parent]
         else:
             path.append(parent)
+            visited.add(parent)
             continue
         break
     under.update(dict.fromkeys(path, found))

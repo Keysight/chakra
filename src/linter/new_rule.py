@@ -7,7 +7,6 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 import argparse
 import ast
 import inspect
-import re
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -16,7 +15,7 @@ from pathlib import Path
 from chakra.schema.protobuf import et_def_pb2
 
 from .catalog import FAMILIES
-from .linter_config import LINTER_FILE
+from .linter_config import USE_CASES_DIR
 from .rule_config import RULE_NAME, SEVERITIES
 
 # Module of each name that a scaffolded rule uses: (module, relative level)
@@ -94,10 +93,10 @@ def scaffold(source: str, class_name: str, rule_id: str, name: str, node_type: s
 
 
 def list_for_review(config: str, rule_id: str, name: str, severity: str) -> str:
-    """Return the config text with the rule listed under review in every use case."""
+    """Return the use case file text with the rule listed under review."""
     lines = config.split("\n")
     prefix = rule_id[:-3]
-    for table in [i for i, line in enumerate(lines) if re.fullmatch(r"\[\w+\.review\]", line.strip())][::-1]:
+    for table in [i for i, line in enumerate(lines) if line.strip() == "[review]"][::-1]:
         end = next(i for i in range(table, len(lines)) if lines[i].strip() == "]")
         same = [i for i in range(table, end) if lines[i].strip().startswith(f'"{prefix}')]
         lines[(same[-1] if same else end - 1) + 1 : (same[-1] if same else end - 1) + 1] = [
@@ -135,13 +134,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         encoding="utf-8",
     )
-    LINTER_FILE.write_text(
-        list_for_review(LINTER_FILE.read_text(encoding="utf-8"), rule_id, args.name, args.severity), encoding="utf-8"
-    )
+    for use_case in sorted(USE_CASES_DIR.glob("*.toml")):
+        text = list_for_review(use_case.read_text(encoding="utf-8"), rule_id, args.name, args.severity)
+        use_case.write_text(text, encoding="utf-8")
     # Sort and wrap the new imports; the stub is correct without this step
     subprocess.run([sys.executable, "-m", "ruff", "check", "--select", "I", "--fix", "-q", str(path)], check=False)
     subprocess.run([sys.executable, "-m", "ruff", "format", "-q", str(path)], check=False)
-    print(f"{rule_id} added to {path} and listed under review in {LINTER_FILE.name}.")
+    print(f"{rule_id} added to {path} and listed under review in {USE_CASES_DIR.name}.")
     print("Fill in `when`, the examples and the text. Move the ID to `suitable` where it makes a use case unusable.")
     return 0
 

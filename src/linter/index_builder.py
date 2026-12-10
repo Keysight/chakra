@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
 from chakra.schema.protobuf.et_def_pb2 import GlobalMetadata, Node
-from chakra.src.third_party.utils.protolib import decodeMessage, openFileRd
+from chakra.src.third_party.utils.protolib import _DecodeVarint32, openFileRd
 
 from .origin import TraceOrigin, infer_origin
 from .rule_config import Rule
@@ -31,6 +31,23 @@ PROGRESS_STEP = 50_000
 
 # Bytes read per block while counting nodes
 SCAN_BLOCK = 1 << 22
+
+
+def read_message(handle: BinaryIO, message: Any) -> bool:
+    """
+    Read one length-prefixed message; False at the end marker or end of file.
+
+    Raises EOFError when the file ends inside a message, so a cut trace is
+    reported as undecodable instead of read as a shorter node.
+    """
+    size, _ = _DecodeVarint32(handle)
+    if size <= 0:
+        return False
+    buf = handle.read(size)
+    if len(buf) < size:
+        raise EOFError("trace ends inside a node message")
+    message.ParseFromString(buf)
+    return True
 
 
 def merge_nested(mine: dict, theirs: dict) -> dict:
@@ -285,7 +302,7 @@ class IndexBuilder:
         """Decode the first message, the metadata header, into the index."""
         index = self.index
         metadata = GlobalMetadata()
-        decodeMessage(handle, metadata)
+        read_message(handle, metadata)
         index.header = {a.name: _value(a) for a in metadata.attr}
         # The version is a field of the message, not an attribute
         if metadata.version:
@@ -365,7 +382,7 @@ class IndexBuilder:
         # A fresh Node per read; a reused upb Node grows its arena unbounded
         while True:
             node = Node()
-            if not decodeMessage(handle, node):
+            if not read_message(handle, node):
                 break
             self.add(node)
             seen += 1

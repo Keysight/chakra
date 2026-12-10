@@ -128,6 +128,8 @@ def decode_nodes(chunk: bytes) -> Iterator[Node]:
             if not byte & 0x80:
                 break
             shift += 7
+        if pos + size > end:
+            raise EOFError("trace ends inside a node message")
         node = Node()
         node.ParseFromString(view[pos : pos + size])
         pos += size

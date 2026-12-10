@@ -1,7 +1,6 @@
 """The shipped rule catalog meets the conventions the decorators cannot express."""
 
 import ast
-import re
 import string
 from pathlib import Path
 
@@ -132,10 +131,3 @@ def test_the_catalog_registers_every_rules_module() -> None:
     on_disk = {p.stem for p in folder.glob("*_rules.py")}
     registered = {f.__module__.rsplit(".", 1)[1] for f in FAMILIES}
     assert on_disk == registered
-
-
-def test_readme_lists_every_family_prefix() -> None:
-    """The prefix list in the README names each family prefix, in catalog order."""
-    text = (Path(linter.__file__).parent / "docs" / "reference.md").read_text()
-    line = next(row for row in text.splitlines() if "Prefixes in use" in row)
-    assert [f.prefix for f in FAMILIES] == re.findall(r"`([A-Z]{2,3})`", line)

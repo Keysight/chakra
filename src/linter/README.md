@@ -34,11 +34,22 @@
 ## Quick start: Just lint my trace
 
 ```bash
-chakra_linter traces/ --report-output report.md
+chakra_linter traces/ --use-case replay --report-output report.md
 ```
 
 - The command grades every `.et` file under `traces/` and writes a Markdown report.
-- The exit code is `0` when clean, `1` on any `error` finding, and `2` on bad usage, so CI can gate on it.
+- `--use-case` names the use case that gates the run: `replay`, `simulator`, `analysis`, or the path of a use case `.toml` file.
+- The report still lists every shipped use case. Only the chosen one sets the exit code.
+
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | The chosen use case grades every trace `READY` or `REVIEW`. |
+| `1` | At least one trace is `NOT SUITABLE` for the chosen use case. |
+| `2` | The run cannot gate: no `--use-case`, an unknown use case, or an unreadable use case file. |
+
+- `REVIEW` does not gate. A person decides.
+- An `error` finding that the chosen use case does not list never changes the exit code.
+- `--list-rules` and `--list-use-cases` need no `--use-case`.
 
 ## How it works: From trace to use case verdict
 
@@ -90,20 +101,20 @@ chakra_linter traces/ --report-output report.md
 - `grade()` in [grading.py](grading.py) sorts the findings of the trace. It does not name a verdict.
   - Findings: every hit that is not a pass. The report shows them.
   - Notes: hits of severity `info` or `pass`. They inform and never lower a verdict.
-  - Gaps: hits that can lower a verdict. A rule is a gap by default, or when a use case re-grades it in `[<use_case>.severity]`.
+  - Gaps: hits that can lower a verdict. A rule is a gap by default, or when a use case re-grades it in `[severity]`.
 
 ### Use cases
 
 - A **use case** is a consumer of the trace: replay, simulator or analysis. Each use case needs different data, so it cares about different defects.
-- [linter.toml](linter.toml) joins rules and use cases. Each use case lists the rules it reads:
+- [use_cases/](use_cases) holds one `.toml` file per use case. The file name is the use case key. Each file lists the rules the use case reads:
   - `suitable`: the use case cannot work without the rule. An `error` gives `NOT SUITABLE`, a `warning` gives `REVIEW`.
   - `review`: the rule matters, but a person can accept the risk. An `error` or `warning` gives `REVIEW`.
   - Unlisted: the use case ignores the rule.
-- `[<use_case>.severity]` grades a rule at another severity for that use case only.
+- `[severity]` grades a rule at another severity for that use case only.
 
 ### Verdicts: Replay, Simulator, Analysis
 
-- `TraceResult.status()` in [grading.py](grading.py) sets the impact of every gap per use case, from the lists in `linter.toml`.
+- `TraceResult.status()` in [grading.py](grading.py) sets the impact of every gap per use case, from the lists in the use case files.
 - The worst impact wins: `READY`, then `REVIEW`, then `NOT SUITABLE`.
 - A fatal finding stops the scan and makes every use case `NOT SUITABLE`.
 - One defect can give different verdicts. Example: replay reads communication node attributes (`COM002` to `COM008`) as `review` items, because it takes communication data from host-side operators. Another use case can list the same rules under `suitable`, so the same defect gives it a stricter verdict.
@@ -130,7 +141,7 @@ chakra_linter traces/ --report-output report.md
 - **Accumulator**: a counter that a family sets in `__init__` and updates in `add` during the single pass.
 - **Fact**: one value per node in a `TraceIndex` field, such as `name` or `duration`.
 - **Attribute**: a name and value pair on a node in the `.et` file. The index always records which attributes a node carries. It keeps an attribute value only when a family lists it in `stored_attrs`.
-- **Use case**: a consumer of the trace, declared in [linter.toml](linter.toml), that lists the rules it reads.
+- **Use case**: a consumer of the trace, declared in [use_cases/](use_cases), that lists the rules it reads.
 
 ### Where a rule reads its data
 
@@ -149,7 +160,7 @@ chakra_linter traces/ --report-output report.md
 ### 1. Add a rule that tests one node
 
 - Use this when one node alone shows the defect. Example: a compute node with no name.
-- Edit the family module. The generator also edits [linter.toml](linter.toml).
+- Edit the family module. The generator also lists the rule under `review` in every file of [use_cases/](use_cases).
 
 1. Generate the stub. The command picks the next free ID, writes the stub into the family module and lists the rule under `review` in every use case:
 
@@ -183,7 +194,7 @@ chakra_linter traces/ --report-output report.md
 ### 2. Add a rule that counts across nodes
 
 - Use this when the defect needs several nodes, a lookup, or state kept during the pass.
-- Edit the family module, [linter.toml](linter.toml) and a test file.
+- Edit the family module, the files of [use_cases/](use_cases) and a test file.
 
 1. Name the ID once in the family class: `DAG006 = "DAG006"`.
 2. In `add(node, index)`, call `self.flag(self.DAG006, node)` for each defective node. The base class counts it, keeps sample IDs and merges shards.
@@ -229,31 +240,30 @@ chakra_linter traces/ --report-output report.md
 ### 5. Add a use case
 
 - Use this when a new consumer reads the trace and needs its own verdict. Example: a triage use case that screens traces before replay.
-- Edit [linter.toml](linter.toml) only. No code changes.
+- Add one file to [use_cases/](use_cases), or keep it private and pass its path to `--use-case`. No code changes.
 
-1. Add a table with a short key, an ID, a name and a description:
+1. Create `triage.toml` with an ID, a name and a description:
 
    ```toml
-   [triage]
    id = "SUI004"
    name = "Triage"
    description = "Screens a trace before replay."
    ```
 
-2. List the rules that must stay clean: `[triage.suitable]` with `rules = ["DAG005", ...]`.
-3. List the rules that need a person to look: `[triage.review]` with `rules = ["DAG004", ...]`.
-4. Optional: add `[triage.severity]` to grade a rule at another severity for this use case only.
-5. Confirm with `chakra_linter --list-use-cases`. The report then shows one verdict row for the use case.
+2. List the rules that must stay clean: `[suitable]` with `rules = ["DAG005", ...]`.
+3. List the rules that need a person to look: `[review]` with `rules = ["DAG004", ...]`.
+4. Optional: add `[severity]` to grade a rule at another severity for this use case only.
+5. Confirm with `chakra_linter --list-use-cases`, then gate on it with `--use-case triage` or `--use-case path/to/triage.toml`.
 
 - The ID is `SUI` plus three digits. The ID and the name must be unique.
-- The key cannot be `rules`. That table holds the global rule settings.
+- The key is the file name without `.toml`. A file may also hold `[rules.<selector>]` settings for runs of that use case.
 - A rule that the use case does not list is ignored by it.
-- `--config FILE` loads a private set of use cases and replaces the shipped ones for that run.
+- A file given by path joins the shipped use cases for that run and replaces a shipped one of the same key.
 - Tests: [test_linter_config.py](../../tests/linter/test_linter_config.py).
 
 ### 6. Change how a use case reads a rule
 
-- Edit [linter.toml](linter.toml) only.
+- Edit the use case file in [use_cases/](use_cases) only.
 - Each use case lists a rule in at most one of these places:
 
 | Entry | Effect of an `error` | Effect of a `warning` |
@@ -263,14 +273,14 @@ chakra_linter traces/ --report-output report.md
 | Unlisted | ignored | ignored |
 
 - Move an ID between the `suitable` and `review` lists, or delete it from both.
-- Grade a rule at another severity for one use case: add `RULE_ID = "info"` to `[<use_case>.severity]`. The global severity stays the same in the report and the exit code. The rule must also be in a `suitable` or `review` list.
+- Grade a rule at another severity for one use case: add `RULE_ID = "info"` to `[severity]`. The global severity stays the same in the report. The rule must also be in a `suitable` or `review` list.
 - An `error` or `warning` rule that no use case lists fails the tests, so a forgotten entry never passes unnoticed.
 - Confirm with `chakra_linter --list-use-cases`.
 
 ### 7. Change a rule
 
 - Wording, severity or default state for every use case: edit the rule's declaration in the family module.
-- The same change for one run or one deployment, without a code change: add a `[rules.<selector>]` table to [linter.toml](linter.toml) or pass `--set <selector>.<field>=<value>`.
+- The same change for one run or one deployment, without a code change: add a `[rules.<selector>]` table to the use case file or pass `--set <selector>.<field>=<value>`.
 - Never reuse or renumber an ID. A new meaning takes a new ID.
 - Confirm with `chakra_linter --list-rules`.
 

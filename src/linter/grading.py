@@ -175,3 +175,8 @@ def grade(
         if rules[hit.rule].is_gap() or (hit.severity != PASSED and hit.rule in regraded):
             graded.gaps.append(finding)
     return graded
+
+
+def gate_exit_code(results: Sequence[TraceResult], use_case: str) -> int:
+    """Return 1 when any trace is NOT SUITABLE for the use case, else 0."""
+    return int(any(r.status(use_case)[0] == NOT_SUITABLE for r in results))

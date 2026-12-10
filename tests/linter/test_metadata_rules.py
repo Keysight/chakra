@@ -2,11 +2,12 @@
 
 from itertools import product
 
+import pytest
 from chakra.schema.protobuf.et_def_pb2 import COMP_NODE, NodeType
 from chakra.src.host_trace.errors import HostTraceError
 from chakra.src.linter.index_builder import IndexBuilder
 from chakra.src.linter.metadata_rules import MetadataRules
-from families import node, run
+from families import node, run, write_trace
 
 TIMES = (None, 5, 10, "late")  # start_ts or finish_ts: absent, early, late, text
 # The header tests leave out the integrity rules MET009 to MET013
@@ -128,3 +129,12 @@ def test_unreadable_file_reports_met009_not_met010(tmp_path) -> None:
     hits = MetadataRules(HEADER).finish(index)
     assert [h.rule for h in hits] == ["MET009"]
     assert isinstance(hits[0].values["error"], Exception)
+
+
+@pytest.mark.parametrize("cut", [4, 20])
+def test_a_trace_cut_inside_a_node_reports_met009(tmp_path, cut) -> None:
+    whole = write_trace(tmp_path / "whole.et", [node(1), node(2), node(3)])
+    short = tmp_path / "short.et"
+    short.write_bytes(whole.read_bytes()[:-cut])
+    index = IndexBuilder(short, families=[MetadataRules(HEADER)]).build()
+    assert [h.rule for h in MetadataRules(HEADER).finish(index)] == ["MET009"]

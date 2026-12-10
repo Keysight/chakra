@@ -45,7 +45,7 @@ Repository = "https://github.com/mlcommons/chakra.git"
 # setuptools<69 drops .pyi files that are not listed
 "chakra.schema.protobuf" = ["et_def.proto", "storage.proto", "et_def_pb2.pyi", "storage_pb2.pyi"]
 # Use case definitions the linter loads at run time
-"chakra.src.linter" = ["linter.toml"]
+"chakra.src.linter" = ["use_cases/*.toml"]
 
 [project.scripts]
 chakra_converter = "chakra.src.converter.converter:main"

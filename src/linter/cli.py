@@ -10,13 +10,13 @@ import sys
 from pathlib import Path
 
 from .catalog import shipped_rules
-from .grading import TraceResult
+from .grading import TraceResult, gate_exit_code
 from .inventory import rule_inventory, use_case_inventory
 from .linter import lint_trace
-from .linter_config import LINTER_FILE, UseCase, load_rule_settings, load_use_cases, shipped_use_cases
+from .linter_config import UseCase, load_rule_settings, load_use_case, resolve_use_case, shipped_use_cases
 from .parallel import default_jobs
-from .reports import CLI_FORMATS, REPORT_FORMATS, stylish_block, stylish_summary, trace_findings
-from .rule_config import ERROR, Rule, RuleConfigError, apply_overrides
+from .reports import CLI_FORMATS, REPORT_FORMATS, stylish_block, stylish_summary
+from .rule_config import Rule, RuleConfigError, apply_overrides
 
 # Verbosity choices of --log-level, quietest last
 LOG_LEVELS = ("debug", "info", "warning", "error", "critical")
@@ -71,11 +71,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="format of the --cli-output file (default: %(default)s)",
     )
     parser.add_argument(
-        "--config",
-        type=Path,
-        metavar="FILE",
-        help=f"read use cases and rule settings from FILE (default: {LINTER_FILE.name}); "
-        "a copy of the shipped file is the place to start",
+        "--use-case",
+        metavar="NAME|FILE",
+        help="the use case that gates the exit code: a shipped name, such as replay, or the path of a "
+        "use case .toml file (required to scan); exit 1 when any trace is NOT SUITABLE for it",
     )
     parser.add_argument(
         "--set",
@@ -84,7 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="settings",
         metavar="ID.FIELD=VALUE",
         help="override a rule field for this run, for example STO007.severity=info; the ID may be a "
-        "name or prefix; fields: enabled, severity, message, exempt; repeatable; wins over the config file",
+        "name or prefix; fields: enabled, severity, message, exempt; repeatable; wins over the use case file",
     )
     parser.add_argument(
         "--log-level",
@@ -148,20 +147,37 @@ def lint_traces(
     return results
 
 
+def load_configuration(reference: str | None, settings: list[str]) -> tuple[dict[str, Rule], dict[str, UseCase], str]:
+    """Return the rules, the use cases and the key of the use case that gates."""
+    use_cases = shipped_use_cases()
+    if not reference:
+        return apply_overrides(shipped_rules(), settings), use_cases, ""
+    path = resolve_use_case(reference)
+    selected = load_use_case(path, shipped_rules())
+    rules = apply_overrides(shipped_rules(), [*load_rule_settings(path), *settings])
+    return rules, {**use_cases, selected.key: selected}, selected.key
+
+
+def require_scan_arguments(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Exit with 2 when a scan lacks its traces or its gating use case."""
+    if args.list_rules or args.list_use_cases:
+        return
+    if not args.paths:
+        parser.error("the following arguments are required: paths")
+    if not args.use_case:
+        parser.error("the following arguments are required: --use-case")
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Run the linter; return 0 clean, 1 on any error finding, 2 on bad usage."""
+    """Run the linter; return 0 suitable or review, 1 not suitable, 2 on bad usage."""
     parser = build_parser()
     args = parser.parse_args(argv)
     logging.basicConfig(level=args.log_level.upper(), format="%(levelname)s: %(message)s", force=True)
-    if not args.paths and not (args.list_rules or args.list_use_cases):
-        parser.error("the following arguments are required: paths")
+    require_scan_arguments(parser, args)
 
-    # Fail before any scan when the rule file or overrides are unusable
+    # Fail before any scan when the use case file or overrides are unusable
     try:
-        config = args.config or LINTER_FILE
-        settings = [*load_rule_settings(config), *args.settings]
-        rules = apply_overrides(shipped_rules(), settings)
-        use_cases = load_use_cases(config, shipped_rules()) if args.config else shipped_use_cases()
+        rules, use_cases, gate = load_configuration(args.use_case, args.settings)
     except RuleConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -189,5 +205,9 @@ def main(argv: list[str] | None = None) -> int:
             print(report)
     if show_cli:
         print(stylish_summary(results, color))
-    # Nonzero exit on any error, as linters do, so CI can gate on it
-    return 1 if any(f.severity == ERROR for _, r in results for f in trace_findings(r)) else 0
+    # The gate: only a NOT SUITABLE verdict for the chosen use case fails
+    return gate_exit_code([r for _, r in results], gate)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

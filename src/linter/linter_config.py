@@ -6,7 +6,7 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
@@ -23,17 +23,17 @@ from .rule_config import (
     lowers_impact,
 )
 
-# Configuration file shipped with the linter; --config names another
-LINTER_FILE = Path(__file__).with_name("linter.toml")
+# Folder of the shipped use cases, one TOML file each; --use-case names one
+USE_CASES_DIR = Path(__file__).with_name("use_cases")
 
 # Use case ID: SUI and three digits, such as SUI001
 USE_CASE_ID = re.compile(r"SUI[0-9]{3}")
 
-# Top-level table of global rule settings; not a use case
+# Table of rule settings for runs of the use case; read by load_rule_settings
 RULES_KEY = "rules"
 
-# Keys a use case table may hold
-USE_CASE_KEYS = frozenset({"id", "name", "description", "suitable", "review", "severity"})
+# Keys a use case file may hold
+USE_CASE_KEYS = frozenset({"id", "name", "description", "suitable", "review", "severity", RULES_KEY})
 
 # Severities a use case may assign; fatal is reserved for the scan itself
 USE_CASE_SEVERITIES = tuple(s for s in SEVERITIES if s != FATAL)
@@ -43,7 +43,7 @@ USE_CASE_SEVERITIES = tuple(s for s in SEVERITIES if s != FATAL)
 class UseCase:
     """One use case of a trace: its text and the rules it reads."""
 
-    key: str  # table name in the file, such as replay
+    key: str  # file name without .toml, such as replay
     id: str
     name: str
     description: str
@@ -134,18 +134,33 @@ def read_config(path: Path) -> dict[str, object]:
         raise RuleConfigError(f"config file {path} is malformed: {exc}") from exc
 
 
-def load_use_cases(path: Path, rules: Mapping[str, Rule]) -> dict[str, UseCase]:
-    """Read the use cases of the file, which keep the order of the file."""
-    data = read_config(path)
-    use_cases = {key: read_use_case(key, table, rules) for key, table in data.items() if key != RULES_KEY}
+def load_use_case(path: Path, rules: Mapping[str, Rule]) -> UseCase:
+    """Read one use case file; its key is the file name without .toml."""
+    return read_use_case(path.stem, read_config(path), rules)
+
+
+def load_use_cases(paths: Sequence[Path], rules: Mapping[str, Rule]) -> dict[str, UseCase]:
+    """Read the use case files in the order given; reject a repeated ID or name."""
+    use_cases = {path.stem: load_use_case(path, rules) for path in paths}
     if not use_cases:
-        raise RuleConfigError(f"config file {path} defines no use case")
+        raise RuleConfigError("no use case file given")
     for field_name in ("id", "name"):
         values = [getattr(c, field_name) for c in use_cases.values()]
         repeated = [v for v in dict.fromkeys(values) if values.count(v) > 1]
         if repeated:
-            raise RuleConfigError(f"config file {path}: {field_name} {repeated[0]!r} is used twice")
+            raise RuleConfigError(f"use cases: {field_name} {repeated[0]!r} is used twice")
     return use_cases
+
+
+def resolve_use_case(reference: str) -> Path:
+    """Return the file of a shipped use case name, or the file the path names."""
+    shipped = USE_CASES_DIR / f"{reference}.toml"
+    if shipped.is_file():
+        return shipped
+    if Path(reference).is_file():
+        return Path(reference)
+    names = ", ".join(sorted(p.stem for p in USE_CASES_DIR.glob("*.toml")))
+    raise RuleConfigError(f"unknown use case {reference!r}; shipped: {names}; or give the path of a .toml file")
 
 
 def setting_text(value: object) -> str:
@@ -176,4 +191,6 @@ def shipped_use_cases() -> dict[str, UseCase]:
     """Return the use cases of the shipped file, built once."""
     from .catalog import shipped_rules
 
-    return load_use_cases(LINTER_FILE, shipped_rules())
+    paths = sorted(USE_CASES_DIR.glob("*.toml"))
+    by_id = {path: read_config(path).get("id", "") for path in paths}
+    return load_use_cases(sorted(paths, key=by_id.__getitem__), shipped_rules())

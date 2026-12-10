@@ -4,7 +4,7 @@ from itertools import product
 
 import pytest
 from chakra.schema.protobuf.et_def_pb2 import COMM_COLL_NODE, COMP_NODE
-from chakra.src.linter.replay_rules import ReplayRules
+from chakra.src.linter.replay_rules import ReplayRules, has_schema_ancestor
 from families import node, run
 
 SCHEMA = "aten::add(Tensor a) -> Tensor"  # one argument
@@ -182,3 +182,9 @@ def test_io_counts_match_the_parsed_lengths(values, shapes, types, expected) -> 
     info = SimpleNamespace(values=values, shapes=shapes, types=types)
     assert io_counts(info) == expected
     assert io_counts(info) == expected  # a cached repeat gives the same answer
+
+
+@pytest.mark.parametrize("parents", [{1: (2,), 2: (1,)}, {1: (1,)}])
+def test_a_parent_cycle_ends_the_schema_walk(parents) -> None:
+    """A cyclic or self parent finds no schema ancestor and does not loop."""
+    assert not has_schema_ancestor(1, parents, {1, 2}, set(), {})

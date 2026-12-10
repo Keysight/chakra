@@ -84,7 +84,7 @@ def rule(rule_id: str, **declaration: Any) -> Callable[[Check], Check]:
 
     The arguments are those of `declare`: the rule's shipped defaults, which a
     user overrides with `--set` or the config file. Which use cases read the
-    rule is set in `linter.toml`.
+    rule is set in `use_cases/*.toml`.
     """
     spec = declare(rule_id, **declaration)
 

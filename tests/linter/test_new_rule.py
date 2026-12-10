@@ -62,23 +62,23 @@ def test_an_unknown_class_is_rejected() -> None:
 
 TOML = textwrap.dedent(
     """
-    [replay.review]
+    [review]
     rules = [
         "DAG001", # error: x
         "STO001", # error: y
-    ]
-
-    [simulator.review]
-    rules = [
         "MET001", # warning: z
     ]
     """
 )
 
 
-def test_the_rule_joins_every_review_list_beside_its_prefix() -> None:
+def test_the_rule_joins_the_review_list_beside_its_prefix() -> None:
     lines = new_rule.list_for_review(TOML, "DAG002", "dag-x", "warning").split("\n")
     new = '    "DAG002", # warning: dag-x'
-    assert lines.count(new) == 2
+    assert lines.count(new) == 1
     assert lines[lines.index('    "DAG001", # error: x') + 1] == new
-    assert lines[lines.index('    "MET001", # warning: z') + 1] == new
+
+
+def test_a_rule_with_a_new_prefix_joins_the_end_of_the_review_list() -> None:
+    lines = new_rule.list_for_review(TOML, "COM001", "com-x", "warning").split("\n")
+    assert lines[lines.index('    "MET001", # warning: z') + 1] == '    "COM001", # warning: com-x'
