@@ -4,9 +4,12 @@ Each script runs with fake programs (docker, act, uv, gh, uname, pgrep) first on
 arguments to a log, so a test can check what the script did, in what order, without Docker or network.
 """
 
+import importlib.util
+import json
 import os
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -67,7 +70,7 @@ def test_every_script_is_an_executable_bash_script() -> None:
 
 UV_STUB = """case "$*" in
     *"${STUB_FAIL_ON:-NEVER_MATCHES}"*) exit 1 ;;
-    *importlib.metadata*) echo 6.31.1 ;;
+    *protobuf_floor.py*) echo 6.31.1 ;;
 esac"""
 
 
@@ -76,7 +79,7 @@ def test_proto_smoke_imports_with_the_newest_and_then_the_lowest_protobuf(tmp_pa
     assert result.returncode == 0, result.stderr
     assert len(calls) == 3
     assert calls[0].startswith("uv run python -c import chakra.schema.protobuf.et_def_pb2")
-    assert "importlib.metadata" in calls[1]
+    assert calls[1] == "uv run python scripts/protobuf_floor.py"
     assert calls[2].startswith("uv run --with protobuf==6.31.1 python -c import chakra.schema.protobuf.et_def_pb2")
 
 
@@ -89,6 +92,29 @@ def test_proto_smoke_stops_at_the_first_failing_import(tmp_path: Path) -> None:
     result, calls = _run("proto_smoke.sh", [], tmp_path, {"uv": UV_STUB}, {"STUB_FAIL_ON": "import chakra"})
     assert result.returncode != 0
     assert len(calls) == 1
+
+
+def _protobuf_floor() -> Callable[[list[str]], str]:
+    spec = importlib.util.spec_from_file_location("protobuf_floor", SCRIPTS / "protobuf_floor.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.protobuf_floor
+
+
+def test_protobuf_floor_reads_the_lower_bound_in_any_order() -> None:
+    floor = _protobuf_floor()
+    assert floor(["graphviz", "protobuf<8,>=6.31.1"]) == "6.31.1"
+    assert floor(["protobuf>=6.31.1,<8", "pydot"]) == "6.31.1"
+
+
+@pytest.mark.parametrize(
+    "requirements",
+    [["protobuf<8,>=6.31"], ["protobuf<8"], ["protobuf>=6.31.1.post1"], ["protobuf-stubs>=1.0.0"], []],
+)
+def test_protobuf_floor_rejects_a_missing_or_short_lower_bound(requirements: list[str]) -> None:
+    with pytest.raises(ValueError):
+        _protobuf_floor()(requirements)
 
 
 def _git_repo(tmp_path: Path) -> Path:
@@ -525,3 +551,141 @@ def test_tag_version_needs_the_repository_and_the_commit(tmp_path: Path, env: di
     result, _ = _run("tag_version.sh", [], tmp_path, {"gh": GH_STUB}, {"REPO": "", "SHA": "", **env}, cwd=tmp_path)
     assert result.returncode == 2
     assert "usage" in result.stderr
+
+
+# install_timing.sh: a fake git, and a fake Python whose venv holds fake pip, python and tools. They write to the log.
+TIMING_GIT_STUB = """case "$*" in *"${STUB_FAIL_ON:-NEVER_MATCHES}"*) exit 1 ;; esac
+[ "$1" = -C ] && { cd "$2" || exit 1; shift 2; }
+case "$1" in
+    init) mkdir -p "$3" ;;
+    archive) tar -cf - -T /dev/null ;;
+    clone) mkdir -p "$(basename "$2" .git)/et_replay" ;;
+    --version) echo "git version 2.0" ;;
+esac"""
+
+TIMING_TOOL = """#!/usr/bin/env bash
+name="$(basename "$0")"
+echo "${name} $*" >> "${STUB_LOG}"
+[ "${name}" = pip ] && echo "pip cutoff ${PIP_UPLOADED_PRIOR_TO:-unset}" >> "${STUB_LOG}"
+case "${name} $*" in *"${STUB_FAIL_ON:-NEVER_MATCHES}"*) exit 1 ;; esac
+case "${name} $*" in
+    "pip install -v"*) echo "Downloading foo-1.0-py3-none-any.whl (1 kB)" ;;
+    "pip freeze"*) echo "foo==1.0" ;;
+esac
+"""
+
+TIMING_PYTHON = """#!/usr/bin/env bash
+echo "python $*" >> "${STUB_LOG}"
+case "python $*" in *"${STUB_FAIL_ON:-NEVER_MATCHES}"*) exit 1 ;; esac
+case "$1" in
+    -m)
+        mkdir -p "$3/bin"
+        echo "export PATH=\\"$(cd "$3" && pwd)/bin:\\$PATH\\"" > "$3/bin/activate"
+        for tool in pip python chakra_converter chakra_trace_link; do cp "${TIMING_TOOL}" "$3/bin/${tool}"; done
+        ;;
+    -c) echo 3.11.18 ;;
+esac
+"""
+
+
+def _timing_env(tmp_path: Path) -> dict[str, str]:
+    tool = tmp_path / "tool.sh"
+    tool.write_text(TIMING_TOOL)
+    tool.chmod(0o755)
+    python = tmp_path / "python"
+    python.write_text(TIMING_PYTHON)
+    python.chmod(0o755)
+    pypi = tmp_path / "pypi"
+    pypi.mkdir()
+    release = [{"filename": "foo-1.0-py3-none-any.whl", "upload_time_iso_8601": "2026-01-01T00:00:00Z"}]
+    (pypi / "foo.json").write_text(json.dumps({"releases": {"1.0": release}}))
+    return {
+        "TIMING_TOOL": str(tool),
+        "PYTHON": str(python),
+        "PYPI_JSON_URL": f"file://{pypi}/{{}}.json",
+    }
+
+
+def _metrics(folder: Path) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in (folder / "metrics.txt").read_text().splitlines())
+
+
+def _timing(tmp_path: Path, args: list[str], **env: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    return _run("install_timing.sh", args, tmp_path, {"git": TIMING_GIT_STUB}, {**_timing_env(tmp_path), **env})
+
+
+def test_install_timing_follows_the_old_user_guide_for_before_frozen(tmp_path: Path) -> None:
+    result, calls = _timing(tmp_path, ["run", "before-frozen", str(tmp_path / "out")])
+    assert result.returncode == 0, result.stderr
+    steps = [
+        "git -C",  # fetch of 2ee864f (untimed)
+        "python -m venv chakra_env",
+        "pip install pip==26.3",
+        "pip install -v .",
+        "git clone https://github.com/facebookresearch/param.git",
+        "git checkout 7b19f586dd8b267333114992833a0d7e0d601630",
+        "pip install -v .",
+        "git clone https://github.com/facebookresearch/HolisticTraceAnalysis.git",
+        "git checkout d731cc2e2249976c97129d409a83bd53d93051f6",
+        "git submodule update --init",
+        "pip install -v -r requirements.txt",
+        "pip install -v -e .",
+    ]
+    found = iter(calls)
+    for step in steps:
+        assert any(c.startswith(step) for c in found), f"missing or out of order: {step}"
+    assert any("fetch -q --depth 1 https://github.com/mlcommons/chakra.git 2ee864f3b6ada989" in c for c in calls)
+    assert {c for c in calls if c.startswith("pip cutoff")} == {"pip cutoff 2026-11-05T20:28:23Z"}
+    metrics = _metrics(tmp_path / "out")
+    assert {k for k in metrics if k.endswith("_s")} == {"venv_s", "chakra_s", "param_s", "hta_s"}
+    assert all(v == "0" for k, v in metrics.items() if k.endswith("_rc"))
+    assert metrics["downloads"] == "3"  # one in each step after step 1
+    assert metrics["distinct_files"] == "1"
+    assert (tmp_path / "out" / "freeze.txt").read_text() == "foo==1.0\n"
+
+
+def test_install_timing_installs_main_with_pip_install_dot_for_after_today(tmp_path: Path) -> None:
+    result, calls = _timing(tmp_path, ["run", "after-today", str(tmp_path / "out")])
+    assert result.returncode == 0, result.stderr
+    assert any("https://github.com/mlcommons/chakra.git 3e673f068a1475133d9be942e458f44fee842ccd" in c for c in calls)
+    assert not any(c.startswith("git clone") for c in calls)
+    assert {c for c in calls if c.startswith("pip cutoff")} == {"pip cutoff 2026-12-08T06:07:50Z"}
+    metrics = _metrics(tmp_path / "out")
+    assert {k for k in metrics if k.endswith("_s")} == {"venv_s", "chakra_s"}
+    assert "steps=venv chakra" in (tmp_path / "out" / "env.txt").read_text()
+
+
+def test_install_timing_records_every_later_step_as_failed_when_the_venv_fails(tmp_path: Path) -> None:
+    result, calls = _timing(tmp_path, ["run", "before-now", str(tmp_path / "out")], STUB_FAIL_ON="-m venv")
+    assert result.returncode == 1
+    assert not any(c.startswith("pip ") for c in calls)
+    metrics = _metrics(tmp_path / "out")
+    assert metrics["venv_rc"] != "0"
+    for step in ("pip_upgrade", "chakra", "param", "hta", "smoke_import", "smoke_converter", "smoke_trace_link"):
+        assert metrics[f"{step}_rc"] == "1", step
+    assert "chakra_s" not in metrics
+    assert "step 1 failed" in (tmp_path / "out" / "step2_chakra.log").read_text()
+
+
+def test_install_timing_rotates_the_variants_and_goes_on_after_a_failure(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    result, _ = _timing(tmp_path, ["rounds", "3", str(out)], STUB_FAIL_ON="param.git")
+    assert result.returncode == 1
+    assert (out / "order.txt").read_text().splitlines() == [
+        "round1=before-frozen before-now after-today",
+        "round2=before-now after-today before-frozen",
+        "round3=after-today before-frozen before-now",
+    ]
+    for round_ in (1, 2, 3):
+        assert _metrics(out / f"round{round_}" / "after-today")["chakra_rc"] == "0"
+        assert _metrics(out / f"round{round_}" / "before-now")["param_rc"] != "0"
+    assert "python_version=3.11.18" in (out / "runner.txt").read_text()
+
+
+def test_install_timing_writes_to_a_relative_outdir(tmp_path: Path) -> None:
+    env = _timing_env(tmp_path)
+    result, _ = _run(
+        "install_timing.sh", ["run", "before-frozen", "out"], tmp_path, {"git": TIMING_GIT_STUB}, env, cwd=tmp_path
+    )
+    assert result.returncode == 0, result.stderr
+    assert {k for k in _metrics(tmp_path / "out") if k.endswith("_s")} == {"venv_s", "chakra_s", "param_s", "hta_s"}
