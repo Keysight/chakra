@@ -3,8 +3,8 @@
 """
 Merge the per-process host JSONs of each rank into one host JSON.
 
-Merge per-process host JSONs (main + per-worker) into a single host JSON
-per rank, so chakra_converter produces one connected ET per rank.
+The main and per-worker JSONs become a single host JSON per rank, so
+chakra_converter produces one connected ET per rank.
 
 The pre-spawn architecture (`make_worker_init_fn` + `_patched_worker_loop`)
 produces one host JSON per process:
@@ -91,7 +91,6 @@ def _infer_chakra_attr_type(value: Any) -> str:
 # Patterns for the host-JSON shapes the overlay produces.
 _MAIN_RE = re.compile(r"^host_rank(\d+)\.json$")
 _WORKER_RE = re.compile(r"^host_rank(\d+)_l(\d+)_i(\d+)_w(\d+)\.json$")
-_MERGED_RE = re.compile(r"^host_rank(\d+)_merged\.json$")
 
 # The key of an ``iter`` marker is (loader, iterator).
 # The key of a ``consume`` or ``produce`` marker is (loader, iterator, seq).
@@ -134,12 +133,11 @@ def _stamp_worker_id(node: dict, worker_id: int) -> None:
     node["attrs"].append({"name": "worker_id", "type": _infer_chakra_attr_type(worker_id), "value": worker_id})
 
 
-def merge_per_rank(output_dir: str, rank: int) -> str:  # noqa: C901 (copied as is: one pass over main and workers)
+def merge_per_rank(output_dir: str, rank: int) -> str:  # noqa: C901 (one pass over main and workers)
     """
-    Merge per-worker host JSONs into the main host JSON of one rank.
+    Merge per-worker host JSONs into the main host JSON for ``rank``.
 
-    Merge per-worker host JSONs into the main host JSON for ``rank``,
-    writing the result to ``host_rank<rank>_merged.json`` in the same dir.
+    The result goes to ``host_rank<rank>_merged.json`` in the same dir.
 
     Each worker keeps its own thread root so chakra_converter gives it an
     independent data_deps spine -- ``convert_ctrl_dep_to_data_dep`` runs once
@@ -192,13 +190,8 @@ def merge_per_rank(output_dir: str, rank: int) -> str:  # noqa: C901 (copied as 
     main_nodes: list[dict] = main["nodes"]
     for n in main_nodes:
         _stamp_worker_id(n, MAIN_PROCESS_WORKER_ID)
-    # Backfill timing on main's nodes from its kineto chrome trace. Its base is
-    # the one every merged node's ts is relative to, recorded on the merged
-    # trace so events added later can be put on the same clock. Null means main
-    # wrote no kineto trace: main's nodes are untimed and no event can be put
-    # on the trace's clock, so every added node is untimed.
-    # Worker nodes are still timed from their own files, each relative to its
-    # own base.
+    # Main's kineto base is the merged-trace clock; None means untimed.
+    # Worker nodes keep timing from their own files.
     kineto_base_time_ns = _enrich_with_kineto_timing(main_nodes, d / f"device_rank{rank}.json")
     main["kineto_base_time_ns"] = kineto_base_time_ns
 
@@ -299,13 +292,9 @@ def merge_per_rank(output_dir: str, rank: int) -> str:  # noqa: C901 (copied as 
     fold_checkpoint_totals(main_nodes)
     fold_fs_op_results(main_nodes)
 
-    # Per-batch IPC sync: pair each main-side consume with the worker
-    # batch_produce of the same (loader, iterator, seq) and set
-    # inter_thread_dep so chakra_converter emits the edges as data_deps, and anchor
-    # each produce to its iterator or prefetch slot.  The prefetch window of a loader
-    # uses its own prefetch_factor and num_workers from its recipe marker
-    # (prefetch_factor 2 if absent; the count of distinct worker ids among the merged worker files of
-    # that loader only when it has no recipe: a worker that left no usable file is still a worker).
+    # Pair consume↔produce on (loader, iterator, seq); set inter_thread_dep.
+    # Prefetch window comes from each loader's recipe (else prefetch_factor 2 /
+    # distinct worker ids among that loader's merged files).
     _pair_batch_sync_edges(
         main_nodes,
         _recipes_from_nodes(main_nodes),
@@ -342,7 +331,7 @@ def _recipes_from_nodes(nodes: list[dict]) -> dict[int, dict]:
     emits it on the first ``__next__`` of each loader.
 
     A recipe carries ``num_workers`` and ``prefetch_factor`` -- what the
-    prefetch-window pairing needs.  A loader with no recipe marker is not in the result.
+    prefetch-window pairing needs. A loader with no recipe marker is not in the result.
     """
     recipes: dict[int, dict] = {}
     for n in nodes:
@@ -497,8 +486,7 @@ def _last_descendant_id(children: dict[int, list[int]], start_id: int) -> int:
     """
     Return the highest-id transitive descendant of ``start_id``.
 
-    Highest-id transitive descendant of ``start_id`` via the
-    ctrl_deps tree, or ``start_id`` itself if it has no children.
+    Walks the ctrl_deps tree. Return ``start_id`` itself if it has no children.
     """
     max_id = start_id
     stack = list(children.get(start_id, []))
@@ -659,10 +647,9 @@ def _pair_batch_sync_edges(
 
 def merge_all(output_dir: str) -> list[str]:
     """
-    Run ``merge_per_rank`` for every rank that has a main host JSON.
+    Run ``merge_per_rank`` for every rank that has a main host JSON in ``output_dir``.
 
-    Run ``merge_per_rank`` for every rank that has a main host JSON in
-    ``output_dir``. Returns the list of merged file paths.
+    Returns the list of merged file paths.
     """
     d = Path(output_dir)
     ranks = sorted(

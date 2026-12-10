@@ -5,7 +5,7 @@ Tracks DDP rank/world_size by wrapping torch.distributed.init_process_group.
 
 After install_rank_tracker(), every call to torch.distributed.init_process_group
 populates a thread-local rank/world_size in the ``_state`` module, which
-_emit then attaches as an attribute on every storage event.
+_emit writes once into the global metadata region.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ def _wrapped_destroy(*args, **kwargs):
         set_rank(None)
         set_world_size(None)
     except BaseException:
-        # The original destroy still runs, and its result replaces the error (as a return in finally did).
+        # The original destroy still runs, and its result replaces the error.
         if not _ORIG_DESTROY:
             raise
     if _ORIG_DESTROY:

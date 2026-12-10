@@ -3,10 +3,9 @@
 """
 Patch builtins.open and os fd calls to emit typed storage_op markers.
 
-Patches builtins.open to emit typed storage_op|storage_level=fs|fs_op=open
-markers inside dataset regions, and wraps the returned file handle so
-subsequent read()/write()/close() calls also surface as storage_op events
-(with actual byte counts in size_bytes).
+builtins.open emits storage_op|storage_level=fs|fs_op=open inside dataset
+regions. The returned file handle is wrapped, so later read()/write()/close()
+calls also surface as storage_op events (with actual byte counts in size_bytes).
 
 read()/write() take no offset argument -- the position is held in the fd -- so
 the proxy reads it off the handle before the call and emits it as `offset`,
@@ -35,9 +34,9 @@ from __future__ import annotations
 import builtins
 import io
 import os
-import os as _os_module  # alias for clarity in patching
 from typing import Any
 
+from . import marks
 from ._emit import emit_fs_op_result, storage_op_call
 from ._state import (
     capture_suppressed,
@@ -51,8 +50,7 @@ def _traced_call(fields, call, size_of=None):
     """
     Run ``call()`` with capture suppressed, inside a span of ``fields``.
 
-    Run ``call()`` with capture suppressed, inside a span of ``fields`` so the node
-    times the call itself. ``size_of(result)`` gives the byte count for a call that
+    The node times the call itself. ``size_of(result)`` gives the byte count for a call that
     learns it only on return; it becomes the span's ``size_bytes`` at merge. ``fields``
     None runs the call untraced.
     """
@@ -145,15 +143,11 @@ def _uri_for(file) -> str:
 
 class _TracedFile:
     """
-    Proxy a file object and emit storage_op regions for its read and write calls.
+    Transparent proxy around a file object.
 
-    Transparent proxy around a file object. Intercepts the read/write
-    surface to emit ``storage_op`` regions with actual byte counts; passes
-    every other attribute through to the wrapped file via ``__getattr__``.
-
-    Active only while a dataset region is current (``dataset_idx`` set);
-    if the region exits between open and the next call, subsequent calls
-    fall back to the inner file's behavior unchanged (no emit).
+    Intercepts the read/write surface to emit ``storage_op`` regions with actual
+    byte counts; passes every other attribute through to the wrapped file via
+    ``__getattr__``.
     """
 
     __slots__ = ("_inner", "_uri")
@@ -163,7 +157,6 @@ class _TracedFile:
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "_uri", uri)
 
-    # -- Context manager: return self so user gets the proxy, not the inner. --
     def __enter__(self):
         self._inner.__enter__()
         return self
@@ -174,11 +167,9 @@ class _TracedFile:
         self.close()
         return False
 
-    # -- Iteration: text-mode lines or binary chunks. --
     def __iter__(self):
         return iter(self._inner)
 
-    # -- The intercepted I/O surface. --
     def _position(self) -> int | None:
         """
         Byte offset the next read/write will start at, or None when the handle has no byte offset to report.
@@ -249,8 +240,6 @@ class _TracedFile:
             return self._inner.close()
         return _traced_call(self._fields(op="close", func="close"), self._inner.close)
 
-    # -- Pass-through for everything else (seek, tell, peek, readline, name,
-    #    fileno, mode, encoding, etc.). --
     def __getattr__(self, name):
         return getattr(self._inner, name)
 
@@ -262,8 +251,8 @@ def _maybe_scope_inode(file, fd_obj) -> None:
     """
     Send the inode of an opened file to the mark listeners, if it is under a scoped root.
 
-    If a scoped root is configured and `file` resolves to a path under it,
-    send the opened file's (st_dev, st_ino) to the mark listeners as an "inode" scope mark.
+    If `file` resolves to a path under a scoped root, send the opened file's
+    (st_dev, st_ino) to the mark listeners as an "inode" scope mark.
     fd_obj is the just-opened object: a file object (has .fileno()) or an int
     fd. Best-effort and silent on any failure — scoping is an optimization,
     never a correctness dependency.
@@ -272,23 +261,15 @@ def _maybe_scope_inode(file, fd_obj) -> None:
     events it drives (writeback_dirty) are gated on the inode scope, and unlike
     a dataset file it does not exist to be seeded ahead of time.
     """
-    if not _scoped_roots():
-        return
-    if not isinstance(file, (str, bytes, os.PathLike)):
-        return
     try:
         if not _in_scoped_root(file):
             return
         fd = fd_obj if isinstance(fd_obj, int) else fd_obj.fileno()
         st = os.fstat(fd)
-        from . import marks
-
         with suppress_capture():
             marks.scope("inode", dev=st.st_dev, ino=st.st_ino)
     except Exception:
-        # Scoping is a best-effort optimization, never a correctness
-        # dependency — it runs after the open already succeeded, so nothing
-        # here may break the open or leak the fd.
+        # Runs after the open already succeeded: nothing here may break the open.
         pass
 
 
@@ -353,16 +334,7 @@ def _patched_open(file, *args, **kwargs):
 
 
 def _patched_os_open(path, flags, *args, **kwargs):
-    """
-    Emit a typed fs_op=open event for low-level os.open() calls.
-
-    Used by workloads that need to pass flags builtins.open can't (e.g.
-    O_DIRECT for cache-bypass reads). Returns the raw integer fd unchanged;
-    we don't try to proxy fd-based read/write/close because integer fds
-    aren't interceptable in user space. The wrap_dataset region around
-    __getitem__ still scopes the time window so BLKIOs that fire during
-    the subsequent os.read can be ctrl_dep-linked to the storage region.
-    """
+    """Emit a typed fs_op=open event for low-level os.open() calls."""
     if capture_suppressed():
         return _ORIG_OS_OPEN(path, flags, *args, **kwargs)
     didx = get_dataset_idx()
@@ -411,10 +383,9 @@ def _fd_op_fields(op: str, func: str, fd: int, **extra) -> dict[str, object] | N
     """
     Return span fields for an fd-level syscall, or None when it is not captured.
 
-    Same gating as the open hooks, applied to the path the fd resolves to.
-
-    Capture gating uses the fd's resolved path when available, or the fd itself when
-    the path cannot be resolved. The current dataset index is attached when present.
+    Same gating as the open hooks, applied to the path the fd resolves to, or to
+    the fd itself when the path cannot be resolved. The current dataset index is
+    attached when present.
     """
     path = _fd_path(fd)
     didx = get_dataset_idx()
@@ -481,20 +452,20 @@ def install_posix_fallback(
     # Read every original first, so a missing symbol patches nothing.
     _ORIG_OPEN = builtins.open
     _ORIG_IO_OPEN = io.open
-    _ORIG_OS_OPEN = _os_module.open
-    _ORIG_OS_FSYNC = _os_module.fsync
-    fdatasync = getattr(_os_module, "fdatasync", None)
+    _ORIG_OS_OPEN = os.open
+    _ORIG_OS_FSYNC = os.fsync
+    fdatasync = getattr(os, "fdatasync", None)
     _ORIG_OS_FDATASYNC = fdatasync  # None where the symbol is missing, so an earlier value cannot come back
-    _ORIG_OS_PREAD = _os_module.pread
-    _ORIG_OS_PWRITE = _os_module.pwrite
+    _ORIG_OS_PREAD = os.pread
+    _ORIG_OS_PWRITE = os.pwrite
     builtins.open = _patched_open  # type: ignore[assignment]
     io.open = _patched_open  # type: ignore[assignment]
-    _os_module.open = _patched_os_open  # type: ignore[assignment]
-    _os_module.fsync = _patched_os_fsync  # type: ignore[assignment]
+    os.open = _patched_os_open  # type: ignore[assignment]
+    os.fsync = _patched_os_fsync  # type: ignore[assignment]
     if fdatasync is not None:
-        _os_module.fdatasync = _patched_os_fdatasync  # type: ignore[assignment]
-    _os_module.pread = _patched_os_pread  # type: ignore[assignment]
-    _os_module.pwrite = _patched_os_pwrite  # type: ignore[assignment]
+        os.fdatasync = _patched_os_fdatasync  # type: ignore[assignment]
+    os.pread = _patched_os_pread  # type: ignore[assignment]
+    os.pwrite = _patched_os_pwrite  # type: ignore[assignment]
     _INSTALLED = True
     return True
 
@@ -505,12 +476,12 @@ def uninstall_posix_fallback() -> None:
         return
     builtins.open = _ORIG_OPEN  # type: ignore[assignment]
     io.open = _ORIG_IO_OPEN  # type: ignore[assignment]
-    _os_module.open = _ORIG_OS_OPEN  # type: ignore[assignment]
-    _os_module.fsync = _ORIG_OS_FSYNC  # type: ignore[assignment]
+    os.open = _ORIG_OS_OPEN  # type: ignore[assignment]
+    os.fsync = _ORIG_OS_FSYNC  # type: ignore[assignment]
     if _ORIG_OS_FDATASYNC is not None:
-        _os_module.fdatasync = _ORIG_OS_FDATASYNC  # type: ignore[assignment]
-    _os_module.pread = _ORIG_OS_PREAD  # type: ignore[assignment]
-    _os_module.pwrite = _ORIG_OS_PWRITE  # type: ignore[assignment]
+        os.fdatasync = _ORIG_OS_FDATASYNC  # type: ignore[assignment]
+    os.pread = _ORIG_OS_PREAD  # type: ignore[assignment]
+    os.pwrite = _ORIG_OS_PWRITE  # type: ignore[assignment]
     _INSTALLED = False
     _UNCONDITIONAL = False
     _DATASET_ROOT = None

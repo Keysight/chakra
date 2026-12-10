@@ -3,21 +3,18 @@
 """
 Shared emit helpers used by every overlay hook layer.
 
-Each hook (torch_save_patch, dataset_wrapper, posix_fallback)
-calls ``storage_op_call(...)`` or ``emit_checkpoint(...)`` instead of building
-its own ``record_function`` region. Reasons:
+Each hook calls a helper from here instead of building its own
+``record_function`` region: posix_fallback uses ``storage_op_call(...)``,
+dataset_wrapper uses ``batch_region(...)``, and torch_save_patch and dcp_patch
+use the checkpoint helpers (torch_save_patch also ``storage_op_region(...)``).
 
-1. **DRY.** The augmentation that adds ``backend_type`` / ``target`` from the
-   active ``enable_storage_capture(...)`` call used to live as a private
-   ``_augment`` helper duplicated in four modules.
-2. **Global, not per-node, metadata.** Stamping every storage region with the
-   same ``backend_type`` and ``target`` produces O(N) duplicated attrs in the
-   resulting Chakra ET. The trace's ``GlobalMetadata`` is a better home for
-   per-trace constants. So this module emits a single ``chakra_global_metadata``
-   record_function region the first time any storage region fires after
-   ``enable_storage_capture(...)``; a converter can lift those
-   fields out of the node graph and into the ET's ``GlobalMetadata`` at
-   convert time.
+Per-trace constants go in global metadata, not on every node. Stamping every
+storage region with the same ``backend_type`` and ``target`` produces O(N)
+duplicated attrs in the resulting Chakra ET. The trace's ``GlobalMetadata`` is a
+better home for them. So this module emits a single ``chakra_global_metadata``
+record_function region the first time any storage region fires after
+``enable_storage_capture(...)``; a converter can lift those fields out of the
+node graph and into the ET's ``GlobalMetadata`` at convert time.
 """
 
 from __future__ import annotations
@@ -78,8 +75,7 @@ def _ensure_global_metadata_emitted() -> None:
     """
     Emit the ``chakra_global_metadata`` region once per enable cycle.
 
-    Lazily emit the ``chakra_global_metadata`` region exactly once per
-    enable cycle, on the first storage event that fires inside an active
+    Emitted lazily, on the first storage event that fires inside an active
     profiler. While no profiler is active (a warm-up epoch, for example),
     do nothing and leave the flag unset: the next event tries again.
 
@@ -121,10 +117,7 @@ def _ensure_global_metadata_emitted() -> None:
 @contextmanager
 def storage_op_call(**fields) -> Iterator[None]:
     """
-    Open a ``storage_op|...`` span around one fs call.
-
-    Context manager: a ``storage_op|...`` span around ONE fs call, so the node's
-    start and duration are the call's own.
+    Open a ``storage_op|...`` span around ONE fs call, so the node's start and duration are the call's own.
 
     Unlike ``storage_op_region`` it takes no ``op_id`` and no ``op`` marks: events that a
     tracer sees are attributed to the enclosing getitem or checkpoint region. A field known
@@ -187,12 +180,11 @@ def storage_op_region(**fields) -> Iterator[None]:
     """
     Open a ``storage_op|...`` region that encloses the with-block.
 
-    Context manager: open a ``storage_op|...`` region that **encloses**
-    the with-block. Children pushed onto the RecordFunction stack while
-    this region is active become its descendants in the ET dep graph
-    (their ``ctrl_deps`` point at this region's node id).
+    Children pushed onto the RecordFunction stack while this region is active
+    become its descendants in the ET dep graph (their ``ctrl_deps`` point at
+    this region's node id).
 
-    Use for spanning events — e.g. the dataset's ``__getitem__`` region
+    Use for spanning events — e.g. the ``torch.save`` / ``torch.load`` bracket
     that should be the parent of any nested ``open``/``read``/``close``
     that fire during it.
 
@@ -222,10 +214,7 @@ def storage_op_region(**fields) -> Iterator[None]:
 @contextmanager
 def batch_region(**fields) -> Iterator[None]:
     """
-    Open a ``batch|...`` region for DataLoader work.
-
-    Context manager: open a ``batch|...`` region (DataLoader work — the
-    __getitem__ wrapper, per-batch sync).
+    Open a ``batch|...`` region for DataLoader work (the __getitem__ wrapper, per-batch sync).
 
     Mirrors ``storage_op_region`` including the ``op`` enter /
     exit mark bookends, so kernel events that fire during the
@@ -252,11 +241,10 @@ def checkpoint_region(**fields) -> Iterator[None]:
     """
     Open a ``checkpoint|...`` region around the save call.
 
-    Context manager: open a ``checkpoint|...`` region that encloses the
-    with-block. Use to bracket the actual save call so any nested storage
-    events appear as descendants of the checkpoint node.
+    Use to bracket the actual save call so any nested storage events appear as
+    descendants of the checkpoint node.
 
-    ``op_id`` mark the region for attribution of kernel events.
+    ``op_id`` marks the region for attribution of kernel events.
     """
     if capture_suppressed():
         yield

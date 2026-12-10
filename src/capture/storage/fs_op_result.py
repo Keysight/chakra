@@ -25,7 +25,7 @@ def fold_fs_op_results(nodes: list[dict]) -> int:
     Fold each result marker into its parent span, in place.
 
     Append each result marker's ``size_bytes`` to its parent span's name and delete
-    the marker, in place. Returns the number of calls folded.
+    the marker. Returns the number of calls folded.
 
     Raises ValueError on a result marker without ``size_bytes``, with fields besides
     ``storage_level``/``fs_op``/``size_bytes``, whose ctrl parent is not an fs storage_op,

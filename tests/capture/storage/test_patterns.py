@@ -85,10 +85,9 @@ def test_encode_batch_kind_roundtrip():
     assert parse(s) == ("batch", {"func": "ImageFolder.__getitem__", "dataset_idx": "42", "worker_id": "0"})
 
 
-def test_encode_recipe_marker_with_json_value_roundtrips():
-    # The recipe rebuild marker carries a compact-JSON value. JSON has no '|' (so
-    # encode accepts it) but DOES contain '=' inside a path value; parse partitions
-    # each field on the FIRST '=', so the whole JSON must survive as one value.
+def test_json_value_with_equals_sign_roundtrips():
+    # Compact JSON has no '|' (so encode accepts it) but can contain '=' inside a
+    # value; parse splits each field on the FIRST '=', so the value survives whole.
     from chakra.src.capture.storage._patterns import KIND_BATCH
 
     recipe = '{"dataset_kwargs":{"root":"/data/imagenet=v2"},"world_size":4}'

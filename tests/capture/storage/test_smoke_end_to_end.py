@@ -115,8 +115,7 @@ def test_inner_storage_ops_are_nested_under_dataset_region(tmp_path):  # noqa: C
         return list(cd)
 
     for op in inner_ops:
-        # Walk up the ctrl_deps chain until we hit a dataset region (the
-        # nearest enclosing batch|...|dataset_idx=... region).
+        # Walk up the ctrl_deps chain until we hit the nearest enclosing getitem region.
         seen: set[int] = set()
         cur_ids = parents_of(op)
         found = False

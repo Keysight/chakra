@@ -45,9 +45,8 @@ def _maybe_wrap_fetcher_dataset(fetcher) -> None:
     """
     Wrap the fetcher's dataset in place, if the opt-in environment variable is set.
 
-    Opt-in (``CHAKRA_CAPTURE_STORAGE_WRAP_FETCHER_DATASET``): wrap the fetcher's
-    dataset in-place so each ``__getitem__`` emits the per-sample marker +
-    ``batch|func=…__getitem__`` region. For frameworks that build the dataset
+    Opt-in (``CHAKRA_CAPTURE_STORAGE_WRAP_FETCHER_DATASET``): each ``__getitem__``
+    then emits the per-sample marker + ``batch|func=…__getitem__`` region. For frameworks that build the dataset
     internally and never call ``wrap_dataset`` (NeMo/Megatron): the marker makes
     the page faults raised *inside* an eager ``__getitem__`` (e.g. Megatron's
     ``torch.from_numpy(text)`` copy of the mmap'd tokens) attributable to that

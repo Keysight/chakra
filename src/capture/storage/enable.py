@@ -71,12 +71,7 @@ def _scope_devs_for(path: str) -> list[int]:
 
 
 def _collect_block_devs(major: int, minor: int, out: "set[tuple[int, int]]") -> None:
-    """
-    Add a block device and the devices behind it to `out`.
-
-    Add (major, minor), its parent disk if it is a partition, and -- for a
-    stacked dm/md device -- its physical members (recursively) to `out`.
-    """
+    """Add (major, minor), its parent disk, and dm/md slaves (recursively) to `out`."""
     if (major, minor) in out:
         return
     out.add((major, minor))
@@ -140,7 +135,6 @@ def enable_storage_capture(
     profiler records (for example in the wait step of a profiler schedule), is not detected and can
     damage the main trace file.
     """
-    # Reset the metadata-emission guard so a new enable cycle re-emits.
     reset_global_metadata_flag()
 
     if dataset_root is None:
@@ -193,11 +187,10 @@ def _install_all(unconditional: bool, dataset_root: str | None, checkpoint_root:
         _UNINSTALLERS.append(uninstall_batch_sync)
     # The scope marks go last, so a step that fails sends no mark.
     # A listener that raises is the one exception: the marks before it were sent.
-    # Tell the mark listeners the global rank of the main process
-    _rank = get_rank()
-    if _rank is None:
-        _rank = int(os.environ.get("RANK", "0"))
-    marks.scope("rank", rank=_rank)
+    rank = get_rank()
+    if rank is None:
+        rank = int(os.environ.get("RANK", "0"))
+    marks.scope("rank", rank=rank)
     for dev in devs:
         marks.scope("dev", dev=dev)
 

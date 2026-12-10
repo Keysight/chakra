@@ -15,8 +15,7 @@ from torch.utils.data import DataLoader, Dataset, DistributedSampler
 
 
 class _FakeDataset(Dataset):
-    # '=' in a kwarg value on purpose: the recipe rides a record_function name that
-    # the region decoder splits on the FIRST '=', so a later '=' must survive the round-trip.
+    # '=' in a kwarg value on purpose: it must survive the encode round-trip.
     _ROOT = "/data/imagenet=v2"
 
     def __len__(self):

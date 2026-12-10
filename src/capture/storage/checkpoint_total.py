@@ -21,8 +21,8 @@ def fold_checkpoint_totals(nodes: list[dict]) -> int:
     """
     Fold each ``total_bytes`` marker into its checkpoint region, in place.
 
-    Append each marker's ``total_bytes`` to its region's name and delete the marker,
-    in place. Returns the number of saves folded.
+    Append each marker's ``total_bytes`` to its region's name and delete the marker.
+    Returns the number of saves folded.
 
     Raises ValueError on a checkpoint node that is neither a region nor a marker, two
     regions or two markers sharing a checkpoint_id, a marker with no region, a region
