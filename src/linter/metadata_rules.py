@@ -17,6 +17,9 @@ from .rule_config import ERROR, FATAL, INFO, WARNING
 from .rule_family import Hit, RuleFamily, rule
 from .sampling import SampleMap
 
+# Types a node may carry; INVALID_NODE (0) is the value of an unset type
+KNOWN_TYPES = frozenset(NodeType.DESCRIPTOR.values_by_number) - {NodeType.INVALID_NODE}
+
 
 class MetadataRules(RuleFamily):
     """Unreadable files, empty traces, unknown node types, and capture metadata."""
@@ -62,7 +65,7 @@ class MetadataRules(RuleFamily):
 
     def add(self, node: Node, index: TraceIndex) -> None:
         """Sample the nodes of a type that the schema does not define."""
-        if node.type not in NodeType.DESCRIPTOR.values_by_number:
+        if node.type not in KNOWN_TYPES:
             self.type_ids.add(node.type, node.id)
 
     @staticmethod
@@ -260,9 +263,10 @@ class MetadataRules(RuleFamily):
         MET011,
         name="schema-unknown-type",
         severity=ERROR,
-        message="node type {type} not in Chakra schema version {version}",
+        message="node type {type} is unset or not in Chakra schema version {version}",
         description=(
-            "A node carries a type that the installed mlc-chakra schema does not define. The trace likely "
+            "A node carries a type that the installed mlc-chakra schema does not define, or leaves the type unset "
+            "(INVALID_NODE, number 0). The trace likely "
             "comes from a newer or foreign schema. Consumers may misread the node, so no consumer is "
             "suitable."
         ),
@@ -272,7 +276,7 @@ class MetadataRules(RuleFamily):
         return [
             Hit(self.MET011, self.type_ids.get(t, []), {"type": t, "count": count})
             for t, count in index.type_counts.items()
-            if t not in NodeType.DESCRIPTOR.values_by_number
+            if t not in KNOWN_TYPES
         ]
 
     @rule(

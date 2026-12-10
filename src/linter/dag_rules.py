@@ -10,7 +10,7 @@ from itertools import chain
 from chakra.schema.protobuf.et_def_pb2 import Node
 
 from .index_builder import TraceIndex
-from .rule_config import ERROR
+from .rule_config import ERROR, WARNING
 from .rule_family import Hit, RuleFamily, rule
 from .sampling import Samples, tally
 
@@ -27,6 +27,7 @@ class DagRules(RuleFamily):
     DAG003 = "DAG003"  # node depends on itself
     DAG004 = "DAG004"  # repeated dependency ID
     DAG005 = "DAG005"  # dependency cycle
+    DAG006 = "DAG006"  # cycle that needs both dependency fields
 
     @staticmethod
     def count_blocked(deps: Mapping[int, tuple[int, ...]]) -> tuple[int, list[int]]:
@@ -166,3 +167,27 @@ class DagRules(RuleFamily):
             if stuck:
                 hits.append(Hit(self.DAG005, ids, {"count": stuck, "field": name}))
         return hits
+
+    @rule(
+        DAG006,
+        name="dag-mixed-cycle",
+        severity=WARNING,
+        message="in or blocked by a cycle that needs both ctrl_deps and data_deps",
+        description=(
+            "Nodes form a loop only when ctrl_deps and data_deps count as one set of parent edges, such as "
+            "node 1 with ctrl_deps [2] and node 2 with data_deps [1]. Neither field loops alone, so DAG005 "
+            "stays silent. A consumer that waits on both fields deadlocks, so a reviewer confirms how the "
+            "consumer orders the two fields. A loop inside one field reports under DAG005 only."
+        ),
+    )
+    def mixed_cycles(self, index: TraceIndex) -> list[Hit]:
+        """Report nodes in or behind a loop that spans both fields."""
+        # Without a forward dependency in either field no loop can close
+        if not (self.forward_ctrl or self.forward_data):
+            return []
+        # A loop within one field is DAG005's; do not report it twice
+        if any(self.count_blocked(deps)[0] for deps in (index.ctrl_deps, index.data_deps)):
+            return []
+        both = {n: (*ctrl, *index.data_deps.get(n, ())) for n, ctrl in index.ctrl_deps.items()}
+        stuck, ids = self.count_blocked(both)
+        return [Hit(self.DAG006, ids, {"count": stuck})] if stuck else []

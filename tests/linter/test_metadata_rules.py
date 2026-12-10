@@ -91,7 +91,9 @@ def test_every_mix_of_known_and_unknown_types_matches_the_spec() -> None:
         hits, _ = run(MetadataRules(HEADER), [node(i, t) for i, t in enumerate(types, 1)])
         got = {h.values["type"]: (h.values["count"], h.ids) for h in hits if h.rule == "MET011"}
         # MET011: each type the schema does not define, with its node count
-        want = {t: (types.count(t), [i for i, x in enumerate(types, 1) if x == t]) for t in set(types) if t in UNKNOWN}
+        want = {
+            t: (types.count(t), [i for i, x in enumerate(types, 1) if x == t]) for t in set(types) if t in (*UNKNOWN, 0)
+        }
         assert got == want, types
 
 

@@ -154,7 +154,7 @@ def test_a_custom_file_changes_the_verdict(tmp_path) -> None:
 
 def test_the_cli_gates_on_the_use_case_file(tmp_path, capsys) -> None:
     trace = write_trace(tmp_path / "t.et", [node(i) for i in (1, 2, 3)])
-    quiet = write(tmp_path, HEAD, "quiet")
+    quiet = write(tmp_path, HEAD.replace("SUI001", "SUI900").replace("Replay", "Probe"), "quiet")
     assert cli.main([str(trace), "--use-case", str(quiet), "--cli-color", "never"]) == 0
     assert "SUI001" in capsys.readouterr().out
 

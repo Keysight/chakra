@@ -6,7 +6,7 @@ import pytest
 from chakra.src.linter import cli
 from families import node, write_trace
 
-HEAD = 'id = "SUI001"\nname = "Gate"\ndescription = "Gate text."\n'
+HEAD = 'id = "SUI900"\nname = "Gate"\ndescription = "Gate text."\n'
 
 
 def use_case(tmp_path: Path, section: str) -> str:

@@ -147,7 +147,8 @@ def check_io(node: Node, op_schema: str) -> str:
     if not (inputs or outputs):
         # An operator without arguments may record no I/O
         return "" if expected == 0 else "OPS009"
-    if expected is not None and expected != inputs:
+    # A schema that names no signature cannot vouch for the inputs
+    if expected is None or expected != inputs:
         return "OPS008"
     return ""
 
@@ -390,11 +391,11 @@ class ReplayRules(RuleFamily):
         "OPS008",
         name="io-schema-arity",
         severity=WARNING,
-        message="CPU operators with input count differing from op_schema",
+        message="CPU operators whose inputs differ from op_schema or whose op_schema names no signature",
         description=(
             "A replay unit (a CPU node that replay calls) records a number of inputs that differs from the "
-            "argument count of its op_schema. Replay may pass the wrong arguments, so a reviewer compares the "
-            "recorded inputs with the schema."
+            "argument count of its op_schema, or its op_schema holds no argument list. Replay may pass the wrong "
+            "arguments, so a reviewer compares the recorded inputs with the schema."
         ),
     )
     def arity_mismatch(self, index: TraceIndex) -> list[Hit]:

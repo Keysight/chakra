@@ -159,7 +159,7 @@ def grade(
     Sort graded hits into findings, notes and gaps; `say` words each hit.
 
     A use case may grade a rule above its global severity, so its hits
-    stay gaps even when the global severity is not one.
+    stay gaps even when the global severity is info or pass.
     """
     regraded = {rule_id for use_case in use_cases.values() for rule_id in use_case.severity}
     # Catalog order: the order of `rules`; a rule outside it goes last
@@ -172,7 +172,7 @@ def grade(
         if not lowers_impact(hit.severity):
             # Info and pass lower no use case impact; they only inform
             graded.notes.append(finding)
-        if rules[hit.rule].is_gap() or (hit.severity != PASSED and hit.rule in regraded):
+        if rules[hit.rule].is_gap() or hit.rule in regraded:
             graded.gaps.append(finding)
     return graded
 

@@ -47,8 +47,15 @@ def test_repeat_within_one_field_only(tmp_path) -> None:
 def test_cycle_counts_blocked_nodes_per_field(tmp_path) -> None:
     nodes = [node(1, (2,)), node(2, (1,)), node(3, (2,))]
     assert dag(tmp_path, nodes) == {"DAG005": 3}
-    # Opposite edges in different fields do not form a cycle
-    assert dag(tmp_path, [node(1, (2,)), node(2, (), (1,))]) == {}
+    # Opposite edges in different fields are no single-field cycle
+    assert "DAG005" not in dag(tmp_path, [node(1, (2,)), node(2, (), (1,))])
+
+
+def test_mixed_field_cycle_warns_once(tmp_path) -> None:
+    assert dag(tmp_path, [node(1, (2,)), node(2, (), (1,))]) == {"DAG006": 2}
+    # A loop inside one field stays DAG005 and is not repeated as DAG006
+    assert dag(tmp_path, [node(1, (2,)), node(2, (1,))]) == {"DAG005": 2}
+    assert dag(tmp_path, [node(1), node(2, (1,), (1,)), node(3, (2,))]) == {}
 
 
 def test_count_blocked_ignores_self_and_missing_parents() -> None:

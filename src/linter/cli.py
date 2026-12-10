@@ -24,10 +24,12 @@ LOG_LEVELS = ("debug", "info", "warning", "error", "critical")
 
 def collect_traces(paths: list[Path], recursive: bool = False) -> list[Path]:
     """Expand directories into their .et files, at any depth when recursive."""
-    pattern = "**/*.et" if recursive else "*.et"
+    pattern = "**/*" if recursive else "*"
     traces: list[Path] = []
     for path in paths:
-        traces.extend(sorted(path.glob(pattern)) if path.is_dir() else [path])
+        # The extension matches in any case, so a .ET trace is never skipped
+        found = [p for p in path.glob(pattern) if p.suffix.lower() == ".et" and not p.is_dir()]
+        traces.extend(sorted(found) if path.is_dir() else [path])
     return traces
 
 
@@ -155,6 +157,10 @@ def load_configuration(reference: str | None, settings: list[str]) -> tuple[dict
         return apply_overrides(shipped_rules(), settings), use_cases, ""
     path = resolve_use_case(reference)
     selected = load_use_case(path, shipped_rules())
+    # A file must not shadow a shipped use case by key, ID or name
+    for shipped in use_cases.values():
+        if selected.key != shipped.key and (selected.id == shipped.id or selected.name == shipped.name):
+            raise RuleConfigError(f"use case file {path}: id {selected.id!r} or name {selected.name!r} is already used")
     rules = apply_overrides(shipped_rules(), [*load_rule_settings(path), *settings])
     return rules, {**use_cases, selected.key: selected}, selected.key
 
@@ -186,11 +192,11 @@ def write_outputs(
     """Write the CLI file and the report; return False when a write fails."""
     try:
         if args.cli_output:
-            args.cli_output.write_text(CLI_FORMATS[args.cli_format](results, rules) + "\n")
+            args.cli_output.write_text(CLI_FORMATS[args.cli_format](results, rules) + "\n", encoding="utf-8")
         if args.report_output:
             report = REPORT_FORMATS[args.report_format](results, rules)
             if show_cli:
-                args.report_output.write_text(report + "\n")
+                args.report_output.write_text(report + "\n", encoding="utf-8")
             else:
                 print(report)
     except OSError as exc:
@@ -204,6 +210,11 @@ def main(argv: list[str] | None = None) -> int:
     """Run the linter; return 0 suitable or review, 1 not suitable, 2 on bad usage."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    # A console that cannot encode a symbol prints a placeholder, not a crash
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure:
+            reconfigure(errors="replace")
     logging.basicConfig(level=args.log_level.upper(), format="%(levelname)s: %(message)s", force=True)
     require_scan_arguments(parser, args)
 
@@ -229,8 +240,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {problem}", file=sys.stderr)
         return 2
     traces = collect_traces(args.paths, args.recursive)
-    if not traces:
-        print("error: no .et traces found; check the paths or add --recursive", file=sys.stderr)
+    # A folder with no trace cannot be vouched for, even beside a good one
+    empty = [p for p in args.paths if p.is_dir() and not collect_traces([p], args.recursive)]
+    if not traces or empty:
+        where = ", ".join(map(str, empty)) if empty else "the given paths"
+        print(f"error: no .et traces found in {where}; check the paths or add --recursive", file=sys.stderr)
         return 2
     jobs = args.jobs if args.jobs > 0 else default_jobs()
     results = lint_traces(traces, rules, use_cases, color, show_cli, jobs, gate)

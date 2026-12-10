@@ -19,6 +19,9 @@ class TraceOrigin(Enum):
 # Attributes that only PyTorch-derived traces carry
 PYTORCH_MARKERS = ("rf_id", "tid")
 
+# Header attributes that a converter writes into generated traces too
+GENERATED_HEADER_ATTRS = frozenset({"version", "schema", "input_file"})
+
 # Attribute of a node that ran on a device stream
 STREAM_ATTR = "stream"
 

@@ -45,7 +45,7 @@ chakra_linter traces/ --use-case replay --report-output report.md
 |-----------|---------|
 | `0` | The chosen use case grades every trace `READY` or `REVIEW`. |
 | `1` | At least one trace is `NOT SUITABLE` for the chosen use case. |
-| `2` | The run cannot gate: no `--use-case`, an unknown use case, an unreadable use case file, a missing input path, no `.et` trace found, or an output folder that does not exist. |
+| `2` | The run cannot gate: no `--use-case`, an unknown use case, an unreadable use case file, a missing input path, no `.et` trace found, an input folder that holds no `.et` trace, a use case file that reuses a shipped ID or name, or an output folder that does not exist. |
 
 - `REVIEW` does not gate. A person decides.
 - An `error` finding that the chosen use case does not list never changes the exit code.

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, cast
 from chakra.schema.protobuf.et_def_pb2 import GlobalMetadata, Node
 from chakra.src.third_party.utils.protolib import openFileRd
 
-from .origin import TraceOrigin, infer_origin
+from .origin import GENERATED_HEADER_ATTRS, TraceOrigin, infer_origin
 from .rule_config import Rule
 from .rule_family import RuleFamily
 
@@ -165,7 +165,7 @@ class TraceIndex:
     def origin(self) -> TraceOrigin:
         """Tell how the trace was produced, from its header and attribute names."""
         # The schema version is information only: generators write it too
-        return infer_origin(self.attr_bits, any(name != "version" for name in self.header))
+        return infer_origin(self.attr_bits, any(name not in GENERATED_HEADER_ATTRS for name in self.header))
 
     def value(self, name: str, node_id: int, default: object = None) -> Any:
         """Return the stored value of an attribute on a node, or `default`."""
@@ -206,6 +206,33 @@ class TraceIndex:
         """Tell whether the node carries the named attribute."""
         bit = self.attr_bits.get(name)
         return bit is not None and bool(self.attr_mask[node_id] >> bit & 1)
+
+
+def read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    """Decode one varint at pos; return it and the next position."""
+    value = shift = 0
+    while True:
+        byte = buf[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, pos
+        shift += 7
+
+
+def is_header_wire(buf: bytes) -> bool:
+    """Tell whether every top-level field is a length-delimited version or attr."""
+    pos = 0
+    try:
+        while pos < len(buf):
+            tag, pos = read_varint(buf, pos)
+            if tag & 7 != 2 or tag >> 3 not in (1, 2):
+                return False
+            size, pos = read_varint(buf, pos)
+            pos += size
+    except IndexError:
+        return False
+    return pos == len(buf)
 
 
 class IndexBuilder:
@@ -334,8 +361,9 @@ class IndexBuilder:
             if len(buf) < size:
                 raise EOFError("trace ends inside the metadata header")
             metadata.ParseFromString(buf)
-            # A first message with no metadata field is a node: the header is missing
-            if not metadata.ListFields():
+            # A node starts with a varint field, so a first message that is not
+            # all length-delimited fields 1 and 2 is a node: the header is missing
+            if not metadata.ListFields() or not is_header_wire(buf):
                 raise ValueError("trace has no metadata header; the first message is not one")
         index.header = {a.name: _value(a) for a in metadata.attr}
         # The version is a field of the message, not an attribute

@@ -9,7 +9,7 @@ from chakra.src.linter.linter_config import load_rule_settings
 from chakra.src.linter.rule_config import RuleConfigError, apply_overrides
 from families import node, write_trace
 
-HEAD = 'id = "SUI001"\nname = "Replay"\ndescription = "Replay text."\n'
+HEAD = 'id = "SUI900"\nname = "Probe"\ndescription = "Probe text."\n'
 
 
 def test_each_field_can_be_set() -> None:

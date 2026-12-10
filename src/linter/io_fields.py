@@ -14,7 +14,7 @@ def literal_list(text: str) -> list | None:
     """Parse a Python literal list; None when it is not one."""
     try:
         value = ast.literal_eval(text)
-    except (ValueError, SyntaxError, MemoryError, RecursionError):
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
         return None
     return value if isinstance(value, list) else None
 
@@ -26,7 +26,7 @@ def parse_io(text: str) -> list | None:
     # Fields are Python literals; the C JSON parser is 3x faster when it fits
     try:
         value = json.loads(text.replace("'", '"'))
-    except ValueError:
+    except (ValueError, RecursionError):
         # Slow path: embedded quotes break the JSON swap; cache repeats only
         return literal_list(text)
     return value if isinstance(value, list) else None
