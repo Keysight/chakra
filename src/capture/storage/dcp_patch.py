@@ -62,9 +62,7 @@ from ._state import capture_suppressed, get_rank
 
 _ORIG_DCP_SAVE: Any = None
 _INSTALLED = False
-# Monotonic per-install counter, mirroring torch_save_patch's. Format
-# "dcp_save:N" so the emitting hook stays grep-able in a trace that may carry
-# both kinds of checkpoint.
+# Module-level counter; ids are "dcp_save:N".
 _CHECKPOINT_COUNTER = itertools.count()
 
 # DCP names each rank's shard "__<rank>_<n>.distcp" (filesystem.py
@@ -139,8 +137,7 @@ def install_dcp_patch() -> bool:
     """
     Patch both the package attribute and the module that defines it.
 
-    Patch both the package attribute and the module that defines it, so a
-    caller that imported `save` from either one is covered.
+    A caller that imported `save` from either one is covered.
 
     Return True when this call installed the patch, False when it was installed before.
     """

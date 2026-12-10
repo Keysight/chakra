@@ -3,8 +3,7 @@
 """
 Track the current batch_id and the per-worker profile state of a DataLoader.
 
-Tracks current batch_id by wrapping DataLoader.__iter__, and provides
-the per-worker ``profile()`` init function used by the pre-spawn
+The per-worker ``profile()`` init function belongs to the pre-spawn
 architecture (each worker gets its own host trace + chrome trace).
 
 Two coupled monkey-patches are installed by ``install_dataloader_tracker``:
@@ -150,19 +149,11 @@ def _wrapped_iter(self: DataLoader):
             batch_position.iterator = self._iterator_number
             batch_position.task = self._epoch_seq
             if self._epoch_seq == 0:
-                # Recipe + iter markers ride the first __next__ rather than loader
-                # construction or iter(): the loader is typically built (and its
-                # workers pre-spawned) before the main profiler/observer is active,
-                # so a record_function emitted there would not be captured. The
-                # first __next__ is the earliest point the loader runs under the
-                # live observer. Recipe is one-shot per loader; iter is per epoch --
-                # the per-epoch _epoch_seq==0 (a fresh iterator per epoch) is what
-                # makes iter fire once each epoch.
-                # A warm-up epoch before the profiler does not use up the recipe: it waits for a profiler.
+                # Emit on first __next__: construction/iter() usually run before the
+                # profiler. Recipe is one-shot per loader (waits for a live profiler);
+                # iter fires once per epoch via _epoch_seq==0.
                 if not getattr(self._loader, "_chakra_capture_recipe_emitted", False) and _emit._profiler_active():
-                    # recipe_b64 returns base64 (not raw JSON): the name is serialized
-                    # unescaped into the host/chrome trace JSON, and JSON's '"' would
-                    # corrupt them.
+                    # recipe_b64: raw JSON quotes would corrupt the host/chrome name.
                     emit_batch(dl_kind="recipe", loader=self._loader_number, recipe_b64=recipe_b64(self._loader))
                     self._loader._chakra_capture_recipe_emitted = True
                 emit_batch(
@@ -224,8 +215,7 @@ def _patched_worker_loop(*args, **kwargs):
     """
     Run the original worker loop, then finalize the worker's profile state.
 
-    Invoke the original worker loop, then finalize the worker's
-    profile state BEFORE returning. After the loop returns, PyTorch's
+    The profile state is finalized BEFORE returning. After the loop returns, PyTorch's
     DataLoader harness calls ``os._exit()`` which skips Python
     ``atexit``, so this wrapper is the last reliable moment we have to
     flush the host JSON and export the kineto chrome trace.
@@ -288,11 +278,8 @@ def _patched_worker_loop(*args, **kwargs):
     try:
         return _ORIG_WORKER_LOOP(*args, **kwargs)
     finally:
-        # 1) stop_trace finalizes kineto (sets prof.profiler.kineto_results
-        #    via the autograd-profile's __exit__) AND disables the ET
-        #    observer, but does NOT call unregister_callback (the slow
-        #    inductor-importing path). That's the high-level stop()'s
-        #    job, which we deliberately skip.
+        # 1) stop_trace: finalize kineto + disable ET observer; skip stop()
+        #    (that path imports inductor).
         try:
             if _WORKER_PROFILE is not None:
                 _WORKER_PROFILE.stop_trace()  # type: ignore[attr-defined]
@@ -302,7 +289,7 @@ def _patched_worker_loop(*args, **kwargs):
                 RuntimeWarning,
                 stacklevel=2,
             )
-        # 2) Now kineto_results is set; export_chrome_trace can save it.
+        # 2) export_chrome_trace needs the kineto results that stop_trace set.
         try:
             if _WORKER_PROFILE is not None and _WORKER_DEVICE_PATH is not None:
                 _WORKER_PROFILE.export_chrome_trace(_WORKER_DEVICE_PATH)  # type: ignore[attr-defined]
@@ -312,17 +299,8 @@ def _patched_worker_loop(*args, **kwargs):
                 RuntimeWarning,
                 stacklevel=2,
             )
-        # 3) Finalize the host JSON via C primitives (writes closing
-        #    brackets, releases ObserverManager singleton) — ONLY when this
-        #    worker registered its OWN observer (make_worker_init_fn ran).
-        #    A worker that merely INHERITED the main process's observer via
-        #    fork — e.g. a framework that builds its own DataLoader without our
-        #    worker_init_fn (NeMo/Megatron use num_workers>0) while the main
-        #    process armed an ETObserver before the fork — must NOT call these:
-        #    disabling/removing the inherited observer dumps it into the MAIN
-        #    process's host JSON, appending a second partial trace after the
-        #    main process's own dump, which fails to parse ("Extra data").
-        #    The main process finalizes its observer itself.
+        # 3) Close the host JSON only if this worker registered its own observer.
+        #    Removing an inherited one corrupts main's host JSON ("Extra data").
         if _WORKER_PROFILE is not None:
             with suppress(Exception):
                 _disable_execution_trace_observer()
@@ -372,17 +350,9 @@ class _WorkerInitFn:
     A worker that records no storage data (see ``_patched_worker_loop``) writes no file:
     ``__call__`` returns at once.
 
-    For this to register cleanly, the workload must pre-spawn workers
-    (call ``iter(loader)``) BEFORE registering main's ETObserver:
-    workers fork with empty C state and each registers in its own
-    process; main then registers its own observer and the C-state
-    inheritance issue is sidestepped.
-
-    Worker exit cleanup happens in the wrapped ``_worker_loop`` (set
-    up by ``install_dataloader_tracker``); that wrapper flushes the
-    ETObserver via C primitives before the worker process exits via
-    ``os._exit()``. We do NOT use ``atexit`` because PyTorch's worker
-    harness skips Python atexit handlers.
+    The workload must pre-spawn workers (call ``iter(loader)``) BEFORE registering
+    main's ETObserver (see the module docstring). Exit cleanup happens in the wrapped
+    ``_worker_loop``.
 
     Defined at module top level so it pickles (closures over locals do not).
     Workers still need the ``fork`` start method: with ``spawn`` or ``forkserver``
@@ -393,11 +363,7 @@ class _WorkerInitFn:
 
     def __init__(self, output_dir: str, rank: int = 0) -> None:
         self._output_dir = output_dir
-        # Rank captured in the MAIN process (see make_worker_init_fn). A forked
-        # worker loses the rank_tracker thread-local, so get_rank() is None here
-        # — using the captured value keeps the worker's host JSON labeled with
-        # its true rank instead of defaulting to 0 on non-zero ranks.
-        self._rank = rank
+        self._rank = rank  # captured in main; see make_worker_init_fn
 
     def __call__(self, worker_id: int) -> None:
         global _WORKER_PROFILE, _WORKER_DEVICE_PATH
@@ -406,16 +372,13 @@ class _WorkerInitFn:
         out = Path(self._output_dir)
         out.mkdir(parents=True, exist_ok=True)
         rank = self._rank
-        # The worker inherited the loader number and the iterator number from the iter() call that forked it.
+        # Loader/iterator numbers come from the iter() that forked this worker.
         name = f"rank{rank}_l{batch_position.loader}_i{batch_position.iterator}_w{worker_id}.json"
         host_path = out / f"host_{name}"
         device_path = out / f"device_{name}"
 
-        # Make worker_id available to _emit so the worker's
-        # chakra_global_metadata region carries it.
         set_worker_id(worker_id)
-
-        marks.scope("rank", rank=rank)  # Register this worker process's global rank with the mark listeners
+        marks.scope("rank", rank=rank)
 
         et = ExecutionTraceObserver()
         et.register_callback(str(host_path))
@@ -426,8 +389,7 @@ class _WorkerInitFn:
         )
         prof.__enter__()
 
-        # Held alive for the worker's lifetime; read by
-        # _patched_worker_loop just before the worker process exits.
+        # Kept for _patched_worker_loop at worker exit.
         _WORKER_PROFILE = prof
         _WORKER_DEVICE_PATH = str(device_path)
 

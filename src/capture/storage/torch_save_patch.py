@@ -24,10 +24,9 @@ from ._state import (
 _ORIG_SAVE: Any = None
 _ORIG_LOAD: Any = None
 _INSTALLED = False
-# Monotonic per-install counter so each torch.save call gets a unique
-# checkpoint_id even when multiple saves go to the same path. itertools.count
-# is thread-safe under CPython's GIL. Format: "torch_save:N" so the source
-# is grep-able and won't collide with future DCP-emitted ids.
+# Module-level counter so each torch.save call gets a unique checkpoint_id
+# even when multiple saves go to the same path. itertools.count is thread-safe
+# under CPython's GIL. Format: "torch_save:N" so the source is grep-able.
 _CHECKPOINT_COUNTER = itertools.count()
 
 
@@ -52,9 +51,8 @@ def _patched_save(obj, f, *args, **kwargs):
     cid = f"torch_save:{next(_CHECKPOINT_COUNTER)}"
     # Bracket the save in a checkpoint_region with a child typed fs_op=write
     # region so any nested storage events from torch.serialization appear as
-    # descendants in the dep graph. checkpoint_id stamps all three so the
-    # a converter can
-    # GROUP BY checkpoint_id even when the same path is overwritten.
+    # descendants in the dep graph.
+    # checkpoint_id stamps all three so a converter can group by it when a path is overwritten.
     try:
         with (
             checkpoint_region(uri=uri, func="torch.save", checkpoint_id=cid),
@@ -81,8 +79,8 @@ def _patched_load(f, *args, **kwargs):
         size = os.path.getsize(path)
     except OSError:
         size = -1
-    # Bracket the load so any nested file ops (the proxy's reads, etc.) are
-    # children of this region in the dep graph.
+    # Nested file ops are suppressed (suppress_capture below); this region
+    # stands for the whole load.
     with (
         storage_op_region(
             storage_level="fs", fs_op="read", func="torch.load", pathname=f"file://{path}", size_bytes=size

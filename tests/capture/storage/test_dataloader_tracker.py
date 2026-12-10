@@ -52,7 +52,6 @@ def test_batch_id_increments_across_iterations():
             pass
     finally:
         uninstall_dataloader_tracker()
-    # We expect batch_id to have been 0 for first 4 items, 1 for next 4.
     batch_ids = [b for _, b in seen_inside]
     assert batch_ids == [0, 0, 0, 0, 1, 1, 1, 1], seen_inside
 

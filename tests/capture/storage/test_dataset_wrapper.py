@@ -47,8 +47,7 @@ def test_wrap_emits_canonical_getitem_region(monkeypatch):
     ds = wrap_dataset(_Toy())
     out = ds[3]
     assert int(out.item()) == 3
-    # Canonical getitem marker: dl_kind=getitem + the sample idx (worker_id lives
-    # on the enclosing batch_produce, not the getitem).
+    # Canonical getitem marker: dl_kind=getitem + the sample idx.
     assert any("batch|dl_kind=getitem" in n for n in captured), captured
     assert any("idx=3" in n for n in captured), captured
     # func attr names the user dataset's __getitem__ method qualified with

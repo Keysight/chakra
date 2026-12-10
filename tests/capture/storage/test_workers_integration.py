@@ -690,7 +690,7 @@ def test_spawn_workers_record_nothing_and_warn(tmp_path):
 
 
 # The converter removes the process root and the worker_proc nodes (they have no data dependency). It keeps the
-# ctrl_deps of their children, so those ctrl_deps name a node that is not in the file. That is how the converter works.
+# ctrl_deps of their children, so those ctrl_deps name a node that is not in the file.
 _REMOVED_ROOT_PREFIXES = (PROCESS_ANNOTATION, "[chakra_capture|worker_proc")
 
 

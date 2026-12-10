@@ -117,11 +117,12 @@ def get_worker_id() -> int | None:
     return _local.worker_id
 
 
-# Module-local op_id counter — assigned to each storage_op_region call.
+# Module-local op_id counter — assigned to each storage_op_region, batch_region
+# and checkpoint_region call.
 # Process-local; workers fork after this is initialized so each worker
-# starts fresh from whatever value the parent had at fork time. That's
-# fine — workers and main never share IDs because (worker_id, op_id)
-# is the key a mark listener should use, not op_id alone.
+# starts fresh from whatever value the parent had at fork time. Workers and
+# main never share IDs because (worker_id, op_id) is the key a mark listener
+# should use, not op_id alone.
 _op_id_counter = _itertools.count()
 
 

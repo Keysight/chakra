@@ -94,7 +94,6 @@ def test_merge_per_rank_keeps_workers_as_sibling_thread_roots(tmp_path):
     # Total: main(2) + worker0(4: proc + thread + 2 events) + worker1(4) = 10
     assert len(nodes) == 10, [n["name"] for n in nodes]
 
-    # All ids unique.
     ids = [n["id"] for n in nodes]
     assert len(set(ids)) == len(ids), f"duplicate ids: {ids}"
 

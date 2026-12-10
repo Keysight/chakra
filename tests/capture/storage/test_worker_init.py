@@ -62,7 +62,6 @@ def test_worker_init_fn_registers_observer_at_per_worker_path(
     monkeypatch,
 ):
     fake_et, fake_prof = _patch_for_worker_init(monkeypatch)
-    # Reset the module-level globals before exercising __call__.
     monkeypatch.setattr("chakra.src.capture.storage.dataloader_tracker._WORKER_PROFILE", None, raising=False)
     monkeypatch.setattr("chakra.src.capture.storage.dataloader_tracker._WORKER_DEVICE_PATH", None, raising=False)
 

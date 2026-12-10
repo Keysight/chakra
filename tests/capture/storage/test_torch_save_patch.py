@@ -44,7 +44,6 @@ def test_save_emits_checkpoint_and_storage_write(monkeypatch, tmp_path):
         uninstall_torch_save_patch()
     assert any(n.startswith("checkpoint|") for n in captured), captured
     assert any(n.startswith("storage_op|storage_level=fs|fs_op=write|") for n in captured), captured
-    # func attr identifies the high-level call.
     assert any("func=torch.save" in n for n in captured if n.startswith("checkpoint|")), captured
     assert any("func=torch.save" in n for n in captured if n.startswith("storage_op|storage_level=fs|fs_op=write|")), (
         captured
@@ -69,7 +68,6 @@ def test_install_then_uninstall_is_idempotent():
     install_torch_save_patch()
     uninstall_torch_save_patch()
     uninstall_torch_save_patch()
-    # No exception raised.
 
 
 @pytest.fixture

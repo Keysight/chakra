@@ -17,7 +17,6 @@ def test_enable_then_disable_is_idempotent():
 
 
 def test_enable_records_hint_for_emitters(monkeypatch):
-    # The overlay holds the backend hint as a module-level const consumed by emitters.
     enable_storage_capture(backend_hint="nvmeof_tcp", target="192.0.2.10:4420")
     try:
         from chakra.src.capture.storage.enable import current_backend_hint, current_target
@@ -49,7 +48,7 @@ def test_backend_hint_emits_one_global_metadata_region(monkeypatch, tmp_path):
     enable_storage_capture(backend_hint="nvmeof_tcp", target="192.0.2.10:4420")
     try:
         target = tmp_path / "ckpt.pt"
-        # Two saves — should still emit only ONE global metadata region.
+        # Two saves, to show the metadata is not repeated.
         torch.save({"x": torch.zeros(2)}, target.as_posix())
         torch.save({"x": torch.zeros(2)}, target.as_posix())
     finally:
@@ -58,12 +57,11 @@ def test_backend_hint_emits_one_global_metadata_region(monkeypatch, tmp_path):
     metadata_regions = [n for n in captured if n.startswith("chakra_global_metadata|")]
     storage_regions = [n for n in captured if n.startswith("storage_op|") or n.startswith("checkpoint|")]
 
-    # Exactly one global metadata region, even across multiple saves.
     assert len(metadata_regions) == 1, f"expected 1 metadata region, got {metadata_regions}"
     assert "backend_type=nvmeof_tcp" in metadata_regions[0]
     assert "target=192.0.2.10:4420" in metadata_regions[0]
 
-    # Per-region names must NOT carry backend_type/target — that's the whole point.
+    # Per-region names must NOT carry backend_type/target.
     for n in storage_regions:
         assert "backend_type=" not in n, f"per-region backend_type leaked: {n}"
         assert "target=" not in n, f"per-region target leaked: {n}"
@@ -105,7 +103,6 @@ def test_rank_and_world_size_emitted_into_global_metadata(monkeypatch, tmp_path)
     metadata_regions = [n for n in captured if n.startswith("chakra_global_metadata|")]
     storage_regions = [n for n in captured if n.startswith("storage_op|") or n.startswith("checkpoint|")]
 
-    # rank + world_size present in the single metadata region.
     assert len(metadata_regions) == 1, metadata_regions
     assert "rank=2" in metadata_regions[0]
     assert "world_size=4" in metadata_regions[0]
@@ -174,7 +171,6 @@ def test_no_global_metadata_region_when_no_hint(monkeypatch, tmp_path):
 
     metadata_regions = [n for n in captured if n.startswith("chakra_global_metadata|")]
     assert metadata_regions == [], f"unexpected metadata: {metadata_regions}"
-    # Per-region names should still fire.
     storage_regions = [n for n in captured if n.startswith("storage_op|") or n.startswith("checkpoint|")]
     assert len(storage_regions) >= 1
 
