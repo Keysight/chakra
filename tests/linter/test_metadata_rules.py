@@ -145,6 +145,6 @@ def test_a_trace_cut_inside_a_node_reports_met009(tmp_path, cut) -> None:
 def test_a_trace_without_capture_evidence_reads_as_generated() -> None:
     hits, _ = run(MetadataRules(frozenset(f"MET0{n:02d}" for n in range(1, 14))), [node(1)], {})
     assert [h.rule for h in hits] == ["MET014"]
-    for evidence in ({"rf_id": 1}, {"stream": 0}):
-        hits, _ = run(MetadataRules(frozenset(f"MET0{n:02d}" for n in range(1, 14))), [node(1, **evidence)], {})
+    for evidence in (node(1, rf_id=1), node(1, stream=0)):
+        hits, _ = run(MetadataRules(frozenset(f"MET0{n:02d}" for n in range(1, 14))), [evidence], {})
         assert hits == []
