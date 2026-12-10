@@ -60,6 +60,7 @@ def spec(kinds: tuple, parented: tuple, captured: bool) -> dict:  # noqa: C901
     cpu = {i for i in ids if kind[i] in CPU_KINDS}
     schema = {i for i in cpu if KINDS[kind[i]][1]}
     parents_of_cpu = {parent[i] for i in cpu if parent[i] is not None}
+    parents_of_all = {p for p in parent.values() if p is not None}
     units, missing = [], []
     for i in sorted(cpu):
         up = parent[i]
@@ -79,21 +80,26 @@ def spec(kinds: tuple, parented: tuple, captured: bool) -> dict:  # noqa: C901
             missing.append(i)
     found: dict = {}
     if missing:
-        # OPS005 takes the place of OPS001 when no operator has a schema
-        found["OPS001" if len(missing) < len(units) else "OPS005"] = (len(missing), len(units))
+        # OPS005 takes the place of OPS001 when most replay units lack a schema
+        found["OPS005" if len(missing) / len(units) > 0.5 else "OPS001"] = (len(missing), len(units))
     elif not units:
         comp = [i for i in ids if KINDS[kind[i]] is not None]
         # OPS006 takes the place of OPS003 in a synthetic trace
         found["OPS003" if captured else "OPS006"] = (len(comp), len([i for i in comp if KINDS[kind[i]][1]]))
     for rule in ("OPS007", "OPS008", "OPS009"):
         count = sum(1 for i in units if i in schema and KINDS[kind[i]][5] == rule)
+        # OPS010 takes the place of OPS009 when most replay units record no I/O
+        if rule == "OPS009" and count / max(len(units), 1) > 0.5:
+            rule = "OPS010"
         if count:
             found[rule] = (count, len(units))
     gpu = [i for i in ids if kind[i] in ("gpu_kernel", "gpu_idle")]
     if gpu:
         found["OPS002"] = (len(gpu), len(gpu))
-    if captured and "gpu_idle" in kind.values():
-        found["OPS004"] = (list(kind.values()).count("gpu_idle"),)
+    # A wrapper with a child takes its cost from the child; only idle leaves count
+    idle_leaves = [i for i in ids if kind[i] == "gpu_idle" and i not in parents_of_all]
+    if captured and idle_leaves:
+        found["OPS004"] = (len(idle_leaves),)
     return found
 
 
@@ -107,7 +113,7 @@ def hits_of(kinds: tuple, parented: tuple, captured: bool = True) -> dict:
             out[h.rule] = (v["count"], v["total"])
         elif h.rule in ("OPS003", "OPS006"):
             out[h.rule] = (v["total"], v["schema"])
-        elif h.rule == "OPS002" or h.rule in {"OPS007", "OPS008", "OPS009"}:
+        elif h.rule == "OPS002" or h.rule in {"OPS007", "OPS008", "OPS009", "OPS010"}:
             out[h.rule] = (v["count"], v["total"])
         else:
             out[h.rule] = (v["count"],)
@@ -133,13 +139,15 @@ def test_io_checks_cover_only_the_outermost_schema_node() -> None:
 
 
 def test_ops001_reports_one_hit_per_operator_family_with_first_node() -> None:
-    # Node 3 has a schema, so the gap is partial and OPS001 applies
+    # Most units have a schema, so the gap is partial and OPS001 applies
     hits, _ = run(
         ReplayRules(),
         [
             node(1, COMP_NODE, 5, "a_b_c_1", is_cpu_op=True),
             node(2, name="x::y", is_cpu_op=True),
             node(3, name="ok", is_cpu_op=True, op_schema="aten::ok() -> ()"),
+            node(4, name="ok", is_cpu_op=True, op_schema="aten::ok() -> ()"),
+            node(5, name="ok", is_cpu_op=True, op_schema="aten::ok() -> ()"),
         ],
     )
     by_family = {h.values["family"]: (h.values["count"], h.ids) for h in hits if h.rule == "OPS001"}
@@ -154,7 +162,7 @@ def test_ops003_samples_compute_nodes_else_the_first_type() -> None:
 
 
 @pytest.mark.parametrize(
-    "off", ["OPS001", "OPS002", "OPS003", "OPS004", "OPS005", "OPS006", "OPS007", "OPS008", "OPS009"]
+    "off", ["OPS001", "OPS002", "OPS003", "OPS004", "OPS005", "OPS006", "OPS007", "OPS008", "OPS009", "OPS010"]
 )
 def test_disabled_rule_emits_nothing(off) -> None:
     kinds = ("cpu_bad_io", "cpu_arity", "cpu_no_io", "cpu_bare", "gpu_idle")
@@ -188,3 +196,44 @@ def test_io_counts_match_the_parsed_lengths(values, shapes, types, expected) -> 
 def test_a_parent_cycle_ends_the_schema_walk(parents) -> None:
     """A cyclic or self parent finds no schema ancestor and does not loop."""
     assert not has_schema_ancestor(1, parents, {1, 2}, set(), {})
+
+
+def unit(node_id: int, schema: str = SCHEMA, io: dict | None = OK_IO) -> object:
+    """Build a replay unit: a CPU operator with a schema and recorded I/O."""
+    built = node(node_id, COMP_NODE, 5, "op", is_cpu_op=True, op_schema=schema)
+    for field in (built.inputs, built.outputs):
+        if io:
+            field.values, field.shapes, field.types = io["values"], io["shapes"], io["types"]
+    return built
+
+
+def test_one_schema_among_many_unreplayable_operators_does_not_pass_as_a_warning() -> None:
+    nodes = [unit(1)] + [node(i, name="aten::relu", is_cpu_op=True) for i in range(2, 12)]
+    assert {h.rule for h in run(ReplayRules(), nodes)[0]} == {"OPS005"}
+    nodes = [unit(i) for i in range(1, 10)] + [node(10, name="aten::relu", is_cpu_op=True)]
+    assert {h.rule for h in run(ReplayRules(), nodes)[0]} == {"OPS001"}
+
+
+def test_most_replay_units_without_io_is_an_error_a_minority_a_warning() -> None:
+    nodes = [unit(i, io=None) for i in range(1, 8)] + [unit(8), unit(9)]
+    assert {h.rule for h in run(ReplayRules(), nodes)[0]} == {"OPS010"}
+    nodes = [unit(1, io=None)] + [unit(i) for i in range(2, 8)]
+    assert {h.rule for h in run(ReplayRules(), nodes)[0]} == {"OPS009"}
+
+
+def test_idle_compute_node_with_converter_empty_io_is_flagged() -> None:
+    # The converter writes "[]", not an empty string, for a node without I/O
+    idle = node(1, COMP_NODE, 0, "k", is_cpu_op=False)
+    for field in (idle.inputs, idle.outputs):
+        field.values, field.shapes, field.types = "[]", "[]", "[]"
+    hits, _ = run(ReplayRules(), [idle, node(2, COMP_NODE, 5, "k", is_cpu_op=False)], {"pid": 1})
+    assert [(h.rule, h.ids) for h in hits if h.rule == "OPS004"] == [("OPS004", [1])]
+
+
+def test_idle_wrapper_with_a_child_is_not_flagged() -> None:
+    # Thread roots and profiler steps carry no I/O and no duration; their children carry the cost
+    wrapper = node(1, COMP_NODE, 0, "ProfilerStep#1", is_cpu_op=True)
+    child = node(2, COMP_NODE, 0, "k", is_cpu_op=False)
+    child.ctrl_deps.append(1)
+    hits, _ = run(ReplayRules(), [wrapper, child], {"pid": 1})
+    assert [(h.rule, h.ids) for h in hits if h.rule == "OPS004"] == [("OPS004", [2])]

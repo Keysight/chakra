@@ -1,7 +1,5 @@
 """`--set` and the config file change rule fields for one run."""
 
-import logging
-
 import pytest
 from chakra.src.linter import cli, grading, linter
 from chakra.src.linter.catalog import shipped_rules
@@ -55,12 +53,10 @@ def test_selector_accepts_id_name_and_prefix() -> None:
         ("MET010.severity=info", "required"),
     ],
 )
-def test_unsupported_settings_warn_and_change_nothing(setting, text, caplog) -> None:
-    with caplog.at_level(logging.WARNING, logger="chakra_linter"):
-        rules = apply_overrides(shipped_rules(), [setting])
-    assert rules == shipped_rules()
-    assert [r.levelname for r in caplog.records] == ["WARNING"]
-    assert text in caplog.text and repr(setting) in caplog.text
+def test_unsupported_settings_are_config_errors(setting, text) -> None:
+    with pytest.raises(RuleConfigError, match=text) as caught:
+        apply_overrides(shipped_rules(), [setting])
+    assert repr(setting) in str(caught.value)
 
 
 def test_config_file_rule_tables_become_settings(tmp_path) -> None:
@@ -102,27 +98,29 @@ def test_config_file_settings_apply_and_command_line_wins(tmp_path, capsys) -> N
     assert line.split()[2] == "error"
 
 
-def test_a_required_rule_stays_enabled_in_the_config_file(tmp_path, capsys) -> None:
+def test_a_required_rule_in_the_config_file_stops_the_run(tmp_path, capsys) -> None:
     path = tmp_path / "linter.toml"
     path.write_text(HEAD + "[rules.MET009]\nenabled = false\n")
-    assert cli.main(["--list-rules", "--use-case", str(path)]) == 0
-    captured = capsys.readouterr()
-    assert "required" in captured.err
-    line = next(ln for ln in captured.out.splitlines() if ln.startswith("  MET009"))
-    assert line.split()[3] == "enabled"
+    assert cli.main(["--list-rules", "--use-case", str(path)]) == 2
+    assert "required" in capsys.readouterr().err
 
 
-def test_unsupported_setting_does_not_stop_a_run(capsys) -> None:
+def test_unsupported_setting_stops_the_run_before_any_scan(capsys) -> None:
     argv = ["--list-rules", "--set", "STO007.severity=loud", "--set", "DAG005.enabled=false"]
-    assert cli.main(argv) == 0
+    assert cli.main(argv) == 2
     captured = capsys.readouterr()
-    assert "WARNING: ignored setting 'STO007.severity=loud'" in captured.err
-    line = next(ln for ln in captured.out.splitlines() if ln.startswith("  DAG005"))
-    assert line.split()[3] == "disabled"  # the valid setting still applied
+    assert "STO007.severity=loud" in captured.err and captured.out == ""
+
+
+def test_a_misspelled_tightening_setting_fails_closed(tmp_path, capsys) -> None:
+    path = tmp_path / "strict.toml"
+    path.write_text(HEAD + '[rules.DAG006]\nseverity = "eror"\n')
+    assert cli.main([str(tmp_path), "--use-case", str(path)]) == 2
+    assert "DAG006.severity=eror" in capsys.readouterr().err
 
 
 def test_log_level_controls_what_is_shown(capsys) -> None:
-    quiet = ["--list-rules", "--set", "STO007.severity=loud", "--log-level", "error"]
+    quiet = ["--list-rules", "--set", "STO007.severity=info", "--log-level", "error"]
     assert cli.main(quiet) == 0
     assert capsys.readouterr().err == ""
     verbose = ["--list-rules", "--set", "STO007.severity=info", "--log-level", "INFO"]

@@ -36,7 +36,7 @@ class MetadataRules(RuleFamily):
     }
 
     # Rule IDs; each names the `@rule` that declares it
-    MET001 = "MET001"  # version: required, every trace
+    MET001 = "MET001"  # version: optional, no tool writes it
     MET002 = "MET002"  # schema
     MET003 = "MET003"  # pid
     MET004 = "MET004"  # time
@@ -49,6 +49,7 @@ class MetadataRules(RuleFamily):
     MET011 = "MET011"  # node type unknown to the schema
     MET012 = "MET012"  # node count of a readable trace
     MET013 = "MET013"  # node count per node type
+    MET014 = "MET014"  # no capture evidence: the trace reads as generated
 
     def __init__(self, disabled: Iterable[str] = ()) -> None:
         """Start with no unknown types."""
@@ -94,19 +95,24 @@ class MetadataRules(RuleFamily):
 
     @rule(
         MET001,
-        name="meta-missing-chakra-version",
-        severity=WARNING,
-        message="global metadata missing the Chakra schema version",
+        name="meta-missing-version",
+        severity=INFO,
+        message="global metadata version field carries no version",
         description=(
-            "The global metadata of the trace carries no Chakra schema version. Readers cannot tell which Chakra "
-            "schema wrote the trace, so no consumer can trust how to decode it. This is the only metadata "
-            "attribute that every trace must carry; the PyTorch attributes MET002 to MET006 apply to "
-            "PyTorch-derived traces. MET002 covers the PyTorch format string, not the Chakra version."
+            "The global metadata of the trace carries no value in the `version` field. The field is optional and "
+            "informational. The schema (`et_def.proto`, proto3) has no required fields, so an unset "
+            "`version` decodes as an empty string and is a valid message. No tool in this repository "
+            "reads the field. The PyTorch converter and the text converter never write it; only the "
+            "synthetic trace generator writes it, as the fixed string 1.0.0. The schema does not "
+            "document what the field holds: the Chakra schema version is the likely intent, not the "
+            "tracer version. The tracer version is in the `schema` attribute (MET002). The rule "
+            "informs and never lowers a verdict. A PyTorch-derived trace is exempt, because its "
+            "converter never writes the field."
         ),
     )
     def missing_version(self, index: TraceIndex) -> list[Hit]:
-        """Report a header that carries no schema version."""
-        if "version" not in index.header:
+        """Report a header that carries no schema version; the PyTorch converter writes none."""
+        if "version" not in index.header and index.origin is not TraceOrigin.PYTORCH:
             return [Hit(self.MET001, [], {})]
         return []
 
@@ -313,6 +319,25 @@ class MetadataRules(RuleFamily):
             Hit(self.MET013, [], {"type": self.type_name(t), "count": count})
             for t, count in index.type_counts.most_common()
         ]
+
+    @rule(
+        MET014,
+        name="meta-no-capture-evidence",
+        severity=INFO,
+        message="no capture evidence: no PyTorch marker, device stream or capture header; reads as generated",
+        description=(
+            "The trace carries no PyTorch attribute (rf_id, tid), no stream attribute and no capture header "
+            "attribute, so it reads as generated. The timing, device and operator checks skip a generated "
+            "trace, because generators omit that data by design. A damaged capture that lost its attributes "
+            "looks the same, so a use case that needs measured data grades this rule as an error; the others read "
+            "it as information."
+        ),
+    )
+    def no_capture_evidence(self, index: TraceIndex) -> list[Hit]:
+        """Report a trace that reads as generated."""
+        if index.error or not index.total or index.origin is not TraceOrigin.SYNTHETIC:
+            return []
+        return [Hit(self.MET014, [], {})]
 
     @staticmethod
     def type_name(node_type: int) -> str:

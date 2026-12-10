@@ -62,16 +62,21 @@ def test_the_rules_table_is_settings_not_a_use_case_key(tmp_path) -> None:
 
 
 def test_a_use_case_severity_loads(tmp_path) -> None:
-    text = f"{HEAD}[severity]\nTIM004 = 'error'\n"
+    text = f"{HEAD}[review]\nrules = ['TIM004']\n[severity]\nTIM004 = 'error'\n"
     assert load(tmp_path, text)["a"].severity == {"TIM004": "error"}
+
+
+def test_a_use_case_severity_on_an_unlisted_rule_is_rejected(tmp_path) -> None:
+    with pytest.raises(RuleConfigError, match="neither suitable nor review"):
+        load(tmp_path, f"{HEAD}[severity]\nTIM004 = 'error'\n")
 
 
 def test_a_use_case_severity_escalates_a_warning_end_to_end(tmp_path) -> None:
     path = write_trace(tmp_path / "t.et", [node(i) for i in (1, 2, 3)])
-    base = f"{HEAD.replace('Replay', 'Analysis')}[review]\nrules = ['MET001']\n"
+    base = f"{HEAD.replace('Replay', 'Analysis')}[review]\nrules = ['MET001']\n[severity]\nMET001 = 'warning'\n"
     plain = linter.lint_trace(path, use_cases=load(tmp_path, base, "analysis"))
     assert plain.status("analysis")[0] == "REVIEW"
-    strict = base.replace("[review]", "[suitable]") + "[severity]\nMET001 = 'error'\n"
+    strict = base.replace("[review]", "[suitable]").replace("'warning'", "'error'")
     result = linter.lint_trace(path, use_cases=load(tmp_path, strict, "analysis"))
     assert result.status("analysis")[0] == "NOT SUITABLE"
     assert result.causes("analysis") == ["MET001"]

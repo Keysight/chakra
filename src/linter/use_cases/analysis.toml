@@ -27,6 +27,7 @@ The verdict is the worst analysis verdict among the rules that fired; the report
 [suitable]
 rules = [
     "MET011", # error: schema-unknown-type
+    "MET014", # info: meta-no-capture-evidence
     "DAG001", # error: dag-duplicate-node
     "DAG002", # error: dag-dangling-dep
     "DAG003", # error: dag-self-dep
@@ -39,7 +40,7 @@ rules = [
 
 [review]
 rules = [
-    "MET001", # warning: meta-missing-chakra-version
+    "MET001", # info: meta-missing-version
     "MET002", # warning: meta-missing-pytorch-schema
     "MET003", # warning: meta-missing-pid
     "MET004", # warning: meta-missing-time
@@ -58,6 +59,7 @@ rules = [
     "COM004", # warning: comm-missing-pg-name
     "COM007", # warning: comm-zero-size
     "COM008", # error: comm-unknown-type
+    "COM010", # error: comm-negative-size
     "STO001", # error: sto-missing-info
     "STO002", # error: sto-payload-mismatch
     "STO003", # error: sto-unknown-level
@@ -78,5 +80,6 @@ rules = [
 ]
 
 [severity]
+MET014 = "error" # analysis reads measured data, which a generated trace lacks
 KIN001 = "error" # a device link is required
 TIM001 = "error" # no durations leave nothing to analyze

@@ -10,8 +10,8 @@ from chakra.src.linter.metadata_rules import MetadataRules
 from families import node, run, write_trace
 
 TIMES = (None, 5, 10, "late")  # start_ts or finish_ts: absent, early, late, text
-# The header tests leave out the integrity rules MET009 to MET013
-INTEGRITY = frozenset({"MET009", "MET010", "MET011", "MET012", "MET013"})
+# The header tests leave out the integrity rules MET009 to MET014
+INTEGRITY = frozenset({"MET009", "MET010", "MET011", "MET012", "MET013", "MET014"})
 # The integrity tests leave out the header rules MET001 to MET008
 HEADER = frozenset(f"MET00{n}" for n in range(1, 9))
 KNOWN = sorted(NodeType.DESCRIPTOR.values_by_number)[:3]
@@ -46,8 +46,8 @@ def test_every_header_matches_the_spec() -> None:
         for start, finish, pytorch in product(TIMES, TIMES, (False, True)):
             head = header(version, present, start, finish)
             want: dict[str, dict] = {}
-            # MET001: the version is required on every trace
-            if not version:
+            # MET001: info; the version is optional, and the PyTorch converter never writes it
+            if not version and not pytorch:
                 want["MET001"] = {}
             # MET002 to MET006: one rule per converter attribute; PyTorch only
             if pytorch:
@@ -140,3 +140,11 @@ def test_a_trace_cut_inside_a_node_reports_met009(tmp_path, cut) -> None:
     short.write_bytes(whole.read_bytes()[:-cut])
     index = IndexBuilder(short, families=[MetadataRules(HEADER)]).build()
     assert [h.rule for h in MetadataRules(HEADER).finish(index)] == ["MET009"]
+
+
+def test_a_trace_without_capture_evidence_reads_as_generated() -> None:
+    hits, _ = run(MetadataRules(frozenset(f"MET0{n:02d}" for n in range(1, 14))), [node(1)], {})
+    assert [h.rule for h in hits] == ["MET014"]
+    for evidence in ({"rf_id": 1}, {"stream": 0}):
+        hits, _ = run(MetadataRules(frozenset(f"MET0{n:02d}" for n in range(1, 14))), [node(1, **evidence)], {})
+        assert hits == []

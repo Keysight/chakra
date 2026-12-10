@@ -38,6 +38,7 @@ rules = [
     "COM006", # error: comm-missing-dst
     "COM007", # warning: comm-zero-size
     "COM008", # error: comm-unknown-type
+    "COM010", # error: comm-negative-size
     "STO001", # error: sto-missing-info
     "STO002", # error: sto-payload-mismatch
     "STO003", # error: sto-unknown-level
@@ -49,7 +50,7 @@ rules = [
 
 [review]
 rules = [
-    "MET001", # warning: meta-missing-chakra-version
+    "MET001", # info: meta-missing-version
     "MET002", # warning: meta-missing-pytorch-schema
     "MET008", # warning: meta-unsupported-pytorch-schema
     "KIN001", # warning: kineto-no-stream

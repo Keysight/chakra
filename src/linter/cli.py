@@ -13,10 +13,17 @@ from .catalog import shipped_rules
 from .grading import TraceResult, gate_exit_code
 from .inventory import rule_inventory, use_case_inventory
 from .linter import lint_trace
-from .linter_config import UseCase, load_rule_settings, load_use_case, resolve_use_case, shipped_use_cases
+from .linter_config import (
+    UseCase,
+    load_rule_settings,
+    load_use_case,
+    resolve_use_case,
+    shipped_use_cases,
+    without_regrades,
+)
 from .parallel import default_jobs
 from .reports import CLI_FORMATS, REPORT_FORMATS, stylish_block, stylish_summary
-from .rule_config import Rule, RuleConfigError, apply_overrides
+from .rule_config import Rule, RuleConfigError, apply_overrides, severity_pinned
 
 # Verbosity choices of --log-level, quietest last
 LOG_LEVELS = ("debug", "info", "warning", "error", "critical")
@@ -30,6 +37,37 @@ def collect_traces(paths: list[Path], recursive: bool = False) -> list[Path]:
         # The extension matches in any case, so a .ET trace is never skipped
         found = [p for p in path.glob(pattern) if p.suffix.lower() == ".et" and not p.is_dir()]
         traces.extend(sorted(found) if path.is_dir() else [path])
+    return traces
+
+
+def nested_traces(paths: list[Path]) -> list[Path]:
+    """List the .et traces below the subfolders of the given folders; a scan without --recursive skips them."""
+    nested: list[Path] = []
+    for path in paths:
+        if path.is_dir():
+            top = set(collect_traces([path]))
+            nested.extend(p for p in collect_traces([path], recursive=True) if p not in top)
+    return nested
+
+
+def find_traces(args: argparse.Namespace) -> list[Path] | None:
+    """Return the traces to grade; None, after an error message, when none can be vouched for."""
+    traces = collect_traces(args.paths, args.recursive)
+    # A trace in a subfolder must not go ungraded without a word
+    skipped = [] if args.recursive else nested_traces(args.paths)
+    if skipped:
+        print(
+            f"error: {len(skipped)} .et trace(s) in subfolders would go ungraded, such as {skipped[0]}; "
+            "add --recursive to grade them",
+            file=sys.stderr,
+        )
+        return None
+    # A folder with no trace cannot be vouched for, even beside a good one
+    empty = [p for p in args.paths if p.is_dir() and not collect_traces([p], args.recursive)]
+    if not traces or empty:
+        where = ", ".join(map(str, empty)) if empty else "the given paths"
+        print(f"error: no .et traces found in {where}; check the paths or add --recursive", file=sys.stderr)
+        return None
     return traces
 
 
@@ -85,14 +123,15 @@ def build_parser() -> argparse.ArgumentParser:
         dest="settings",
         metavar="ID.FIELD=VALUE",
         help="override a rule field for this run, for example STO007.severity=info; the ID may be a "
-        "name or prefix; fields: enabled, severity, message, exempt; repeatable; wins over the use case file",
+        "name or prefix; fields: enabled, severity, message, exempt; repeatable; wins over the use case file, "
+        "including its severity re-grades; an unusable setting exits 2",
     )
     parser.add_argument(
         "--log-level",
         type=str.lower,
         choices=LOG_LEVELS,
         default="warning",
-        help="verbosity of messages on stderr (default: %(default)s); settings the linter cannot honor log at warning",
+        help="verbosity of messages on stderr (default: %(default)s)",
     )
     parser.add_argument(
         "--jobs",
@@ -153,8 +192,11 @@ def lint_traces(
 def load_configuration(reference: str | None, settings: list[str]) -> tuple[dict[str, Rule], dict[str, UseCase], str]:
     """Return the rules, the use cases and the key of the use case that gates."""
     use_cases = shipped_use_cases()
+    # A --set severity wins over the severity re-grade of any use case
+    pinned = severity_pinned(shipped_rules(), settings)
     if not reference:
-        return apply_overrides(shipped_rules(), settings), use_cases, ""
+        rules = apply_overrides(shipped_rules(), settings)
+        return rules, {k: without_regrades(u, pinned) for k, u in use_cases.items()}, ""
     path = resolve_use_case(reference)
     selected = load_use_case(path, shipped_rules())
     # A file must not shadow a shipped use case by key, ID or name
@@ -162,7 +204,8 @@ def load_configuration(reference: str | None, settings: list[str]) -> tuple[dict
         if selected.key != shipped.key and (selected.id == shipped.id or selected.name == shipped.name):
             raise RuleConfigError(f"use case file {path}: id {selected.id!r} or name {selected.name!r} is already used")
     rules = apply_overrides(shipped_rules(), [*load_rule_settings(path), *settings])
-    return rules, {**use_cases, selected.key: selected}, selected.key
+    merged = {**use_cases, selected.key: selected}
+    return rules, {k: without_regrades(u, pinned) for k, u in merged.items()}, selected.key
 
 
 def require_scan_arguments(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -239,12 +282,8 @@ def main(argv: list[str] | None = None) -> int:
     if problem:
         print(f"error: {problem}", file=sys.stderr)
         return 2
-    traces = collect_traces(args.paths, args.recursive)
-    # A folder with no trace cannot be vouched for, even beside a good one
-    empty = [p for p in args.paths if p.is_dir() and not collect_traces([p], args.recursive)]
-    if not traces or empty:
-        where = ", ".join(map(str, empty)) if empty else "the given paths"
-        print(f"error: no .et traces found in {where}; check the paths or add --recursive", file=sys.stderr)
+    traces = find_traces(args)
+    if traces is None:
         return 2
     jobs = args.jobs if args.jobs > 0 else default_jobs()
     results = lint_traces(traces, rules, use_cases, color, show_cli, jobs, gate)

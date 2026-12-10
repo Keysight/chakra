@@ -33,14 +33,16 @@ def spec(options: list, header: bool) -> dict[str, int | None]:
     # No capture marker, no PyTorch attribute, no stream: a generated trace
     if not header and not streamed:
         return {}
-    if not streamed:
+    ids = set(range(1, len(options) + 1))
+    # Device nodes are those off the default stream; the rest are host nodes
+    device = {i: o[2] for i, o in enumerate(options, 1) if o is not None and o[0] != 0}
+    # A trace without a device node holds no device data, whatever streams it names
+    if not device:
         return {"KIN001": None}
     found: dict[str, int | None] = {}
-    ids = set(range(1, len(options) + 1))
-    # Device nodes are those off the default stream
-    device = [parents for stream, _, parents in streamed if stream != 0]
-    orphans = sum(not any(p in ids for p in parents) for parents in device)
-    multi = sum(sum(p in ids for p in parents) > 1 for parents in device)
+    host = ids - device.keys()
+    orphans = sum(not any(p in host for p in parents) for parents in device.values())
+    multi = sum(sum(p in host for p in parents) > 1 for parents in device.values())
     if orphans:
         found["KIN002"] = orphans
     if multi:
@@ -62,10 +64,21 @@ def test_every_small_trace_matches_the_spec(header) -> None:
             assert hits_of(list(options), header) == spec(list(options), header), options
 
 
+def test_a_host_only_trace_is_unlinked_even_when_every_node_names_stream_zero() -> None:
+    # The converter writes stream 0 on every CPU operator
+    assert hits_of([(0, 5, ()), (0, 5, (1,))], True) == {"KIN001": None}
+
+
+def test_a_device_node_under_a_device_node_has_no_host_parent() -> None:
+    options = [(0, 5, ()), (3, 5, (1,)), (3, 5, (2,))]
+    hits, _ = run(KinetoRules(), build(options), {"pid": 1})
+    assert {h.rule: h.ids for h in hits} == {"KIN002": [3]}
+
+
 def test_parent_defects_do_not_depend_on_durations() -> None:
     for duration in (0, 5):
         assert hits_of([(3, duration, (9,))], True) == {"KIN002": 1}
-        assert hits_of([(3, duration, (1, 2)), (0, duration, ())], True) == {"KIN003": 1}
+        assert hits_of([(3, duration, (2, 3)), (0, duration, ()), (0, duration, ())], True) == {"KIN003": 1}
 
 
 def test_sample_ids_for_each_rule() -> None:

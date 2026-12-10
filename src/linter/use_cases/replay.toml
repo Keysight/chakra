@@ -40,13 +40,15 @@ rules = [
     "STO005", # error: sto-unknown-op
     "STO012", # error: sto-data-op-undefined
     "OPS003", # error: op-schema-no-cpu
-    "OPS005", # error: op-schema-none
+    "OPS005", # error: op-schema-most-missing
+    "OPS006", # warning: op-schema-no-cpu-synthetic
     "OPS007", # error: io-malformed
+    "OPS010", # error: io-cpu-missing-most
 ]
 
 [review]
 rules = [
-    "MET001", # warning: meta-missing-chakra-version
+    "MET001", # info: meta-missing-version
     "MET002", # warning: meta-missing-pytorch-schema
     "MET008", # warning: meta-unsupported-pytorch-schema
     "COM001", # error: comm-no-device-data
@@ -57,13 +59,13 @@ rules = [
     "COM006", # error: comm-missing-dst
     "COM007", # warning: comm-zero-size
     "COM008", # error: comm-unknown-type
+    "COM010", # error: comm-negative-size
     "STO006", # warning: sto-open-no-path
     "STO007", # warning: sto-zero-size
     "STO008", # warning: sto-block-no-device
     "STO009", # warning: sto-block-zero-sectors
     "STO011", # warning: sto-page-zero-pages
     "OPS001", # warning: op-schema-missing
-    "OPS006", # warning: op-schema-no-cpu-synthetic
     "OPS008", # warning: io-schema-arity
     "OPS009", # warning: io-cpu-missing
     "ATT001", # warning: attr-missing-converter
@@ -72,3 +74,6 @@ rules = [
     "ATT004", # warning: attr-invalid-scope
     "ATT005", # warning: attr-backward-link
 ]
+
+[severity]
+OPS006 = "error" # replay has nothing to run, and a stripped capture looks the same

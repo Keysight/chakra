@@ -10,6 +10,7 @@
 ## Contents
 
 - [Quick start: Just lint my trace](#quick-start-just-lint-my-trace)
+- [Limits: What the linter cannot see](#limits-what-the-linter-cannot-see)
 - [How it works: From trace to use case verdict](#how-it-works-from-trace-to-use-case-verdict)
   - [Trace](#trace)
   - [Index](#index)
@@ -37,7 +38,8 @@
 chakra_linter traces/ --use-case replay --report-output report.md
 ```
 
-- The command grades every `.et` file under `traces/` and writes a Markdown report.
+- The command grades every `.et` file directly under `traces/` and writes a Markdown report.
+- `.et` files in subfolders are never skipped silently: the run stops with exit `2` unless `--recursive` is given, which grades them too.
 - `--use-case` names the use case that gates the run: `replay`, `simulator`, `analysis`, or the path of a use case `.toml` file.
 - The report still lists every shipped use case. Only the chosen one sets the exit code.
 
@@ -45,11 +47,23 @@ chakra_linter traces/ --use-case replay --report-output report.md
 |-----------|---------|
 | `0` | The chosen use case grades every trace `READY` or `REVIEW`. |
 | `1` | At least one trace is `NOT SUITABLE` for the chosen use case. |
-| `2` | The run cannot gate: no `--use-case`, an unknown use case, an unreadable use case file, a missing input path, no `.et` trace found, an input folder that holds no `.et` trace, a use case file that reuses a shipped ID or name, or an output folder that does not exist. |
+| `2` | The run cannot gate: no `--use-case`, an unknown use case, an unreadable use case file, a missing input path, no `.et` trace found, an input folder that holds no `.et` trace, `.et` files in subfolders without `--recursive`, a use case file that reuses a shipped ID or name, a `--set` or `[rules.<selector>]` setting the linter cannot honor (such as `severity = "eror"`), a `[severity]` entry for a rule the use case does not list, or an output folder that does not exist. |
 
 - `REVIEW` does not gate. A person decides.
 - An `error` finding that the chosen use case does not list never changes the exit code.
 - `--list-rules` and `--list-use-cases` need no `--use-case`.
+- `--set <selector>.severity=<level>` wins over the use case file, including its `[severity]` re-grades: a finding that prints as `info` never fails the gate.
+
+## Limits: What the linter cannot see
+
+- A trace cut at a message boundary reads as a shorter, complete trace. The format has no node count or end marker, so the linter cannot tell the two apart. Only a cut inside a message fails (`MET009`). Compare the node count in `MET012` with the count of the producer.
+- The PyTorch converter writes no Chakra `version` and no `start_time_micros`. `MET001` skips a PyTorch-derived trace for that reason, and `TIM004` reports only a trace in which some nodes have a start time and others do not.
+- Dependency `0` marks a thread root in real traces, so `DAG002` never reports it.
+- `MET001` has severity `info`. The `version` field of the global metadata is optional in the proto3 schema, no tool in the repository reads it, and only the synthetic trace generator writes it (as `1.0.0`). The schema does not define the value: the Chakra schema version is the likely intent, and the tracer version is in the `schema` attribute (`MET002`).
+- A trace with no PyTorch marker, no stream attribute and no capture header reads as generated. The timing, device and operator checks skip it, and `MET014` notes it. A damaged capture that lost its attributes looks the same, so analysis grades `MET014` as an error and replay grades `OPS006` as an error.
+- `KIN001` looks for nodes on a device stream (a stream other than 0), because the converter writes stream 0 on every CPU operator. A genuine CPU-only capture fails it; disable `KIN001` for such captures.
+- `OPS004` skips a compute node with children, such as a thread root or a profiler step, because the children carry its cost.
+- Share-based rules grade on the majority: `OPS005` and `OPS010` fire when more than half of the replay units lack a schema or I/O, `COM001` when device communication nodes number fewer than half of the host-side calls, and `TIM001` when every node of a type (above 5% of the nodes) or every device node has zero duration.
 
 ## How it works: From trace to use case verdict
 
@@ -171,8 +185,8 @@ chakra_linter traces/ --use-case replay --report-output report.md
 2. Fill in the stub in the family module:
 
    ```python
-   DAG006 = defect(
-       "DAG006",
+   DAG007 = defect(
+       "DAG007",
        node_type=COMP_NODE,
        when=lambda node: not node.name,  # true for a defective node
        flagged=Node(id=1, type=COMP_NODE),  # the rule must flag this node
@@ -196,10 +210,10 @@ chakra_linter traces/ --use-case replay --report-output report.md
 - Use this when the defect needs several nodes, a lookup, or state kept during the pass.
 - Edit the family module, the files of [use_cases/](use_cases) and a test file.
 
-1. Name the ID once in the family class: `DAG006 = "DAG006"`.
-2. In `add(node, index)`, call `self.flag(self.DAG006, node)` for each defective node. The base class counts it, keeps sample IDs and merges shards.
-3. Declare the rule with `@rule("DAG006", ...)`. Use the arguments of [task 1](#1-add-a-rule-that-tests-one-node) except `node_type`, `when` and the examples.
-4. Return `self.hits(self.DAG006)` from the decorated method. Resolve cross-node checks there. The method runs once after the pass.
+1. Name the ID once in the family class: `DAG007 = "DAG007"` (the next free ID of the family).
+2. In `add(node, index)`, call `self.flag(self.DAG007, node)` for each defective node. The base class counts it, keeps sample IDs and merges shards.
+3. Declare the rule with `@rule("DAG007", ...)`. Use the arguments of [task 1](#1-add-a-rule-that-tests-one-node) except `node_type`, `when` and the examples.
+4. Return `self.hits(self.DAG007)` from the decorated method. Resolve cross-node checks there. The method runs once after the pass.
 5. List the ID in the `suitable` or `review` list of each use case, as in [task 6](#6-change-how-a-use-case-reads-a-rule).
 6. Add a test beside the family, such as [test_dag_rules.py](../../tests/linter/test_dag_rules.py). Cover one clean node and one defective node.
 
@@ -273,14 +287,14 @@ chakra_linter traces/ --use-case replay --report-output report.md
 | Unlisted | ignored | ignored |
 
 - Move an ID between the `suitable` and `review` lists, or delete it from both.
-- Grade a rule at another severity for one use case: add `RULE_ID = "info"` to `[severity]`. The global severity stays the same in the report. The rule must also be in a `suitable` or `review` list.
+- Grade a rule at another severity for one use case: add `RULE_ID = "info"` to `[severity]`. The global severity stays the same in the report. The rule must also be in a `suitable` or `review` list; the run rejects a file that grades an unlisted rule (exit `2`). A `--set <selector>.severity=<level>` on the command line wins over this table.
 - An `error` or `warning` rule that no use case lists fails the tests, so a forgotten entry never passes unnoticed.
 - Confirm with `chakra_linter --list-use-cases`.
 
 ### 7. Change a rule
 
 - Wording, severity or default state for every use case: edit the rule's declaration in the family module.
-- The same change for one run or one deployment, without a code change: add a `[rules.<selector>]` table to the use case file or pass `--set <selector>.<field>=<value>`.
+- The same change for one run or one deployment, without a code change: add a `[rules.<selector>]` table to the use case file or pass `--set <selector>.<field>=<value>`. A setting the linter cannot honor stops the run with exit `2`, so a typo never loosens the gate.
 - Never reuse or renumber an ID. A new meaning takes a new ID.
 - Confirm with `chakra_linter --list-rules`.
 

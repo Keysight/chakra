@@ -76,9 +76,19 @@ def test_a_use_case_may_raise_a_rule_whose_global_severity_is_pass(tmp_path) -> 
     dup = node(2)
     dup.data_deps.extend([1, 1])
     path = write_trace(tmp_path / "t.et", [node(1), dup])
-    case = probe(tmp_path, "['DAG004']", 'DAG004 = "error"')
-    args = [str(path), "--use-case", case, "--cli-color", "never"]
-    assert cli.main([*args, "--set", "DAG004.severity=pass"]) == 1
+    case = Path(probe(tmp_path, "['DAG004']", 'DAG004 = "error"'))
+    # The file lowers the global severity; its own re-grade still gates
+    case.write_text(case.read_text(encoding="utf-8") + '[rules.DAG004]\nseverity = "pass"\n', encoding="utf-8")
+    assert cli.main([str(path), "--use-case", str(case), "--cli-color", "never"]) == 1
+
+
+def test_a_set_severity_wins_over_the_use_case_regrade(tmp_path) -> None:
+    dup = node(2)
+    dup.data_deps.extend([1, 1])
+    path = write_trace(tmp_path / "t.et", [node(1), dup])
+    args = [str(path), "--use-case", probe(tmp_path, "['DAG004']", 'DAG004 = "error"'), "--cli-color", "never"]
+    assert cli.main(args) == 1
+    assert cli.main([*args, "--set", "DAG004.severity=info"]) == 0
 
 
 def test_a_use_case_file_cannot_reuse_a_shipped_id_or_name(tmp_path, capsys) -> None:
@@ -105,3 +115,17 @@ def test_converter_style_header_is_graded_as_synthetic(tmp_path) -> None:
     ]
     path = write_trace(tmp_path / "t.et", [node(1)], meta=meta)
     assert linter.lint_trace(path, shipped_rules()).origin.value == "synthetic"
+
+
+def test_a_trace_in_a_subfolder_is_never_skipped_without_a_word(tmp_path, capsys) -> None:
+    write_trace(tmp_path / "good.et", [node(1)])
+    (tmp_path / "sub").mkdir()
+    bad = node(2)
+    bad.ctrl_deps.append(3)
+    other = node(3)
+    other.ctrl_deps.append(2)
+    write_trace(tmp_path / "sub" / "bad.et", [bad, other])
+    args = [str(tmp_path), "--use-case", probe(tmp_path, "['DAG005']"), "--cli-color", "never"]
+    assert cli.main(args) == 2
+    assert "--recursive" in capsys.readouterr().err
+    assert cli.main([*args, "--recursive"]) == 1

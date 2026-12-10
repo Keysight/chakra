@@ -29,7 +29,10 @@ def test_each_case_is_its_own_rule_with_a_flat_impact() -> None:
     assert impacts("OPS001") == {"replay": "REVIEW"}
     assert impacts("OPS005") == {"replay": "NOT SUITABLE"}
     assert impacts("OPS003") == {"replay": "NOT SUITABLE"}
-    assert impacts("OPS006") == {"replay": "REVIEW"}
+    assert impacts("OPS006") == {"replay": "NOT SUITABLE"}
+    assert impacts("OPS010") == {"replay": "NOT SUITABLE"}
+    assert impacts("MET014") == {"analysis": "NOT SUITABLE"}
+    assert impacts("COM010") == {"replay": "REVIEW", "simulator": "NOT SUITABLE", "analysis": "REVIEW"}
     assert impacts("KIN002") == {"simulator": "REVIEW", "analysis": "REVIEW"}
     assert impacts("KIN001") == {"simulator": "REVIEW", "analysis": "NOT SUITABLE"}
     assert impacts("TIM001") == {"simulator": "REVIEW", "analysis": "NOT SUITABLE"}
@@ -53,10 +56,9 @@ def test_use_cases_load_in_order_with_stable_ids() -> None:
     assert [a.id for a in shipped.values()] == ["SUI001", "SUI002", "SUI003"]
 
 
-def test_use_case_impact_is_no_longer_a_settable_field(caplog) -> None:
-    rules = rule_config.apply_overrides(shipped_rules(), ["DAG001.use case_impact.replay=READY"])
-    assert rules == shipped_rules()
-    assert "unknown field" in caplog.text
+def test_use_case_impact_is_no_longer_a_settable_field() -> None:
+    with pytest.raises(rule_config.RuleConfigError, match="unknown field"):
+        rule_config.apply_overrides(shipped_rules(), ["DAG001.use case_impact.replay=READY"])
 
 
 @pytest.mark.parametrize("severity", ["info", "pass"])

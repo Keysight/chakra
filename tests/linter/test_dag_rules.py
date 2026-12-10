@@ -30,7 +30,7 @@ def test_duplicate_id(tmp_path) -> None:
 
 
 def test_dangling_counts_dependencies_and_skips_root(tmp_path) -> None:
-    # Dependency 0 is a root marker; 9 and 8 are missing
+    # The converter writes dependency 0 on the thread roots of real traces; 9 and 8 are missing
     assert dag(tmp_path, [node(1, (0,)), node(2, (9,), (8,))]) == {"DAG002": 2}
 
 
@@ -153,3 +153,8 @@ def test_registry_rejects_a_reused_prefix() -> None:
     reuse = type("Probe", (rule_family.RuleFamily,), {"prefix": "DAG", "check": probe_rule("DAG777")})
     with pytest.raises(TypeError, match="prefix"):
         rule_family.check_families([DagRules, reuse])
+
+
+def test_a_mixed_cycle_still_reports_beside_an_independent_single_field_cycle(tmp_path) -> None:
+    nodes = [node(1, (2,)), node(2, (), (1,)), node(10, (11,)), node(11, (10,))]
+    assert dag(tmp_path, nodes) == {"DAG005": 2, "DAG006": 2}

@@ -185,3 +185,21 @@ def test_collective_counts_list_each_comm_type_most_frequent_first() -> None:
         ("COM009", {"type": "ALL_REDUCE", "count": 1}),
         ("COM009", {"type": "99", "count": 1}),
     ]
+
+
+def test_one_device_node_does_not_clear_many_host_calls() -> None:
+    coll = "[[[1, 2, 0, 4, 4, 'cuda:0']], [13, False], ['0', 'pg'], 0, 'broadcast', [], [], 0, 1, 8]"
+    host = [host_node(i, coll) for i in range(1, 11)]
+    hits, _ = run(CommRules(), [*host, node(11, COMM_COLL_NODE, comm_type=0, comm_size=8, pg_name="g")])
+    assert [(h.rule, h.values["count"]) for h in hits if h.rule == "COM001"] == [("COM001", 10)]
+    covered = [node(i, COMM_COLL_NODE, comm_type=0, comm_size=8, pg_name="g") for i in range(11, 16)]
+    assert "COM001" not in {h.rule for h in run(CommRules(), [*host, *covered])[0]}
+
+
+def test_a_barrier_may_have_zero_size_and_no_size_may_be_negative() -> None:
+    barrier = {"comm_type": 9, "comm_size": 0, "pg_name": "g"}
+    assert hits_of([(COMM_COLL_NODE, barrier)]) == {}
+    zero = {**barrier, "comm_type": 0}
+    assert hits_of([(COMM_COLL_NODE, zero)]) == {("COM007", COMM_COLL_NODE): 1}
+    negative = {**barrier, "comm_type": 0, "comm_size": -4096}
+    assert hits_of([(COMM_COLL_NODE, negative)]) == {("COM010", COMM_COLL_NODE): 1}

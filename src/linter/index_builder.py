@@ -59,8 +59,10 @@ def read_message(handle: BinaryIO, message: Any) -> bool:
     Read one length-prefixed message; False at the end marker or end of file.
 
     Raises EOFError when the file ends inside a prefix or a message, and
-    ValueError when bytes follow a zero prefix, so a cut or damaged trace is
-    reported as undecodable instead of read as a shorter trace.
+    ValueError when bytes follow a zero prefix, so a trace cut inside a
+    message, or damaged, is reported as undecodable. A cut at a message
+    boundary cannot be seen: the format holds no node count or end marker, so
+    that trace reads as a shorter, complete one.
     """
     size = read_prefix(handle)
     if not size:

@@ -6,8 +6,8 @@ Copyright (C) Keysight Technologies, Inc - All Rights Reserved.
 
 import re
 import tomllib
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from functools import cache
 from pathlib import Path
 
@@ -64,6 +64,13 @@ class UseCase:
         return READY
 
 
+def without_regrades(use_case: UseCase, rule_ids: Iterable[str]) -> UseCase:
+    """Return the use case without its severity re-grades of the given rules."""
+    dropped = set(rule_ids)
+    kept = {rule_id: level for rule_id, level in use_case.severity.items() if rule_id not in dropped}
+    return replace(use_case, severity=kept)
+
+
 def read_rule_list(where: str, table: object, rules: Mapping[str, Rule]) -> list[str]:
     """Return the rule IDs of one section; reject a bad shape, ID or repeat."""
     if not isinstance(table, dict) or set(table) - {"rules"}:
@@ -112,6 +119,9 @@ def read_use_case(key: str, table: object, rules: Mapping[str, Rule]) -> UseCase
     if both:
         raise RuleConfigError(f"use case {key}: rule {both[0]} is in both suitable and review")
     severity = read_severities(f"use case {key}.severity", table.get("severity", {}), rules)
+    unread = [r for r in severity if r not in suitable and r not in review]
+    if unread:
+        raise RuleConfigError(f"use case {key}.severity: rule {unread[0]} is in neither suitable nor review")
     return UseCase(
         key,
         table["id"],

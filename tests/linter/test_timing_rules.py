@@ -89,7 +89,7 @@ OTHER = 99  # a node type outside CHECKED_TYPES
 def run_timing(synthetic: bool, groups: dict[int, tuple[int, int]], disabled: frozenset[str] = frozenset()) -> list:
     """Feed {type: (nodes, zero-duration nodes)} to the family; return hits."""
     family = TimingRules(disabled)
-    index = TraceIndex(header={} if synthetic else {"pid": 1})
+    index = TraceIndex(header={} if synthetic else {"pid": 1}, stored=TimingRules.stored_attrs)
     node_id = 0
     for node_type, (count, zeros) in groups.items():
         index.type_counts[node_type] = count
@@ -112,7 +112,10 @@ def timing_spec(synthetic: bool, groups: dict[int, tuple[int, int]]) -> set[tupl
     found: set[tuple[str, int | None]] = set()
     # TIM001: a checked type whose nodes all lack duration, unless the
     # whole trace lacks it, which reports once at trace level
-    typed = {t for t, (n, z) in groups.items() if t in CHECKED_TYPES and n and z == n and zero != total}
+    # A type below 5% of the nodes does not count
+    typed = {
+        t for t, (n, z) in groups.items() if t in CHECKED_TYPES and n and z == n and zero != total and n / total > 0.05
+    }
     found |= {("TIM001", t) for t in typed}
     # TIM001: most or all nodes lack duration; TIM002: 5% to 50% do
     if zero == total or (not typed and zero / total > 0.5):
@@ -199,3 +202,39 @@ def test_nonzero_start_times_report_nothing(tmp_path) -> None:
 
 def test_synthetic_trace_is_exempt_from_start_time(tmp_path) -> None:
     assert start_gaps(tmp_path, [0, 0], captured=False) == []
+
+
+# --- Device durations and the bars of a single type ---
+
+
+def device_hits(kernel_zero: int, kernels: int = 20, hosts: int = 80, host_zero: int = 0) -> set[tuple]:
+    """Feed host compute nodes and device kernels (stream 7); return {(rule, type)}."""
+    family = TimingRules()
+    index = TraceIndex(header={"pid": 1}, stored=TimingRules.stored_attrs)
+    index.values["stream"] = {}
+    for i in range(hosts + kernels):
+        device = i >= hosts
+        zero = i - hosts < kernel_zero if device else i < host_zero
+        if device:
+            index.values["stream"][i + 1] = 7
+        index.type_counts[COMP_NODE] += 1
+        family.add(Node(id=i + 1, type=COMP_NODE, duration_micros=0 if zero else 5, start_time_micros=1), index)
+    index.total = hosts + kernels
+    return {(h.rule, h.node_type) for h in family.finish(index)}
+
+
+def test_every_device_kernel_without_duration_is_absent_timing() -> None:
+    assert device_hits(kernel_zero=20) == {("TIM001", None)}
+    # Healthy: a partial gap on the device is only partial
+    assert device_hits(kernel_zero=3) == set()
+    assert device_hits(kernel_zero=10) == {("TIM002", None)}
+
+
+def test_a_single_untimed_node_of_a_small_type_leaves_a_trace_healthy(tmp_path) -> None:
+    durations = [(COMP_NODE, 5)] * 99 + [(COMM_COLL_NODE, 0)]
+    assert timing_gaps(tmp_path, durations) == set()
+
+
+def test_a_trace_in_which_no_node_has_a_start_time_is_not_reported(tmp_path) -> None:
+    # The PyTorch converter never writes start_time_micros
+    assert start_gaps(tmp_path, [0, 0, 0]) == []

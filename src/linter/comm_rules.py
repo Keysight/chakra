@@ -9,6 +9,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from chakra.schema.protobuf.et_def_pb2 import (
+    BARRIER,
     COMM_COLL_NODE,
     COMM_RECV_NODE,
     COMM_SEND_NODE,
@@ -32,7 +33,7 @@ class CommRules(RuleFamily):
     stored_attrs = frozenset(("comm_type", "comm_size"))
 
     # Rule IDs; each names the `@rule` that declares it
-    COM001 = "COM001"  # host-side comm operators, no device-side comm node
+    COM001 = "COM001"  # host-side comm operators, few device-side comm nodes
     COM002 = "COM002"  # missing comm_type
     COM003 = "COM003"  # missing comm_size
     COM004 = "COM004"  # missing pg_name
@@ -41,6 +42,7 @@ class CommRules(RuleFamily):
     COM007 = "COM007"  # zero comm_size
     COM008 = "COM008"  # comm_type outside the schema enum
     COM009 = "COM009"  # collective count per comm_type
+    COM010 = "COM010"  # negative comm_size
 
     # Attributes every collective node must carry for replay
     COLL_ATTRS = ("comm_type", "comm_size", "pg_name")
@@ -59,6 +61,9 @@ class CommRules(RuleFamily):
 
     # Name fragment of the host-side operator that launches a communication
     HOST_COMM_NAME = "record_param_comms"
+
+    # Device-side communication nodes per host-side call below which device data is missing
+    MIN_DEVICE_SHARE = 0.5
 
     # Host-side calls that move no data and need no device-side node
     HOST_NO_TRANSFER = frozenset({"wait", "barrier", "init"})
@@ -100,9 +105,13 @@ class CommRules(RuleFamily):
         self.device_comm += 1
         required = self.COLL_ATTRS if node_type == COMM_COLL_NODE else self.P2P_ATTRS
         missing = [name for name in required if not index.has_attr(node_id, name)]
-        if index.value("comm_size", node_id) == 0:
-            missing.append("zero_size")
         comm_type = index.value("comm_type", node_id)
+        size = index.value("comm_size", node_id)
+        # A barrier moves no data, so its zero size is expected
+        if size == 0 and not (node_type == COMM_COLL_NODE and comm_type == BARRIER):
+            missing.append("zero_size")
+        if size is not None and size < 0:
+            missing.append("negative_size")
         if node_type == COMM_COLL_NODE and comm_type is not None and comm_type not in self.COMM_TYPES:
             missing.append("unknown_type")
         for name in missing:
@@ -121,11 +130,13 @@ class CommRules(RuleFamily):
         COM001,
         name="comm-no-device-data",
         severity=ERROR,
-        message="host-side communication operators, no device-side communication node",
+        message="host-side communication operators without enough device-side communication nodes",
         description=(
-            "The trace holds host-side communication operators (record_param_comms) but no device-side "
-            "communication node, so the Kineto device data for them is absent. Calls that move no data "
-            "(wait, barrier, init) are not counted. The node attributes comm_type, comm_size and pg_name are "
+            "The trace holds host-side communication operators (record_param_comms) but fewer device-side "
+            "communication nodes than half of those calls, so the Kineto device data for them is absent or "
+            "mostly absent. One device node among many host calls does not clear the finding. Calls that "
+            "move no data (wait, barrier, init) are not counted. The node attributes comm_type, comm_size and "
+            "pg_name are "
             "missing, although the host-side inputs still record the call, the process group and the tensor "
             "shape and dtype. Simulation cannot model the communications, and analysis cannot "
             "attribute their execution time. Replay rebuilds a collective from the arguments that the "
@@ -134,8 +145,8 @@ class CommRules(RuleFamily):
         ),
     )
     def no_device_data(self, index: TraceIndex) -> list[Hit]:
-        """Report host-side communication operators without device-side nodes."""
-        if self.host_comm and not self.device_comm:
+        """Report host-side communication operators that lack their device-side nodes."""
+        if self.host_comm and self.device_comm < self.host_comm * self.MIN_DEVICE_SHARE:
             return [Hit(self.COM001, self.host_ids, {"count": self.host_comm}, COMP_NODE)]
         return []
 
@@ -210,7 +221,8 @@ class CommRules(RuleFamily):
         message="zero comm_size",
         description=(
             "A communication node declares a comm_size of zero. The transfer adds no traffic to replay or "
-            "simulation, and the size may be missing. Like the storage zero-size rules, this rule grades a "
+            "simulation, and the size may be missing. A barrier moves no data, so it is exempt. Like the "
+            "storage zero-size rules, this rule grades a "
             "zero as a warning; an absent comm_size is an error (COM003)."
         ),
     )
@@ -262,6 +274,20 @@ class CommRules(RuleFamily):
             Hit(self.COM009, [], {"type": self.comm_type_name(value), "count": count}, COMM_COLL_NODE)
             for value, count in counts.most_common()
         ]
+
+    @rule(
+        COM010,
+        name="comm-negative-size",
+        severity=ERROR,
+        message="negative comm_size",
+        description=(
+            "A communication node declares a comm_size below zero. No transfer has a negative size, so the "
+            "value is corrupt, and replay and simulation cannot size the transfer."
+        ),
+    )
+    def negative_size(self, index: TraceIndex) -> list[Hit]:
+        """Report communication nodes that declare a negative size."""
+        return self.missing_hits(self.COM010, "negative_size")
 
     @staticmethod
     def comm_type_name(value: int) -> str:

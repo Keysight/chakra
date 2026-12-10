@@ -154,18 +154,28 @@ def apply_overrides(rules: Mapping[str, Rule], settings: Iterable[str]) -> dict[
     Apply `SELECTOR.field=value` settings in order; return a new rule set.
 
     A selector is a rule ID, name or prefix. A setting the linter cannot
-    honor is logged as a warning and skipped whole, so a stale settings file
-    never stops a run. A required rule keeps its enabled state and severity.
+    honor raises `RuleConfigError`, so a typo never loosens a gate unseen.
+    A required rule keeps its enabled state and severity.
     """
     result = dict(rules)
     for setting in settings:
         try:
             result.update(_changes(result, setting))
         except RuleConfigError as exc:
-            LOG.warning("ignored setting %r: %s", setting, exc)
-        else:
-            LOG.info("applied setting %r", setting)
+            raise RuleConfigError(f"setting {setting!r}: {exc}") from exc
+        LOG.info("applied setting %r", setting)
     return result
+
+
+def severity_pinned(rules: Mapping[str, Rule], settings: Iterable[str]) -> frozenset[str]:
+    """Return the IDs of the rules whose severity a `SELECTOR.severity=value` setting names."""
+    pinned: set[str] = set()
+    for setting in settings:
+        target = setting.partition("=")[0]
+        selector, _, key = target.partition(".")
+        if key == "severity":
+            pinned.update(resolve_selectors(rules, [selector])[0])
+    return frozenset(pinned)
 
 
 def _changes(rules: Mapping[str, Rule], setting: str) -> dict[str, Rule]:

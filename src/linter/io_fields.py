@@ -32,6 +32,11 @@ def parse_io(text: str) -> list | None:
     return value if isinstance(value, list) else None
 
 
+def no_io(text: str) -> bool:
+    """Tell whether an I/O field records nothing: empty, or the text of an empty list."""
+    return text.strip() in ("", "[]")
+
+
 def io_length(text: str) -> int | None:
     """Count the items of one I/O field; None when it is not a list."""
     items = parse_io(text)

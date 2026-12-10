@@ -50,8 +50,14 @@ def test_met003_names_missing_pid(tmp_path) -> None:
     assert "pid" in gap.message
 
 
-def test_met001_reports_at_the_severity_of_its_rule(tmp_path) -> None:
+def test_met001_exempts_a_pytorch_converter_trace(tmp_path) -> None:
+    # The converter never writes the version field, so its output would never grade READY
     path = write(tmp_path / "v.et", list(META.values()), cpu_attrs(), version="")
+    assert "MET001" not in rules(path)
+
+
+def test_met001_reports_at_the_severity_of_its_rule(tmp_path) -> None:
+    path = write(tmp_path / "v.et", list(META.values()), [], version="")
     finding = next(f for f in linter.lint_trace(path).findings if f.rule == "MET001")
     assert finding.severity == shipped_rules()["MET001"].severity
 

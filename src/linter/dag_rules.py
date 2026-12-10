@@ -30,13 +30,13 @@ class DagRules(RuleFamily):
     DAG006 = "DAG006"  # cycle that needs both dependency fields
 
     @staticmethod
-    def count_blocked(deps: Mapping[int, tuple[int, ...]]) -> tuple[int, list[int]]:
+    def pending_counts(deps: Mapping[int, tuple[int, ...]]) -> dict[int, int]:
         """
-        Count nodes in or behind a cycle using Kahn's algorithm.
+        Run Kahn's algorithm; return the parents each node still waits on.
 
         `deps` maps each node ID to its parent IDs in one field. Parents that are
         missing or equal to the node are ignored; other rules report them.
-        Returns (count, sample node IDs).
+        A node left waiting is in or behind a cycle.
         """
         pending = {n: sum(p in deps and p != n for p in parents) for n, parents in deps.items()}
         children: dict[int, list[int]] = {}
@@ -50,7 +50,17 @@ class DagRules(RuleFamily):
                 pending[child] -= 1
                 if pending[child] == 0:
                     ready.append(child)
-        return tally((n, count > 0) for n, count in pending.items())
+        return pending
+
+    @classmethod
+    def count_blocked(cls, deps: Mapping[int, tuple[int, ...]]) -> tuple[int, list[int]]:
+        """Count the nodes in or behind a cycle; return (count, sample node IDs)."""
+        return tally((n, count > 0) for n, count in cls.pending_counts(deps).items())
+
+    @classmethod
+    def blocked_set(cls, deps: Mapping[int, tuple[int, ...]]) -> set[int]:
+        """Return the nodes in or behind a cycle."""
+        return {n for n, count in cls.pending_counts(deps).items() if count > 0}
 
     def __init__(self, disabled: Iterable[str] = ()) -> None:
         """Start with no self-references and no repeated dependencies."""
@@ -101,8 +111,9 @@ class DagRules(RuleFamily):
         noun=("dependency", "dependencies"),
         description=(
             "A node depends on an ID that no node carries. The rule checks every ID in both ctrl_deps and "
-            "data_deps. Dependency 0 is excluded because it marks a root node. The report shows the number of "
-            "dangling dependencies. The missing parent breaks execution order."
+            "data_deps. Dependency 0 is excluded because it marks a root node: the converter writes it on the "
+            "thread roots of real traces. The report shows the number of dangling dependencies. The missing "
+            "parent breaks execution order."
         ),
     )
     def dangling_deps(self, index: TraceIndex) -> list[Hit]:
@@ -185,9 +196,15 @@ class DagRules(RuleFamily):
         # Without a forward dependency in either field no loop can close
         if not (self.forward_ctrl or self.forward_data):
             return []
-        # A loop within one field is DAG005's; do not report it twice
-        if any(self.count_blocked(deps)[0] for deps in (index.ctrl_deps, index.data_deps)):
-            return []
-        both = {n: (*ctrl, *index.data_deps.get(n, ())) for n, ctrl in index.ctrl_deps.items()}
+        # A loop within one field is DAG005's: leave its nodes out, so that an
+        # independent mixed loop still reports
+        single: set[int] = set()
+        for deps in (index.ctrl_deps, index.data_deps):
+            single |= self.blocked_set(deps)
+        both = {
+            n: tuple(p for p in (*ctrl, *index.data_deps.get(n, ())) if p not in single)
+            for n, ctrl in index.ctrl_deps.items()
+            if n not in single
+        }
         stuck, ids = self.count_blocked(both)
         return [Hit(self.DAG006, ids, {"count": stuck})] if stuck else []

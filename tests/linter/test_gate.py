@@ -9,6 +9,10 @@ from families import node, write_trace
 HEAD = 'id = "SUI900"\nname = "Gate"\ndescription = "Gate text."\n'
 
 
+# MET001 is info by default; raise it to a warning for the gate tests
+WARN = ("--set", "MET001.severity=warning")
+
+
 def use_case(tmp_path: Path, section: str) -> str:
     """Write a use case that lists MET001 under `section`; return its path."""
     path = tmp_path / "gate.toml"
@@ -18,7 +22,7 @@ def use_case(tmp_path: Path, section: str) -> str:
 
 
 def run(tmp_path: Path, *extra: str) -> int:
-    """Lint a trace that lacks the Chakra version (MET001, a warning)."""
+    """Lint a trace that lacks the Chakra version (MET001)."""
     trace = write_trace(tmp_path / "t.et", [node(i) for i in (1, 2, 3)])
     return cli.main([str(trace), "--cli-color", "never", *extra])
 
@@ -28,11 +32,11 @@ def test_a_ready_verdict_returns_0(tmp_path) -> None:
 
 
 def test_a_review_verdict_returns_0(tmp_path) -> None:
-    assert run(tmp_path, "--use-case", use_case(tmp_path, "review")) == 0
+    assert run(tmp_path, "--use-case", use_case(tmp_path, "review"), *WARN) == 0
 
 
 def test_a_warning_on_a_suitable_rule_is_review_and_returns_0(tmp_path) -> None:
-    assert run(tmp_path, "--use-case", use_case(tmp_path, "suitable")) == 0
+    assert run(tmp_path, "--use-case", use_case(tmp_path, "suitable"), *WARN) == 0
 
 
 def test_a_not_suitable_verdict_returns_1(tmp_path) -> None:
