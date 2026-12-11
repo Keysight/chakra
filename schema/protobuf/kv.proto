@@ -34,8 +34,8 @@ message KVChunk {
   uint64 chunk_index = 1;
   int64 chunk_hash = 2;
   uint32 token_count = 3; // KVMetadata.tokens_per_chunk except for partial chunks
-  // In a multi-request batch, required on every entry. Otherwise the request
-  // may be inherited from control deps ancestry.
+  // Required unless this node is inside the owning request's span via
+  // ctrl_deps ancestry
   optional uint64 request_node_id = 4;
 }
 
