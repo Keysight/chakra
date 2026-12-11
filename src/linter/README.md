@@ -40,7 +40,8 @@ chakra_linter traces/ --use-case replay --report-output report.md
 
 - The command grades every `.et` file directly under `traces/` and writes a Markdown report.
 - `.et` files in subfolders are never skipped silently: the run stops with exit `2` unless `--recursive` is given, which grades them too.
-- `--use-case` names the use case that gates the run: `replay`, `simulator`, `analysis`, or the path of a use case `.toml` file.
+- `--use-case` names the consumer of the trace, such as `replay`, `simulator`, `analysis`, or the path of a use case `.toml` file.
+- A use case lists the rules that matter to its consumer and sets the verdict. Its verdict sets the exit code, so it gates the run.
 - The report still lists every shipped use case. Only the chosen one sets the exit code.
 
 | Exit code | Meaning |

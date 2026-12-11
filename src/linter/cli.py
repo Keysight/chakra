@@ -113,8 +113,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--use-case",
         metavar="NAME|FILE",
-        help="the use case that gates the exit code: a shipped name, such as replay, or the path of a "
-        "use case .toml file (required to scan); exit 1 when any trace is NOT SUITABLE for it",
+        help="the consumer of the trace that sets the verdict and the exit code: replay, simulator, "
+        "analysis, or the path of a use case .toml file (required to scan); exit 1 when any trace "
+        "is NOT SUITABLE for it",
     )
     parser.add_argument(
         "--set",
