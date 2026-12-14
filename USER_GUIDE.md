@@ -126,10 +126,10 @@ from chakra.src.capture.storage.dataloader_tracker import make_worker_init_fn
 from chakra.src.capture.storage.trace_merge import merge_all
 
 enable_storage_capture(
-    backend_hint="local",          # optional; stored once in global metadata
-    target=None,                   # optional fabric / volume label
-    dataset_root="/data/train",    # or set CHAKRA_CAPTURE_STORAGE_DATASET_ROOT
-    checkpoint_root="/ckpt",       # or set CHAKRA_CAPTURE_STORAGE_CHECKPOINT_ROOT
+    backend_hint="local",  # optional; stored once in global metadata
+    target=None,  # optional fabric / volume label
+    dataset_root="/data/train",  # or set CHAKRA_CAPTURE_STORAGE_DATASET_ROOT
+    checkpoint_root="/ckpt",  # or set CHAKRA_CAPTURE_STORAGE_CHECKPOINT_ROOT
 )
 # For frameworks that do not wrap datasets (NeMo / Megatron), also pass
 # unconditional=True so POSIX open/read/write outside getitem is recorded.
