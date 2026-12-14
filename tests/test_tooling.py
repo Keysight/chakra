@@ -289,9 +289,12 @@ def test_lint_recipe_checks_formatting() -> None:
 # The workflows that run our own commands. They call `just`, so CI runs what the contributor runs.
 JUST_WORKFLOWS = {
     "python_lint.yml": ("python-lint", {"lint", "types"}),
-    "python_tests.yml": ("python-tests", {"proto-check", "test", "proto-smoke"}),
+    "python_tests.yml": (
+        "python-tests",
+        {"setup", "proto-check", "test", "coverage", "test-integration", "proto-smoke"},
+    ),
     "clean_install_tests.yml": ("clean-install", {"clean-install"}),
-    "dev_gate.yml": ("dev-gate", {"gate"}),  # not a required check (#263)
+    "dev_gate.yml": ("dev-gate", {"setup", "gate"}),  # not a required check (#263)
 }
 REQUIRED_CHECK_WORKFLOWS = set(JUST_WORKFLOWS) - {"dev_gate.yml"}  # their jobs are required checks in the ruleset
 # cla.yml is left as it is: mlcommons/cla-bot@master is owned by MLCommons and changes on purpose.

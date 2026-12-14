@@ -31,12 +31,9 @@ jobs:
     - name: Install just
       run: uv tool install rust-just==1.59.0
 
-    # default-groups include capture (torch). Capture tests collect only when torch is present.
+    # default-groups include capture (torch). just setup fails when torch is missing.
     - name: Install the project with the capture group
       run: just setup
-
-    - name: Require torch for capture tests
-      run: uv run python -c "import torch"
 
     - name: Run the Gate
       run: just gate
