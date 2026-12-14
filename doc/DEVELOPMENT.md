@@ -60,7 +60,7 @@ CI calls these recipes. Each workflow installs `uv` and `just`, then runs `just 
 
 | Recipe | What it does | CI workflow that runs it |
 |---|---|---|
-| `just setup` | Installs the virtual environment with the capture group, then imports torch. | `python_tests.yml`, `dev_gate.yml` |
+| `just setup` | Installs the virtual environment with the capture group (torch). | `python_tests.yml`, `dev_gate.yml` |
 | `just fmt` | Formats the code. Fixes the lint errors that ruff can fix. | - |
 | `just lint` | Checks the format, runs ruff, and runs vulture. | `python_lint.yml` |
 | `just lint-scripts` | Lints the shell scripts in `scripts/` with shellcheck. | - |

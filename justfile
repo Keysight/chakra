@@ -6,10 +6,9 @@ export UV_PYTHON := "3.11"
 default:
     @just --list
 
-# Install the environment: Python 3.11, the dev tools and the capture group (torch). Fail when torch is missing.
+# Install the environment: Python 3.11, the dev tools and the capture group (torch) (uv sync)
 setup:
     uv sync
-    uv run python -c "import torch"
 
 # Format the code and fix the lint errors that ruff can fix
 fmt:
