@@ -67,11 +67,26 @@ def test_a_span_without_a_result_keeps_its_fields():
     assert [node["name"] for node in nodes][2:] == [GETITEM, READ_SPAN]
 
 
+@pytest.mark.parametrize("parent", [2, 3, 99], ids=["thread-root", "getitem", "not-in-trace"])
+def test_a_result_whose_call_began_before_the_profiler_is_dropped_with_a_warning(parent):
+    """The profiler started during the read: the trace has the result marker and not its span. The ctrl parent of
+    the marker is then an op that encloses the read, or a node that is not in the trace."""
+    nodes = _roots() + [
+        _node(3, GETITEM, 2),
+        _node(4, READ_RESULT, parent),
+        _node(5, READ_SPAN, 3),
+        _node(6, READ_RESULT, 5),
+    ]
+
+    with pytest.warns(UserWarning, match=r"fs result markers \[4\] are not nested in an fs storage_op"):
+        assert fold_fs_op_results(nodes) == 1
+
+    assert [node["name"] for node in nodes][2:] == [GETITEM, READ_FOLDED]
+
+
 @pytest.mark.parametrize(
     "extra, match",
     [
-        ([_node(4, READ_RESULT, 3)], r"result marker 4 is not nested in an fs storage_op"),
-        ([_node(4, READ_RESULT, 99)], r"result marker 4 is not nested in an fs storage_op"),
         ([_node(4, LEGACY_READ, 3), _node(5, READ_RESULT, 4)], r"marker 5's span 4 already has size_bytes"),
         (
             [_node(4, READ_SPAN, 3), _node(5, READ_RESULT, 4), _node(6, READ_RESULT, 4)],

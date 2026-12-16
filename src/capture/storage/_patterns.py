@@ -4,14 +4,17 @@
 Encoding and parsing for record_function name strings the overlay emits.
 
 Format: <kind>|<key>=<val>|<key>=<val>...
-A value is escaped in two steps: '%' becomes '%25', then '|' becomes '%7C'.
-A reader changes it back in the reverse order: '%7C' becomes '|', then '%25' becomes '%'.
+A value escapes each '%', '|', '"', backslash, control character and lone surrogate as the %XX of its
+UTF-8 bytes. The trace observer writes a name between JSON quotes and escapes nothing, so a raw '"',
+backslash or control character makes the host trace invalid JSON. A reader changes each %XX back.
 Keys must be ASCII identifiers.
 """
 
 from __future__ import annotations
 
+import os
 import re
+import urllib.parse
 from typing import Any
 
 KIND_STORAGE = "storage_op"
@@ -19,6 +22,18 @@ KIND_BATCH = "batch"
 KIND_CHECKPOINT = "checkpoint"
 KIND_GLOBAL_METADATA = "chakra_global_metadata"
 _KNOWN_KINDS = (KIND_STORAGE, KIND_BATCH, KIND_CHECKPOINT, KIND_GLOBAL_METADATA)
+
+_UNSAFE = re.compile('[%|"\\\\\x00-\x1f\ud800-\udfff]')
+
+
+def _escape_char(match: re.Match) -> str:
+    char = match.group()
+    try:
+        # A path that os.fsdecode read from bytes that are not UTF-8 holds them as \udc80-\udcff.
+        data = char.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        data = char.encode("utf-8", "surrogatepass")
+    return "".join(f"%{byte:02X}" for byte in data)
 
 
 def encode(kind: str, /, **fields: Any) -> str:
@@ -28,7 +43,7 @@ def encode(kind: str, /, **fields: Any) -> str:
     Args:
         kind: One of KIND_STORAGE, KIND_CHECKPOINT, or KIND_GLOBAL_METADATA.
         **fields: Key-value pairs to encode. Values are converted to strings.
-                  A '%' in a value is written as '%25' and a '|' as '%7C', because a path can contain both.
+                  A '%', '|', '"', backslash, control character or lone surrogate in a value is written as %XX.
                   A key must not be empty and must not contain '|' or '='.
 
     Returns:
@@ -43,13 +58,23 @@ def encode(kind: str, /, **fields: Any) -> str:
     for k, v in fields.items():
         if not k or "|" in k or "=" in k:
             raise ValueError(f"field name {k!r} is empty or contains '|' or '='")
-        parts.append(f"{k}={str(v).replace('%', '%25').replace('|', '%7C')}")
+        parts.append(f"{k}={_UNSAFE.sub(_escape_char, str(v))}")
     return "|".join(parts)
 
 
+def file_uri(path) -> str:
+    """
+    Return the file:// URI of a local path (str, bytes or os.PathLike).
+
+    A relative path is made absolute. Each byte that a URI path cannot hold is %XX, so a '%' of the file name
+    is %25 and a byte that is not UTF-8 stays a byte: the URI is ASCII.
+    """
+    return "file://" + urllib.parse.quote_from_bytes(os.path.abspath(os.fsencode(path)))
+
+
 def decode_value(value: str) -> str:
-    """Change an escaped field value back: '%7C' becomes '|', then '%25' becomes '%'."""
-    return value.replace("%7C", "|").replace("%25", "%")
+    """Change each %XX of an escaped field value back. It reads the older '%25' and '%7C' escapes too."""
+    return urllib.parse.unquote(value, errors="surrogateescape")
 
 
 def parse(name: str) -> tuple[str, dict[str, str]] | None:

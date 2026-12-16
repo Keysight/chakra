@@ -154,7 +154,8 @@ def test_the_opt_in_variable_ignores_a_fetcher_without_a_dataset(monkeypatch):
     assert not hasattr(fetcher, "dataset")
 
 
-def test_the_iterable_fetch_wraps_the_fetcher_dataset_when_the_opt_in_variable_is_set(installed, monkeypatch):
+def test_the_iterable_fetch_keeps_its_iterable_dataset_when_the_opt_in_variable_is_set(installed, monkeypatch):
+    # An iterable dataset has no __getitem__ to wrap: a map-style wrapper only breaks iter(fetcher.dataset).
     from torch.utils.data._utils.fetch import _IterableDatasetFetcher
 
     monkeypatch.setenv("CHAKRA_CAPTURE_STORAGE_WRAP_FETCHER_DATASET", "1")
@@ -163,6 +164,5 @@ def test_the_iterable_fetch_wraps_the_fetcher_dataset_when_the_opt_in_variable_i
     assert fetcher.dataset is inner
     batch = fetcher.fetch([0, 1])
     assert batch.flatten().tolist() == [0, 1]
-    assert isinstance(fetcher.dataset, _WrappedDataset)
-    assert fetcher.dataset._inner is inner
+    assert fetcher.dataset is inner
     assert installed.names == ["batch|dl_kind=produce|loader=0|iterator=0|seq=0|worker_id=-1"]

@@ -175,10 +175,8 @@ def test_no_global_metadata_region_when_no_hint(monkeypatch, tmp_path):
     assert len(storage_regions) >= 1
 
 
-@pytest.mark.parametrize("failing_step", ["makedirs", "install_batch_sync"])
+@pytest.mark.parametrize("failing_step", ["install_dataloader_tracker", "install_batch_sync"])
 def test_enable_that_fails_leaves_nothing_patched(monkeypatch, tmp_path, failing_step, patched_symbols):
-    import os
-
     import chakra.src.capture.storage.enable as e
 
     before = patched_symbols()
@@ -186,10 +184,8 @@ def test_enable_that_fails_leaves_nothing_patched(monkeypatch, tmp_path, failing
     def _fail(*args, **kwargs):
         raise OSError("no such device")
 
-    # makedirs is a middle step. install_batch_sync is the last step.
-    monkeypatch.setattr(
-        *{"makedirs": (os, "makedirs"), "install_batch_sync": (e, "install_batch_sync")}[failing_step], _fail
-    )
+    # install_dataloader_tracker is a middle step. install_batch_sync is the last step.
+    monkeypatch.setattr(e, failing_step, _fail)
     try:
         with pytest.raises(OSError, match="no such device"):
             e.enable_storage_capture(checkpoint_root=str(tmp_path / "ckpt"))
@@ -372,6 +368,18 @@ def test_enable_sends_the_rank_scope_mark_first(tmp_path):
     assert all(kind == "dev" for kind, _ in recorder.scopes[1:])
 
 
+def test_enable_with_an_empty_rank_env_sends_rank_0(monkeypatch):
+    monkeypatch.setenv("RANK", "")
+    recorder = _ScopeRecorder()
+    marks.subscribe(recorder)
+    try:
+        enable_storage_capture()
+    finally:
+        marks.unsubscribe(recorder)
+        disable_storage_capture()
+    assert recorder.scopes[0] == ("rank", {"rank": 0})
+
+
 def test_a_failed_enable_keeps_the_backend_hint_and_target_of_before(monkeypatch):
     import chakra.src.capture.storage.enable as e
 
@@ -543,3 +551,68 @@ def test_disable_clears_the_backend_hint_and_the_target():
     disable_storage_capture()
     assert current_backend_hint() is None
     assert current_target() is None
+
+
+def test_a_second_enable_keeps_the_backend_hint_and_the_target_of_the_first():
+    from chakra.src.capture.storage.enable import current_backend_hint, current_target
+
+    enable_storage_capture(backend_hint="nvmeof_tcp", target="10.0.0.1:4420")
+    try:
+        enable_storage_capture()
+        assert (current_backend_hint(), current_target()) == ("nvmeof_tcp", "10.0.0.1:4420")
+    finally:
+        disable_storage_capture()
+
+
+def test_a_second_enable_does_not_send_the_metadata_region_again(monkeypatch, capture_record_function):
+    from chakra.src.capture.storage import _emit
+
+    captured = capture_record_function(monkeypatch)
+    enable_storage_capture(backend_hint="local")
+    try:
+        _emit.emit_batch(dl_kind="iter")
+        enable_storage_capture(backend_hint="local")
+        _emit.emit_batch(dl_kind="iter")
+    finally:
+        disable_storage_capture()
+    assert [n for n in captured.names() if n.startswith("chakra_global_metadata|")] == [
+        "chakra_global_metadata|backend_type=local"
+    ]
+
+
+def test_enable_with_a_dataset_root_that_does_not_exist_warns_and_does_not_create_it(tmp_path):
+    missing = tmp_path / "trian"
+    try:
+        with pytest.warns(RuntimeWarning, match="dataset_root .*trian.* does not exist"):
+            enable_storage_capture(dataset_root=str(missing))
+        assert not missing.exists()
+    finally:
+        disable_storage_capture()
+
+
+def test_enable_does_not_create_a_checkpoint_root_that_does_not_exist(tmp_path):
+    import warnings
+
+    missing = tmp_path / "ckpt"
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")  # a first run has no checkpoint folder yet: that is no warning
+            enable_storage_capture(checkpoint_root=str(missing))
+        assert not missing.exists()
+    finally:
+        disable_storage_capture()
+
+
+def test_the_devices_of_a_missing_checkpoint_root_are_the_devices_of_its_nearest_parent(tmp_path):
+    import chakra.src.capture.storage.enable as e
+
+    recorder = _ScopeRecorder()
+    marks.subscribe(recorder)
+    try:
+        enable_storage_capture(checkpoint_root=str(tmp_path / "a" / "b"))
+    finally:
+        marks.unsubscribe(recorder)
+        disable_storage_capture()
+    devs = [fields["dev"] for kind, fields in recorder.scopes if kind == "dev"]
+    assert devs
+    assert devs == e._scope_devs_for(str(tmp_path))

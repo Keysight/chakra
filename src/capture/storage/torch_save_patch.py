@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import io
 import itertools
 import os
 from typing import Any
@@ -13,10 +14,13 @@ import torch
 from ._emit import (
     checkpoint_region,
     emit_checkpoint,
+    emit_fs_op_result,
     storage_op_region,
 )
+from ._patterns import file_uri
 from ._state import (
     capture_suppressed,
+    get_dataset_idx,
     in_checkpoint,
     suppress_capture,
 )
@@ -26,15 +30,74 @@ _ORIG_LOAD: Any = None
 _INSTALLED = False
 # Module-level counter so each torch.save call gets a unique checkpoint_id
 # even when multiple saves go to the same path. itertools.count is thread-safe
-# under CPython's GIL. Format: "torch_save:N" so the source is grep-able.
+# under CPython's GIL. Format: "torch_save:<pid>:N" so the source is grep-able. The pid keeps
+# the ids of forked DataLoader workers apart: each worker starts from the count of main at the fork.
 _CHECKPOINT_COUNTER = itertools.count()
 
 
-def _path_of(f) -> str | bytes:
-    if isinstance(f, (str, bytes, os.PathLike)):
-        return os.fspath(f)
+def _is_path(f) -> bool:
+    return isinstance(f, (str, bytes, os.PathLike))
+
+
+def _path_of(f) -> str | None:
+    """Return the path of a save or load target: the path itself, or the name of an open file. None for a buffer."""
+    if _is_path(f):
+        return os.fsdecode(f)
     name = getattr(f, "name", None)
-    return str(name) if name is not None else "<file-like>"
+    return os.fsdecode(name) if isinstance(name, (str, bytes)) else None
+
+
+def _uri_of(f, path: str | None) -> str:
+    """Return the file:// uri of a path, or the type of a buffer, e.g. ``<BytesIO>``."""
+    return file_uri(path) if path is not None else f"<{type(f).__name__}>"
+
+
+def _tell(f) -> int | None:
+    try:
+        return int(f.tell())
+    except Exception:
+        return None
+
+
+def _path_size(f) -> int:
+    try:
+        return os.path.getsize(f)
+    except OSError:
+        return -1
+
+
+def _saved_size(f, start: int | None) -> int:
+    """
+    Return the bytes that a save wrote, or -1 when unknown.
+
+    For a path, the size of the file. For a file object, how far its position moved: the
+    object can hold other data, and its last bytes can still be in a buffer.
+    """
+    if _is_path(f):
+        return _path_size(f)
+    end = _tell(f)
+    return end - start if start is not None and end is not None else -1
+
+
+def _load_size(f) -> int:
+    """
+    Return the bytes that a load reads, or -1 when unknown.
+
+    For a path, the size of the file. For a file object, the bytes from its position to its end: the
+    zip reader of torch reads up to the end. The position stays where it was.
+    """
+    if _is_path(f):
+        return _path_size(f)
+    start = _tell(f)
+    if start is None:
+        return -1
+    try:
+        f.seek(0, io.SEEK_END)
+        end = int(f.tell())
+        f.seek(start)
+    except Exception:
+        return -1
+    return end - start
 
 
 def _patched_save(obj, f, *args, **kwargs):
@@ -46,12 +109,13 @@ def _patched_save(obj, f, *args, **kwargs):
         # stream are captured by the posix hook and land under the enclosing region on
         # their own.
         return _ORIG_SAVE(obj, f, *args, **kwargs)
-    path = _path_of(f)
-    uri = f"file://{path}"
-    cid = f"torch_save:{next(_CHECKPOINT_COUNTER)}"
-    # Bracket the save in a checkpoint_region with a child typed fs_op=write
-    # region so any nested storage events from torch.serialization appear as
-    # descendants in the dep graph.
+    uri = _uri_of(f, _path_of(f))
+    start = None if _is_path(f) else _tell(f)
+    cid = f"torch_save:{os.getpid()}:{next(_CHECKPOINT_COUNTER)}"
+    size = -1
+    # Bracket the save in a checkpoint_region with a child typed fs_op=write region that
+    # carries the bytes of the save. The file ops of the save itself are suppressed, as in a
+    # load: a write to an open file, or a legacy-format save, would count its bytes again.
     # checkpoint_id stamps all three so a converter can group by it when a path is overwritten.
     try:
         with (
@@ -60,33 +124,33 @@ def _patched_save(obj, f, *args, **kwargs):
                 storage_level="fs", fs_op="write", func="torch.save", pathname=uri, sync=True, checkpoint_id=cid
             ),
         ):
-            return _ORIG_SAVE(obj, f, *args, **kwargs)
+            with suppress_capture():
+                result = _ORIG_SAVE(obj, f, *args, **kwargs)
+            size = _saved_size(f, start)
+            emit_fs_op_result(size)
+            return result
     finally:
         # Post-write metadata marker (zero-duration; nothing nested under it). A failed save
         # sends it too: the merge needs one marker for each region.
-        try:
-            size = os.path.getsize(path)
-        except OSError:
-            size = -1
         emit_checkpoint(uri=uri, func="torch.save", total_bytes=size, checkpoint_id=cid)
 
 
 def _patched_load(f, *args, **kwargs):
     if capture_suppressed():
         return _ORIG_LOAD(f, *args, **kwargs)
-    path = _path_of(f)
-    try:
-        size = os.path.getsize(path)
-    except OSError:
-        size = -1
+    fields: dict[str, object] = {
+        "storage_level": "fs",
+        "fs_op": "read",
+        "func": "torch.load",
+        "pathname": _uri_of(f, _path_of(f)),
+        "size_bytes": _load_size(f),
+    }
+    didx = get_dataset_idx()
+    if didx is not None:
+        fields["idx"] = didx
     # Nested file ops are suppressed (suppress_capture below); this region
     # stands for the whole load.
-    with (
-        storage_op_region(
-            storage_level="fs", fs_op="read", func="torch.load", pathname=f"file://{path}", size_bytes=size
-        ),
-        suppress_capture(),
-    ):
+    with storage_op_region(**fields), suppress_capture():
         return _ORIG_LOAD(f, *args, **kwargs)
 
 

@@ -5,9 +5,16 @@ import warnings
 
 import pytest
 import torch
+from chakra.src.capture.storage import enable
 from chakra.src.capture.storage._state import suppress_capture
 from chakra.src.capture.storage.dataset_wrapper import wrap_dataset
 from torch.utils.data import DataLoader, Dataset
+
+
+@pytest.fixture(autouse=True)
+def _capture_on(monkeypatch):
+    """The wrapper sends only while the capture is on. Mark it on, without the hooks that enable installs."""
+    monkeypatch.setattr(enable, "_ENABLED", True)
 
 
 class _Toy(Dataset):
@@ -53,6 +60,21 @@ def test_wrap_emits_canonical_getitem_region(monkeypatch):
     # func attr names the user dataset's __getitem__ method qualified with
     # the inner Dataset class.
     assert any("func=_Toy.__getitem__" in n for n in captured), captured
+
+
+def test_a_wrapped_dataset_sends_nothing_after_the_capture_is_disabled(monkeypatch, recorder):
+    captured = _captured_record_function_names(monkeypatch)
+    monkeypatch.setattr(enable, "_ENABLED", False)
+    ds = wrap_dataset(_Toy())
+    enable.enable_storage_capture()
+    try:
+        ds[1]
+    finally:
+        enable.disable_storage_capture()
+    assert int(ds[2].item()) == 2
+    getitems = [n for n in captured if n.startswith("batch|dl_kind=getitem")]
+    assert len(getitems) == 1 and "|idx=1|" in getitems[0], getitems
+    assert [ident for event, kind, ident in recorder.seen if (event, kind) == ("enter", "getitem")] == [1]
 
 
 def test_wrap_passes_through_len(monkeypatch):
@@ -168,3 +190,121 @@ def test_a_loader_with_pin_memory_and_no_workers_returns_the_batches(monkeypatch
     assert batches == [[0, 1, 2, 3, 4], [5, 6, 7, 8, 9]]
     assert all("pin_memory" in str(w.message) for w in caught), [str(w.message) for w in caught]
     assert ("enter", "getitem", 0) in recorder.seen
+
+
+class _WithClasses(_Toy):
+    classes = ["cat", "dog"]
+
+
+def test_the_wrapper_gives_the_attributes_of_the_dataset():
+    ds = wrap_dataset(_WithClasses())
+    assert ds.classes == ["cat", "dog"]
+    with pytest.raises(AttributeError):
+        ds.no_such_attribute  # noqa: B018 (the access is the test)
+
+
+class _Batched(_Toy):
+    def __getitems__(self, indexes):
+        return [torch.tensor([100 + i]) for i in indexes]
+
+
+def test_the_loader_gets_the_batch_from_the_getitems_of_the_dataset_in_one_region(monkeypatch, recorder):
+    captured = _captured_record_function_names(monkeypatch)
+    loader = DataLoader(wrap_dataset(_Batched()), batch_size=2, num_workers=0)
+    assert next(iter(loader)).flatten().tolist() == [100, 101]
+    getitems = [n for n in captured if n.startswith("batch|dl_kind=getitem")]
+    assert len(getitems) == 1
+    assert "|idx=0|" in getitems[0] and "|count=2|" in getitems[0] and "func=_Batched.__getitems__" in getitems[0]
+    assert [ident for event, kind, ident in recorder.seen if (event, kind) == ("enter", "getitem")] == [0]
+
+
+class _OnlyBatched(Dataset):
+    def __len__(self):
+        return 4
+
+    def __getitems__(self, indexes):
+        return [torch.tensor([i]) for i in indexes]
+
+
+def test_a_dataset_with_only_getitems_works_in_a_loader(monkeypatch):
+    _captured_record_function_names(monkeypatch)
+    loader = DataLoader(wrap_dataset(_OnlyBatched()), batch_size=2, num_workers=0)
+    assert [batch.flatten().tolist() for batch in loader] == [[0, 1], [2, 3]]
+
+
+def test_the_wrapper_of_a_dataset_without_getitems_has_no_getitems():
+    assert not hasattr(wrap_dataset(_Toy()), "__getitems__")
+
+
+def test_a_read_after_an_inner_wrapped_dataset_returns_has_the_index_of_the_outer_sample(monkeypatch):
+    from chakra.src.capture.storage._state import get_dataset_idx
+
+    seen: list = []
+
+    class _Outer(Dataset):
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __len__(self):
+            return 10
+
+        def __getitem__(self, idx):
+            self.inner[idx + 1]
+            seen.append(get_dataset_idx())
+            return idx
+
+    _captured_record_function_names(monkeypatch)
+    wrap_dataset(_Outer(wrap_dataset(_Toy())))[3]
+    assert seen == [3]
+    assert get_dataset_idx() is None
+
+
+def test_an_attribute_set_on_the_wrapper_reaches_the_dataset():
+    inner = _Toy()
+    ds = wrap_dataset(inner)
+    ds.epoch = 3
+    assert inner.epoch == 3
+    assert ds.epoch == 3
+
+
+def test_a_wrapped_dataset_pickles(monkeypatch):
+    import pickle
+
+    ds = pickle.loads(pickle.dumps(wrap_dataset(_WithClasses())))
+    assert ds.classes == ["cat", "dog"]
+    assert int(ds[3].item()) == 3
+
+
+def test_a_wrapped_iterable_dataset_works_in_a_loader():
+    loader = DataLoader(wrap_dataset(_Stream()), batch_size=2, num_workers=0)
+    assert [batch.flatten().tolist() for batch in loader] == [[0, 1], [2, 3]]
+
+
+def test_the_fetcher_dataset_option_leaves_an_iterable_dataset_usable(monkeypatch):
+    import chakra.src.capture.storage.batch_sync as batch_sync
+    from torch.utils.data._utils.collate import default_collate
+    from torch.utils.data._utils.fetch import _IterableDatasetFetcher
+
+    monkeypatch.setenv("CHAKRA_CAPTURE_STORAGE_WRAP_FETCHER_DATASET", "1")
+    assert batch_sync.install() is True
+    try:
+        fetcher = _IterableDatasetFetcher(_Stream(), True, default_collate, False)
+        assert fetcher.fetch([0, 1]).flatten().tolist() == [0, 1]
+        assert next(iter(fetcher.dataset)).tolist() == [0]
+    finally:
+        batch_sync.uninstall()
+
+
+def test_a_helper_thread_in_a_worker_names_the_worker(monkeypatch):
+    import threading
+
+    from chakra.src.capture.storage._state import set_worker_id
+
+    captured = _captured_record_function_names(monkeypatch)
+    ds = wrap_dataset(_Toy())
+    set_worker_id(0)
+    thread = threading.Thread(target=lambda: ds[1])
+    thread.start()
+    thread.join()
+    (getitem,) = [n for n in captured if n.startswith("batch|dl_kind=getitem")]
+    assert "|worker_id=0|" in getitem

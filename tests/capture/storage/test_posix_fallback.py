@@ -2,12 +2,17 @@
 
 import builtins
 import io
+import json
 import os as _os
 import subprocess
 import sys
+import urllib.parse
+import urllib.request
+import weakref
 from typing import Any
 
 import pytest
+import torch
 from chakra.src.capture.storage import marks, posix_fallback
 from chakra.src.capture.storage._patterns import parse
 from chakra.src.capture.storage._state import checkpoint_scope, set_dataset_idx, suppress_capture
@@ -65,7 +70,7 @@ def test_open_of_a_path_with_a_pipe_does_not_raise(monkeypatch, tmp_path, captur
     finally:
         set_dataset_idx(None)
         uninstall_posix_fallback()
-    assert any(f"pathname=file://{tmp_path}/a%7Cb.txt|" in n for n in captured), captured
+    assert [parse(n)[1]["pathname"] for n in captured if "fs_op=open" in n] == [p.as_uri()]
 
 
 def test_open_with_string_path_resolves_uri(monkeypatch, tmp_path, capture_record_function):
@@ -883,3 +888,408 @@ def test_a_file_outside_the_dataset_root_is_captured_in_a_checkpoint_and_not_out
         disable_storage_capture()
     pathnames = {parse(n)[1]["pathname"] for n in captured.names() if n.startswith("storage_op|")}
     assert pathnames == {f"file://{tmp_path}/in.bin"}
+
+
+def _storage_fields(captured):
+    return [parse(n)[1] for n in captured.names() if n.startswith("storage_op|")]
+
+
+def test_os_fsync_of_a_file_object_syncs_it_and_names_its_fd(monkeypatch, tmp_path, capture_record_function):
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(unconditional=True)
+    try:
+        with open(tmp_path / "fo.bin", "wb") as fh:
+            fd = fh.fileno()
+            fh.write(b"x")
+            fh.flush()
+            _os.fsync(fh)
+    finally:
+        uninstall_posix_fallback()
+    assert [f["fd"] for f in _op_fields(captured, "fsync")] == [str(fd)]
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_os_pread_of_a_file_object_raises_the_error_of_the_os_call(tmp_path):
+    # os.pread takes only an int fd, unlike os.fsync.
+    p = tmp_path / "po.bin"
+    p.write_bytes(b"0123")
+    with open(p, "rb") as fh, pytest.raises(TypeError, match="cannot be interpreted as an integer"):
+        _os.pread(fh, 2, 1)  # type: ignore[arg-type]
+
+
+def test_an_fd_call_on_an_object_that_is_not_an_fd_raises_the_error_of_the_os_call():
+    install_posix_fallback(unconditional=True)
+    try:
+        with pytest.raises(TypeError, match="fileno"):
+            _os.fsync("not an fd")  # type: ignore[arg-type]
+    finally:
+        uninstall_posix_fallback()
+
+
+def test_a_dataset_read_is_captured_when_only_a_checkpoint_root_is_set(monkeypatch, tmp_path, capture_record_function):
+    data = tmp_path / "data.bin"
+    data.write_bytes(b"abc")
+    checkpoints = tmp_path / "ckpt"
+    checkpoints.mkdir()
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(checkpoint_root=str(checkpoints))
+    set_dataset_idx(3)
+    try:
+        with open(data, "rb") as fh:
+            assert fh.read() == b"abc"
+    finally:
+        set_dataset_idx(None)
+        uninstall_posix_fallback()
+    assert [(f["fs_op"], f["idx"]) for f in _storage_fields(captured)] == [("open", "3"), ("read", "3"), ("close", "3")]
+
+
+def test_unconditional_mode_captures_a_file_outside_the_dataset_root(monkeypatch, tmp_path, capture_record_function):
+    root = tmp_path / "dataset"
+    root.mkdir()
+    outside = tmp_path / "setup.cfg"
+    outside.write_bytes(b"x")
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(unconditional=True, dataset_root=str(root))
+    try:
+        with open(outside, "rb") as fh:
+            fh.read()
+    finally:
+        uninstall_posix_fallback()
+    assert [f["fs_op"] for f in _storage_fields(captured)] == ["open", "read", "close"]
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_next_on_a_text_traced_file_reads_the_next_line(tmp_path):
+    p = tmp_path / "data.csv"
+    p.write_text("header\nrow1\n")
+    with open(p) as fh:
+        assert next(fh) == "header\n"
+        assert fh.readline() == "row1\n"
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_a_traced_file_is_an_instance_of_the_io_class_of_the_file_it_wraps(tmp_path):
+    p = tmp_path / "kinds.bin"
+    p.write_bytes(b"x")
+    with open(p) as text, open(p, "rb") as buffered, open(p, "rb", buffering=0) as raw:
+        assert isinstance(text, posix_fallback._TracedFile)
+        assert isinstance(text, io.TextIOBase)
+        assert isinstance(buffered, io.BufferedIOBase)
+        assert isinstance(raw, io.RawIOBase)
+        assert all(isinstance(fh, io.IOBase) for fh in (text, buffered, raw))
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_a_traced_file_has_only_the_read_methods_of_the_file_it_wraps(tmp_path):
+    p = tmp_path / "m.txt"
+    p.write_text("x")
+    with open(p) as text, open(p, "rb", buffering=0) as raw:
+        assert [hasattr(text, name) for name in ("read1", "readinto", "readall")] == [False, False, False]
+        assert [hasattr(raw, name) for name in ("read1", "readinto", "readall")] == [False, True, True]
+
+
+def test_line_reads_and_writes_are_captured_with_their_utf8_byte_counts(monkeypatch, tmp_path, capture_record_function):
+    lines = tmp_path / "lines.txt"
+    lines.write_text("é1\né2\né3\né4\n", encoding="utf-8")  # 4 bytes in each line
+    out = tmp_path / "out.txt"
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback()
+    set_dataset_idx(9)
+    try:
+        with open(lines, encoding="utf-8") as fh:
+            assert next(fh) == "é1\n"
+            assert fh.readline() == "é2\n"
+            assert fh.readlines() == ["é3\n", "é4\n"]
+        with open(lines, encoding="utf-8") as fh:
+            assert len(list(fh)) == 4
+        with open(lines, "rb", buffering=0) as fh:
+            assert len(fh.readall()) == 16
+        with open(lines, encoding="utf-8") as fh:
+            assert fh.read(2) == "é1"
+        with open(out, "w", encoding="utf-8") as fh:
+            assert fh.write("éé") == 2
+            fh.writelines(iter(["é\n", "ab\n"]))
+    finally:
+        set_dataset_idx(None)
+        uninstall_posix_fallback()
+    assert out.read_text(encoding="utf-8") == "ééé\nab\n"
+    reads = [(f["func"], f["size_bytes"]) for f in _op_fields(captured, "read")]
+    assert reads == [
+        ("__next__", "4"),
+        ("readline", "4"),
+        ("readlines", "8"),
+        *[("__next__", "4")] * 4,
+        ("__next__", "0"),
+        ("readall", "16"),
+        ("read", "3"),
+    ]
+    writes = [(f["func"], f["size_bytes"]) for f in _op_fields(captured, "write")]
+    assert writes == [("write", "4"), ("writelines", "6")]
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_writelines_writes_the_lines_before_the_error_of_its_iterable(tmp_path):
+    p = tmp_path / "partial.txt"
+
+    def _lines():
+        yield "a\n"
+        raise RuntimeError("no more lines")
+
+    with open(p, "w") as fh, pytest.raises(RuntimeError, match="no more lines"):
+        fh.writelines(_lines())
+    assert p.read_text() == "a\n"
+
+
+def test_a_bytes_path_gives_a_text_uri(monkeypatch, tmp_path, capture_record_function):
+    p = tmp_path / "b.bin"
+    p.write_bytes(b"x")
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback()
+    set_dataset_idx(1)
+    try:
+        with open(_os.fsencode(p), "rb") as fh:
+            fh.read()
+        _os.close(_os.open(_os.fsencode(p), _os.O_RDONLY))
+    finally:
+        set_dataset_idx(None)
+        uninstall_posix_fallback()
+    assert [f["pathname"] for f in _op_fields(captured, "open")] == [f"file://{p}"] * 2
+
+
+def test_a_path_under_a_symlinked_root_is_in_the_root_by_either_name(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    install_posix_fallback(dataset_root=str(link))
+    try:
+        assert posix_fallback._in_scoped_root(str(real / "a.bin")) is True
+        assert posix_fallback._in_scoped_root(str(link / "a.bin")) is True
+        assert posix_fallback._in_scoped_root(str(tmp_path / "other" / "a.bin")) is False
+    finally:
+        uninstall_posix_fallback()
+
+
+def test_every_absolute_path_is_in_the_root_slash(tmp_path):
+    install_posix_fallback(dataset_root="/")
+    try:
+        assert posix_fallback._in_scoped_root(str(tmp_path / "a.bin")) is True
+        assert posix_fallback._in_scoped_root("/") is True
+    finally:
+        uninstall_posix_fallback()
+
+
+def test_a_file_opened_while_capture_is_on_sends_nothing_after_the_disable(
+    monkeypatch, tmp_path, capture_record_function
+):
+    p = tmp_path / "late.bin"
+    p.write_bytes(b"hello")
+    captured = capture_record_function(monkeypatch)
+    enable_storage_capture(unconditional=True)
+    try:
+        fh = open(p, "rb")  # noqa: SIM115 (the file stays open after the disable)
+    finally:
+        disable_storage_capture()
+    before = captured.names()
+    assert fh.read() == b"hello"
+    fh.close()
+    assert captured.names() == before
+
+
+def test_a_file_kept_open_over_two_capture_cycles_is_captured_only_while_capture_is_on(
+    monkeypatch, tmp_path, capture_record_function
+):
+    p = tmp_path / "long.bin"
+    p.write_bytes(b"0123")
+    captured = capture_record_function(monkeypatch)
+    enable_storage_capture(unconditional=True)
+    try:
+        fh = open(p, "rb")  # noqa: SIM115 (the file stays open over both cycles)
+        assert fh.read(2) == b"01"
+    finally:
+        disable_storage_capture()
+    assert fh.read(1) == b"2"
+    enable_storage_capture(unconditional=True)
+    try:
+        assert fh.read(1) == b"3"
+        fh.close()
+    finally:
+        disable_storage_capture()
+    assert [(f["offset"], f["size_bytes"]) for f in _op_fields(captured, "read")] == [("0", "2"), ("3", "1")]
+
+
+def test_a_file_name_with_a_quote_a_backslash_and_a_newline_leaves_the_host_trace_valid(tmp_path):
+    data = tmp_path / 'the "best"\\ sample\n.bin'
+    data.write_bytes(b"abc")
+    host = tmp_path / "host_rank0.json"
+    install_posix_fallback()
+    try:
+        et = torch.profiler.ExecutionTraceObserver().register_callback(str(host))
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU], execution_trace_observer=et):
+            set_dataset_idx(0)
+            try:
+                with open(data, "rb") as fh:
+                    assert fh.read() == b"abc"
+            finally:
+                set_dataset_idx(None)
+    finally:
+        uninstall_posix_fallback()
+    nodes = json.loads(host.read_text())["nodes"]
+    pathnames = {
+        parse(n["name"])[1]["pathname"]
+        for n in nodes
+        if n["name"].startswith("storage_op|") and "pathname=" in n["name"]
+    }
+    assert pathnames == {data.as_uri()}
+
+
+def _pathnames(captured, fs_op):
+    return [
+        parse(n)[1]["pathname"] for n in captured.names() if n.startswith(f"storage_op|storage_level=fs|fs_op={fs_op}|")
+    ]
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_a_relative_path_gives_the_absolute_uri_of_the_file(monkeypatch, tmp_path, capture_record_function):
+    (tmp_path / "rel.bin").write_bytes(b"x")
+    monkeypatch.chdir(tmp_path)
+    captured = capture_record_function(monkeypatch)
+    with open("rel.bin", "rb") as fh:
+        fh.read()
+    assert _pathnames(captured, "open") == [(tmp_path / "rel.bin").as_uri()]
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_a_percent_sign_in_a_file_name_stays_a_literal_in_the_uri(monkeypatch, tmp_path, capture_record_function):
+    p = tmp_path / "a%41b.bin"
+    p.write_bytes(b"x")
+    captured = capture_record_function(monkeypatch)
+    with open(p, "rb") as fh:
+        fh.read()
+    (uri,) = _pathnames(captured, "open")
+    assert uri == p.as_uri()
+    assert urllib.request.url2pathname(urllib.parse.urlparse(uri).path) == str(p)
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_a_file_name_that_is_not_utf8_gives_a_utf8_uri_of_its_bytes(monkeypatch, tmp_path, capture_record_function):
+    bad = _os.path.join(_os.fsencode(tmp_path), b"bad\xff.bin")
+    captured = capture_record_function(monkeypatch)
+    with pytest.raises(OSError):
+        open(bad, "rb")  # noqa: SIM115 (the open fails: no file to close)
+    (uri,) = _pathnames(captured, "open")
+    uri.encode("utf-8")
+    assert urllib.parse.unquote_to_bytes(urllib.parse.urlparse(uri).path) == bad
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_a_traced_file_can_be_weakly_referenced(tmp_path):
+    p = tmp_path / "w.bin"
+    p.write_bytes(b"x")
+    with open(p, "rb") as fh:
+        assert weakref.ref(fh)() is fh
+        weakref.finalize(fh, lambda: None)
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_readinto1_is_captured_with_its_byte_count(monkeypatch, tmp_path, capture_record_function):
+    p = tmp_path / "r1.bin"
+    p.write_bytes(b"0123456789abcdef")
+    captured = capture_record_function(monkeypatch)
+    buf = bytearray(10)
+    with open(p, "rb") as fh:
+        assert fh.readinto1(buf) == 10
+    assert [(f["func"], f["size_bytes"]) for f in _op_fields(captured, "read")] == [("readinto1", "10")]
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_writelines_captures_the_reads_of_its_iterable(monkeypatch, tmp_path, capture_record_function):
+    src = tmp_path / "src.bin"
+    src.write_bytes(b"line1\nline2\n")
+    dst = tmp_path / "dst.bin"
+    captured = capture_record_function(monkeypatch)
+    with open(src, "rb") as rf, open(dst, "wb") as wf:
+        wf.writelines(line for line in rf)
+    assert dst.read_bytes() == b"line1\nline2\n"
+    src_reads = [f for f in _storage_fields(captured) if f["fs_op"] == "read" and f["pathname"] == src.as_uri()]
+    assert sum(int(f["size_bytes"]) for f in src_reads) == 12
+    assert [(f["func"], f["size_bytes"]) for f in _op_fields(captured, "write")] == [("writelines", "12")]
+
+
+def test_a_non_blocking_write_that_writes_nothing_has_size_0(monkeypatch, capture_record_function):
+    r_fd, w_fd = _os.pipe()
+    _os.set_blocking(w_fd, False)
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(unconditional=True)
+    try:
+        with open(w_fd, "wb", buffering=0) as wf:
+            while wf.write(b"a" * 65536) is not None:
+                pass
+    finally:
+        uninstall_posix_fallback()
+        _os.close(r_fd)
+    assert _op_fields(captured, "write")[-1]["size_bytes"] == "0"
+
+
+def test_os_fsync_of_a_file_under_the_checkpoint_root_names_the_file(monkeypatch, tmp_path, capture_record_function):
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    p = ckpt / "state.bin"
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(checkpoint_root=str(ckpt))
+    try:
+        with open(p, "wb") as fh:
+            fh.write(b"abc")
+            fh.flush()
+            _os.fsync(fh)
+            _os.fsync(fh.fileno())
+    finally:
+        uninstall_posix_fallback()
+    assert _pathnames(captured, "fsync") == [p.as_uri()] * 2
+
+
+def test_an_fd_and_a_dir_fd_under_the_dataset_root_are_captured(monkeypatch, tmp_path, capture_record_function):
+    data = tmp_path / "data"
+    data.mkdir()
+    p = data / "a.bin"
+    p.write_bytes(b"01234567")
+    dfd = _os.open(str(data), _os.O_RDONLY)
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(dataset_root=str(data))
+    try:
+        with open(_os.open(str(p), _os.O_RDONLY), "rb") as fh:
+            assert fh.read() == b"01234567"
+        _os.close(_os.open("a.bin", _os.O_RDONLY, dir_fd=dfd))
+    finally:
+        uninstall_posix_fallback()
+        _os.close(dfd)
+    fields = [(f["fs_op"], f["func"], f["pathname"], f.get("size_bytes")) for f in _storage_fields(captured)]
+    assert fields == [
+        ("open", "os.open", p.as_uri(), None),
+        ("open", "builtins.open", p.as_uri(), None),
+        ("read", "read", p.as_uri(), "8"),
+        ("close", "close", p.as_uri(), None),
+        ("open", "os.open", p.as_uri(), None),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("open_kwargs", "write"),
+    [
+        ({"encoding": "utf-16"}, lambda fh: [fh.write(c) for c in "abc"]),
+        ({"encoding": "utf-16"}, lambda fh: fh.writelines(["a", "b", "c"])),
+        ({"encoding": "utf-8", "newline": "\r\n"}, lambda fh: fh.write("a\nb\nc\n")),
+        ({"encoding": "utf-8"}, lambda fh: (fh.reconfigure(encoding="utf-32-le"), fh.write("abcd"))),
+    ],
+    ids=["utf-16 BOM", "utf-16 writelines", "CRLF", "reconfigure"],
+)
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_text_writes_send_the_bytes_that_reach_the_file(
+    monkeypatch, tmp_path, capture_record_function, open_kwargs, write
+):
+    p = tmp_path / "t.txt"
+    captured = capture_record_function(monkeypatch)
+    with open(p, "w", **open_kwargs) as fh:
+        write(fh)
+    sizes = [int(f["size_bytes"]) for f in _op_fields(captured, "write")]
+    assert sum(sizes) == p.stat().st_size

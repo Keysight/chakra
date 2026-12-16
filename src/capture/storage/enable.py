@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import functools
 import os
+import warnings
 from pathlib import Path
 from typing import Callable
 
 from . import marks, posix_fallback
-from ._emit import reset_global_metadata_flag
+from ._emit import install_window_hook, start_window, uninstall_window_hook
 from ._state import get_backend_hint, get_rank, get_target, set_trace_identity
 from .batch_sync import (
     install as install_batch_sync,
@@ -102,7 +103,10 @@ def enable_storage_capture(
     checkpoint_root: str | None = None,
 ) -> None:
     """
-    Install all overlay hooks. Idempotent.
+    Install all overlay hooks.
+
+    A second call while the capture is on does nothing: the hooks, the identity and the roots
+    of the first call stay. Call ``disable_storage_capture()`` first to change them.
 
     `backend_hint` and `target` are written once into the trace as Chakra ET
     GlobalMetadata, not stamped onto every emitted node. The first storage
@@ -120,10 +124,12 @@ def enable_storage_capture(
     opened under it have their inode sent to the mark listeners as an "inode" scope mark,
     and the backing block device is seeded once here. Defaults to the
     CHAKRA_CAPTURE_STORAGE_DATASET_ROOT environment variable when not passed.
+    A dataset root that does not exist gives a RuntimeWarning, because it is often a typo. Enable creates no directory.
 
     `checkpoint_root`: absolute path of the checkpoint directory, used for capture scope
     like `dataset_root`. Defaults to the CHAKRA_CAPTURE_STORAGE_CHECKPOINT_ROOT environment
-    variable when not passed.
+    variable when not passed. It need not exist yet: the block devices of its nearest existing
+    parent are seeded. Enable creates no directory.
 
     Limits: PyTorch 2.4 or later. Older versions lack ``torch.distributed.checkpoint.save``, the
     ``execution_trace_observer`` argument of the profiler, or the time base in the trace.
@@ -135,18 +141,23 @@ def enable_storage_capture(
     profiler records (for example in the wait step of a profiler schedule), is not detected and can
     damage the main trace file.
     """
-    reset_global_metadata_flag()
+    global _ENABLED
+    if _ENABLED:
+        return
 
     if dataset_root is None:
         dataset_root = os.environ.get("CHAKRA_CAPTURE_STORAGE_DATASET_ROOT") or None
     if checkpoint_root is None:
         checkpoint_root = os.environ.get("CHAKRA_CAPTURE_STORAGE_CHECKPOINT_ROOT") or None
+    if dataset_root and not os.path.isdir(dataset_root):
+        warnings.warn(
+            f"dataset_root {dataset_root!r} does not exist yet. If the path is wrong, no dataset file is captured.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
-    global _ENABLED
     identity_before = (get_backend_hint(), get_target())
     set_trace_identity(backend_hint, target)
-    if _ENABLED:
-        return
     try:
         _install_all(unconditional, dataset_root, checkpoint_root)
     except BaseException:
@@ -154,7 +165,16 @@ def enable_storage_capture(
         _uninstall_all()
         set_trace_identity(*identity_before)
         raise
+    start_window()
     _ENABLED = True
+
+
+def _nearest_existing(path: str) -> str:
+    """Return `path`, or its nearest parent that exists."""
+    path = os.path.abspath(path)
+    while not os.path.exists(path) and path != os.path.dirname(path):
+        path = os.path.dirname(path)
+    return path
 
 
 def _install_all(unconditional: bool, dataset_root: str | None, checkpoint_root: str | None) -> None:
@@ -162,11 +182,9 @@ def _install_all(unconditional: bool, dataset_root: str | None, checkpoint_root:
     for root in (dataset_root, checkpoint_root):
         if not root:
             continue
-        # A checkpoint dir may not exist yet on the first run; create it so its
-        # device can be resolved here rather than after the first save, by
-        # which point the scope would have missed that save's block events.
-        os.makedirs(root, exist_ok=True)
-        devs.extend(_scope_devs_for(root))
+        # A checkpoint dir may not exist yet on the first run. Seed the devices of its nearest
+        # existing parent now: after the first save, the scope would miss that save's block events.
+        devs.extend(_scope_devs_for(_nearest_existing(root)))
     if install_torch_save_patch():
         _UNINSTALLERS.append(uninstall_torch_save_patch)
     if install_dcp_patch():
@@ -185,11 +203,17 @@ def _install_all(unconditional: bool, dataset_root: str | None, checkpoint_root:
         _UNINSTALLERS.append(uninstall_dataloader_tracker)
     if install_batch_sync():
         _UNINSTALLERS.append(uninstall_batch_sync)
+    if install_window_hook():
+        _UNINSTALLERS.append(uninstall_window_hook)
     # The scope marks go last, so a step that fails sends no mark.
     # A listener that raises is the one exception: the marks before it were sent.
+    _send_scope_marks(devs)
+
+
+def _send_scope_marks(devs: list[int]) -> None:
     rank = get_rank()
     if rank is None:
-        rank = int(os.environ.get("RANK", "0"))
+        rank = int(os.environ.get("RANK", "").strip() or 0)
     marks.scope("rank", rank=rank)
     for dev in devs:
         marks.scope("dev", dev=dev)

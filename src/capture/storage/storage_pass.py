@@ -14,6 +14,10 @@ Use ``StoragePass`` as a pass of ``PyTorchConverter.convert``. It handles these 
 - A node with a ``storage_level`` attribute and any other name (for example a node from a kernel-level I/O tracer)
   becomes a ``STORAGE_NODE`` with ``StorageInfo`` from its attributes.
 
+``trace_merge`` folds the fs result markers and the checkpoint ``total_bytes`` markers into their spans and regions.
+A host trace that no merge folded (one process, converted without the merge) still has them. ``StoragePass`` folds
+them first, with the functions of the merge.
+
 The contract fields are mapped one to one:
 
 - storage_level: fs, page, block or device.
@@ -28,6 +32,7 @@ The module also has ``bridge_thread_roots`` and ``cleanup_worker_proc_artifacts`
 
 from __future__ import annotations
 
+import urllib.parse
 from typing import Dict
 
 from chakra.schema.protobuf.et_def_pb2 import (
@@ -48,7 +53,8 @@ from chakra.schema.protobuf.storage_pb2 import (
     PageOp,
 )
 
-from ._patterns import decode_value
+from .checkpoint_total import fold_checkpoint_totals
+from .fs_op_result import RESULT_FS_OP, fold_fs_op_results
 
 # Stamped into GlobalMetadata by apply_storage_pass. Bump on contract changes.
 STORAGE_SCHEMA_VERSION = "typed-storage-v1"
@@ -122,7 +128,8 @@ def _parse(name: str) -> tuple[str, dict[str, str]] | None:
         if "=" not in part:
             return None
         k, _, v = part.partition("=")
-        fields[k] = decode_value(v)
+        # A protobuf string takes only UTF-8: an escaped byte that is not UTF-8 becomes U+FFFD.
+        fields[k] = urllib.parse.unquote(v)
     return head, fields
 
 
@@ -281,7 +288,7 @@ def apply_storage_pass(node_map: Dict[int, Node]) -> dict[str, str]:
       appended as attributes.
     - ``checkpoint|...`` becomes a DATA_OP_NODE with DATA_OP_CHECKPOINT. The fields are appended as attributes.
     - ``chakra_global_metadata|...`` is removed. Its fields are returned. The field ``worker_id`` is returned only
-      when every such node has the same one.
+      when every such node has the same one, and every node with a ``worker_id`` attribute has that one too.
     - A node with another name and a ``storage_level`` attribute becomes a STORAGE_NODE with StorageInfo from its
       attributes.
 
@@ -326,12 +333,55 @@ def apply_storage_pass(node_map: Dict[int, Node]) -> dict[str, str]:
     for nid in to_drop:
         del node_map[nid]
 
-    # A merged trace has the node of main (no worker_id) and one node for each worker. Lift the
-    # worker_id only when every node has the same one: the trace of one worker alone.
-    if len(set(global_worker_ids)) == 1 and global_worker_ids[0] is not None:
-        lifted_global["worker_id"] = global_worker_ids[0]
+    worker_id = _lifted_worker_id(global_worker_ids, node_map)
+    if worker_id is not None:
+        lifted_global["worker_id"] = worker_id
 
     return lifted_global
+
+
+def _lifted_worker_id(global_worker_ids: list[str | None], node_map: Dict[int, Node]) -> str | None:
+    """
+    Return the worker_id that the global metadata names, or None.
+
+    A merged trace has the node of main (no worker_id) and one node for each worker. Main sends no node when it has
+    no field to send, but the merge gives each node of main the worker_id -1. So the worker_id is lifted only when
+    every metadata node and every node with a worker_id attribute names the same one: the trace of one worker alone.
+    """
+    if len(set(global_worker_ids)) != 1 or global_worker_ids[0] is None:
+        return None
+    node_worker_ids = {_attr_fields(n).get("worker_id") for n in node_map.values()} - {None}
+    return global_worker_ids[0] if node_worker_ids <= {global_worker_ids[0]} else None
+
+
+def _is_unfolded_mark(name: str) -> bool:
+    """Return True for an fs result marker or a checkpoint ``total_bytes`` marker, which the merge folds."""
+    parsed = _parse(name)
+    if parsed is None:
+        return False
+    kind, fields = parsed
+    if kind == _KIND_STORAGE:
+        return fields.get("fs_op") == RESULT_FS_OP
+    return kind == _KIND_CHECKPOINT and "total_bytes" in fields and "op_id" not in fields
+
+
+def _fold_unmerged_marks(node_map: Dict[int, Node], parents: Dict[int, int]) -> None:
+    """
+    Fold the markers of a host trace that no merge folded, in place, as ``trace_merge`` folds them.
+
+    ``parents`` gives the ctrl parent of each node by id. A trace without such a marker is not changed.
+    """
+    if not any(_is_unfolded_mark(n.name) for n in node_map.values()):
+        return
+    nodes = [{"id": nid, "name": n.name, "ctrl_deps": parents.get(nid)} for nid, n in node_map.items()]
+    fold_checkpoint_totals(nodes)
+    fold_fs_op_results(nodes)
+    names = {node["id"]: node["name"] for node in nodes}
+    for nid in list(node_map):
+        if nid in names:
+            node_map[nid].name = names[nid]
+        else:
+            del node_map[nid]
 
 
 def bridge_thread_roots(node_map: Dict[int, Node]) -> int:
@@ -397,8 +447,15 @@ def cleanup_worker_proc_artifacts(node_map: Dict[int, Node]) -> int:
 class StoragePass:
     """The storage pass as a ``ConverterPass`` of ``PyTorchConverter.convert``."""
 
+    def __init__(self) -> None:
+        # The protobuf ctrl_deps can lack the parent: the converter sets it only when the parent comes first, and a
+        # host trace that no merge sorted has each node after its children.
+        self._parents: Dict[int, int] = {}
+
     def node_attrs(self, json_node) -> list[AttributeProto]:
+        self._parents[json_node.id] = json_node.parent
         return contract_attr_protos(json_node)
 
     def apply(self, node_map: Dict[int, Node]) -> dict[str, str]:
+        _fold_unmerged_marks(node_map, self._parents)
         return apply_storage_pass(node_map)

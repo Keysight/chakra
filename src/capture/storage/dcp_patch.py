@@ -54,15 +54,17 @@ import itertools
 import os
 from typing import Any
 
+import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint import state_dict_saver
 
 from ._emit import checkpoint_region, emit_checkpoint
-from ._state import capture_suppressed, get_rank
+from ._patterns import file_uri
+from ._state import capture_suppressed
 
 _ORIG_DCP_SAVE: Any = None
 _INSTALLED = False
-# Module-level counter; ids are "dcp_save:N".
+# Module-level counter; ids are "dcp_save:<pid>:N". The pid keeps the ids of forked processes apart.
 _CHECKPOINT_COUNTER = itertools.count()
 
 # DCP names each rank's shard "__<rank>_<n>.distcp" (filesystem.py
@@ -88,9 +90,15 @@ def _target_dir(kwargs) -> str | None:
     return os.fspath(path) if path is not None else None
 
 
-def _this_rank() -> int:
-    rank = get_rank()
-    return int(os.environ.get("RANK", "0")) if rank is None else rank
+def _shard_rank(kwargs) -> int:
+    """
+    Return the rank that names the shards of a dcp.save call: the rank in its process group.
+
+    Without a process group, or with no_dist=True, DCP saves as rank 0, whatever RANK says.
+    """
+    if kwargs.get("no_dist") or not (dist.is_available() and dist.is_initialized()):
+        return _COORDINATOR_RANK
+    return dist.get_rank(kwargs.get("process_group"))
 
 
 def _bytes_written(directory: str | None, rank: int) -> int:
@@ -120,17 +128,19 @@ def _patched_dcp_save(*args, **kwargs):
     if capture_suppressed():
         return _ORIG_DCP_SAVE(*args, **kwargs)
     directory = _target_dir(kwargs)
-    uri = f"file://{directory}" if directory is not None else "file:///<unknown>"
-    cid = f"dcp_save:{next(_CHECKPOINT_COUNTER)}"
+    uri = file_uri(directory) if directory is not None else "file:///<unknown>"
+    cid = f"dcp_save:{os.getpid()}:{next(_CHECKPOINT_COUNTER)}"
+    total = -1
     try:
         with checkpoint_region(uri=uri, func="dcp.save", checkpoint_id=cid):
-            return _ORIG_DCP_SAVE(*args, **kwargs)
+            result = _ORIG_DCP_SAVE(*args, **kwargs)
+        total = _bytes_written(directory, _shard_rank(kwargs))
+        return result
     finally:
         # Post-write metadata marker (zero-duration), like the torch.save hook's. A failed save
-        # sends it too: the merge needs one marker for each region.
-        emit_checkpoint(
-            uri=uri, func="dcp.save", checkpoint_id=cid, total_bytes=_bytes_written(directory, _this_rank())
-        )
+        # sends it too, with total_bytes -1: the merge needs one marker for each region, and the
+        # files in the directory can be of an earlier save.
+        emit_checkpoint(uri=uri, func="dcp.save", checkpoint_id=cid, total_bytes=total)
 
 
 def install_dcp_patch() -> bool:

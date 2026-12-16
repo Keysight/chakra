@@ -27,7 +27,7 @@ def _reset_capture_state():
     _state.set_world_size(None)
     _state.set_batch_id(None)
     _state.batch_position.reset()
-    _state.set_worker_capture_off(False)
+    _state.set_worker_capture_on(False)
 
 
 @pytest.fixture(autouse=True)

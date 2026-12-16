@@ -35,7 +35,7 @@ from typing import Any, Callable
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
-from chakra.src.capture.storage.dataloader_tracker import make_worker_init_fn
+from chakra.src.capture.storage.dataloader_tracker import finalize_worker_traces, make_worker_init_fn
 from chakra.src.capture.storage.dataset_wrapper import wrap_dataset
 from chakra.src.capture.storage.enable import disable_storage_capture, enable_storage_capture
 from chakra.src.capture.storage.rank_tracker import install_rank_tracker, uninstall_rank_tracker
@@ -58,6 +58,8 @@ SENTINEL_NAME = "main_in_loop"
 SENTINEL_WAIT_SECONDS = 30
 # The path of this file, for the tests that start it in a child interpreter.
 CHILD_PATH = Path(__file__)
+# Longer than the 5 s join, SIGTERM and 5 s join that the DataLoader shutdown gives the slow worker 0.
+SLOW_FLUSH_SECONDS = 11
 
 
 def last_json_line(stdout: str) -> Any:
@@ -82,10 +84,28 @@ class ItemDataset(Dataset):
         return torch.tensor([idx])
 
 
-class FailingDataset(ItemDataset):
-    """Raise a ValueError for one index."""
+class CachingDataset(ItemDataset):
+    """Save each item with torch.save into the ``cache`` folder, as a dataset that caches its decoded items does."""
+
+    def __init__(self, out: Path) -> None:
+        super().__init__(out)
+        self._cache = out / "cache"
+        self._cache.mkdir(exist_ok=True)
 
     def __getitem__(self, idx: int) -> torch.Tensor:
+        item = super().__getitem__(idx)
+        torch.save(item, str(self._cache / f"{idx}.pt"))
+        return item
+
+
+class FailingDataset(ItemDataset):
+    """Raise a ValueError for one index. The items after batch 1 wait until main is in the consume loop."""
+
+    def __getitem__(self, idx: int) -> torch.Tensor:
+        if idx >= 2 * BATCH_SIZE:
+            # The merge drops a batch that a worker made before the profiled window and main did
+            # not consume. Batches 2 and 3 are not consumed, so the workers must make them in the window.
+            _wait_for_sentinel(self._data.parent)
         if idx == BAD_INDEX:
             raise ValueError(ERROR_TEXT)
         return super().__getitem__(idx)
@@ -97,14 +117,8 @@ class DyingDataset(ItemDataset):
     def __getitem__(self, idx: int) -> torch.Tensor:
         if idx == DEAD_INDEX:
             # Torch raises an error in main at any bytecode when a worker dies. Main must be
-            # in the consume loop then, where the scenario catches the error. This wait
-            # synchronises the scenario. It is not a retry.
-            sentinel = _sentinel(self._data.parent)
-            deadline = time.monotonic() + SENTINEL_WAIT_SECONDS
-            while not sentinel.exists():
-                if time.monotonic() > deadline:
-                    raise RuntimeError(f"main did not create {sentinel.name} in {SENTINEL_WAIT_SECONDS} s")
-                time.sleep(0.01)
+            # in the consume loop then, where the scenario catches the error.
+            _wait_for_sentinel(self._data.parent)
             os._exit(3)
         return super().__getitem__(idx)
 
@@ -131,6 +145,16 @@ class UnbalancedIterable(IterableDataset):
 
 def _sentinel(out: Path) -> Path:
     return out / SENTINEL_NAME
+
+
+def _wait_for_sentinel(out: Path) -> None:
+    """Wait until main creates the sentinel in ``out``. This wait synchronises a scenario. It is not a retry."""
+    sentinel = _sentinel(out)
+    deadline = time.monotonic() + SENTINEL_WAIT_SECONDS
+    while not sentinel.exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"main did not create {sentinel.name} in {SENTINEL_WAIT_SECONDS} s")
+        time.sleep(0.01)
 
 
 def _write_items(out: Path) -> None:
@@ -164,11 +188,27 @@ def _symbols() -> dict[str, object]:
     fdatasync = getattr(os, "fdatasync", None)
     if fdatasync is not None:
         symbols["os.fdatasync"] = fdatasync
+    on_profiler_start = getattr(torch.autograd.profiler, "_run_on_profiler_start", None)
+    if on_profiler_start is not None:
+        symbols["profiler._run_on_profiler_start"] = on_profiler_start
     return symbols
 
 
 def _rank() -> int:
     return int(os.environ.get("RANK", "0"))
+
+
+def _slow_down_the_flush_of_worker_0(seconds: float) -> None:
+    """Make worker 0 wait ``seconds`` before it exports its device file, as a worker with a large trace does."""
+    export = torch.profiler.profile.export_chrome_trace
+
+    def slow_export(self: torch.profiler.profile, path: str) -> None:
+        # The worker info is gone when the worker writes its files: the file name tells the worker.
+        if path.endswith("_w0.json"):
+            time.sleep(seconds)
+        export(self, path)
+
+    torch.profiler.profile.export_chrome_trace = slow_export
 
 
 def _consume(it: Any, observed: dict[str, Any], *, stop_after: int | None = None, sentinel: Path | None = None) -> None:
@@ -204,6 +244,10 @@ def _capture(
     start_method: str = "fork",
     first_iter_in_profiler: bool = False,
     warmup_epoch: bool = False,
+    merge_before_finalize: bool = False,
+    pass_after_disable: bool = False,
+    slow_flush: bool = False,
+    wait_before_profiler: float = 0.0,
 ) -> dict[str, Any]:
     """Run the capture flow for one process. Return what it observed.
 
@@ -213,6 +257,15 @@ def _capture(
     then fork while the main profiler is active.
     ``warmup_epoch`` reads one full epoch before the profiler starts. The profiled epoch then
     runs on a new iterator of the same loader. Use it with ``persistent=True``.
+    ``merge_before_finalize`` merges once while the persistent workers still run, and reports that
+    merge's error in ``early_merge_error``.
+    ``pass_after_disable`` reads the loader once more after ``disable_storage_capture()`` and finalizes
+    again, as a last validation pass does. It reports in ``changed_worker_files`` the worker host files
+    that this pass changed.
+    ``slow_flush`` makes worker 0 write its files for ``SLOW_FLUSH_SECONDS``. The time that the workers
+    took to stop is in ``stop_seconds``.
+    ``wait_before_profiler`` is the wait after the first ``iter()``, before the main observer starts: the
+    workers make the first batches before the profiled window.
     """
     rank = _rank()
     observed: dict[str, Any] = {
@@ -229,6 +282,8 @@ def _capture(
         loader_options["in_order"] = False
         observed["out_of_order"] = True
     _write_items(out)
+    if slow_flush:
+        _slow_down_the_flush_of_worker_0(SLOW_FLUSH_SECONDS)
     before = _symbols()
     enable_storage_capture(backend_hint="local_tmpfs")
     try:
@@ -244,6 +299,7 @@ def _capture(
         )
         # Pre-spawn the workers BEFORE the main observer is registered.
         it = None if first_iter_in_profiler else iter(loader)
+        time.sleep(wait_before_profiler)
         if warmup_epoch:
             _consume(it, {"items": [], "batches": 0, "error": None})
             it = None
@@ -261,13 +317,30 @@ def _capture(
                     it._inner._shutdown_workers()
                     break
         prof.export_chrome_trace(str(out / f"device_rank{rank}.json"))
+        if merge_before_finalize:
+            early: dict[str, Any] = {"merge_error": None}
+            _merge(out, early)
+            observed["early_merge_error"] = early["merge_error"]
         # Make the workers exit now, so that each one finalizes its files before the merge.
-        assert it is not None, "a scenario has at least one epoch"
-        it._inner._shutdown_workers()
+        stop_start = time.monotonic()
+        if persistent:
+            finalize_worker_traces(loader)
+        else:
+            assert it is not None, "a scenario has at least one epoch"
+            it._inner._shutdown_workers()
+        observed["stop_seconds"] = time.monotonic() - stop_start
     finally:
         disable_storage_capture()
     after = _symbols()
     observed["not_restored"] = sorted(name for name, symbol in before.items() if after[name] is not symbol)
+    if pass_after_disable:
+        worker_files = f"host_rank{rank}_l*_i*_w*.json"
+        before_pass = {path.name: path.read_bytes() for path in out.glob(worker_files)}
+        _consume(iter(loader), {"items": [], "batches": 0, "error": None})
+        finalize_worker_traces(loader)
+        observed["changed_worker_files"] = sorted(
+            path.name for path in out.glob(worker_files) if before_pass.get(path.name) != path.read_bytes()
+        )
     return observed
 
 
@@ -367,8 +440,8 @@ def _two_worker_loaders(out: Path) -> dict[str, Any]:
             _consume(second_it, second_seen)
         prof.export_chrome_trace(str(out / f"device_rank{rank}.json"))
         # Make the workers exit now, so that each one finalizes its files before the merge.
-        first_it._inner._shutdown_workers()
-        second_it._inner._shutdown_workers()
+        for loader in loaders:
+            finalize_worker_traces(loader)
     finally:
         disable_storage_capture()
     after = _symbols()
@@ -403,20 +476,27 @@ def _ddp_capture(out: Path) -> dict[str, Any]:
 _SCENARIOS: dict[str, Callable[[Path], dict[str, Any]]] = {
     "normal": lambda out: _capture(out, ItemDataset(out)),
     "early_stop": lambda out: _capture(out, ItemDataset(out), stop_after=1),
+    # Each worker counts its torch.save calls from the same number, which it got from main at the fork.
+    "caching": lambda out: _capture(out, CachingDataset(out)),
     "persistent": lambda out: _capture(out, ItemDataset(out), persistent=True, epochs=2),
-    "getitem_error": lambda out: _capture(out, FailingDataset(out)),
+    "getitem_error": lambda out: _capture(out, FailingDataset(out), sentinel=_sentinel(out)),
     "worker_dies": lambda out: _capture(out, DyingDataset(out), sentinel=_sentinel(out)),
     "iterable": lambda out: _capture(out, ShardedIterable(), wrap=False),
     # 3 batches on 2 workers, so the second epoch starts on the other worker if the numbers do not restart.
     "odd_epoch": lambda out: _capture(out, ItemDataset(out, num_items=6), persistent=True, epochs=2),
     "unbalanced_iterable": lambda out: _capture(out, UnbalancedIterable(), wrap=False),
-    "out_of_order": lambda out: _capture(out, ItemDataset(out), in_order=False),
+    # The workers make the batches before the profiler starts, and main receives them inside it.
+    "out_of_order": lambda out: _capture(out, ItemDataset(out), in_order=False, wait_before_profiler=1.0),
     "two_loaders": _two_loaders,
     "two_worker_loaders": _two_worker_loaders,
     # The second epoch forks new workers inside the profiler.
     "nonpersistent_two_epochs": lambda out: _capture(out, ItemDataset(out), epochs=2),
     # One full epoch before the profiler starts, then one epoch inside it.
     "warmup_epoch": lambda out: _capture(out, ItemDataset(out), persistent=True, warmup_epoch=True),
+    "merge_before_finalize": lambda out: _capture(out, ItemDataset(out), persistent=True, merge_before_finalize=True),
+    # A last pass over the loader after the capture is disabled forks new workers.
+    "pass_after_disable": lambda out: _capture(out, ItemDataset(out), persistent=True, pass_after_disable=True),
+    "slow_flush": lambda out: _capture(out, ItemDataset(out), persistent=True, slow_flush=True),
     "first_iter_inside_profiler": lambda out: _capture(out, ItemDataset(out), first_iter_in_profiler=True),
     "spawn_workers": lambda out: _capture(out, ItemDataset(out), start_method="spawn"),
     "ddp": _ddp_capture,

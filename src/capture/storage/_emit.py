@@ -12,16 +12,18 @@ Per-trace constants go in global metadata, not on every node. Stamping every
 storage region with the same ``backend_type`` and ``target`` produces O(N)
 duplicated attrs in the resulting Chakra ET. The trace's ``GlobalMetadata`` is a
 better home for them. So this module emits a single ``chakra_global_metadata``
-record_function region the first time any storage region fires after
-``enable_storage_capture(...)``; a converter can lift those fields out of the
-node graph and into the ET's ``GlobalMetadata`` at convert time.
+record_function region the first time any storage region fires in a window; a converter
+can lift those fields out of the node graph and into the ET's ``GlobalMetadata`` at convert time.
+
+A window starts at each ``enable_storage_capture(...)`` and each time a profiler starts
+recording. Each trace file that a profiler writes gets its own metadata region.
 """
 
 from __future__ import annotations
 
 import threading
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Any, Iterator
 
 import torch
 from torch.profiler import record_function
@@ -46,7 +48,9 @@ from ._state import (
 )
 from .fs_op_result import RESULT_FS_OP
 
-_local = threading.local()
+_window = 0
+_metadata_claim = threading.Lock()
+_ORIG_RUN_ON_PROFILER_START: Any = None
 
 
 def _profiler_active() -> bool:
@@ -61,23 +65,56 @@ def _profiler_active() -> bool:
     return getattr(torch.autograd.profiler, "_is_profiler_enabled", False) or torch.autograd._profiler_enabled()
 
 
-def reset_global_metadata_flag() -> None:
-    """
-    Clear the per-thread "metadata already emitted" guard.
+def start_window() -> None:
+    """Start a new window: the next storage event in a profiler sends the metadata region again."""
+    global _window, _metadata_claim
+    _window += 1
+    _metadata_claim = threading.Lock()
 
-    Called by ``disable_storage_capture()`` so a subsequent enable cycle is
-    free to emit fresh metadata.
+
+def current_window() -> int:
+    """Return the number of the window. A hook compares it to send a one-time mark once per window."""
+    return _window
+
+
+def _run_on_profiler_start() -> None:
+    start_window()
+    _ORIG_RUN_ON_PROFILER_START()
+
+
+def install_window_hook() -> bool:
     """
-    _local.global_emitted = False
+    Start a new window each time a profiler starts recording, also in a profiler schedule.
+
+    Return True when this call installed the hook. A torch version without
+    ``torch.autograd.profiler._run_on_profiler_start`` gets one window for each enable.
+    """
+    global _ORIG_RUN_ON_PROFILER_START
+    if _ORIG_RUN_ON_PROFILER_START is not None:
+        return False
+    original = getattr(torch.autograd.profiler, "_run_on_profiler_start", None)
+    if original is None:
+        return False
+    _ORIG_RUN_ON_PROFILER_START = original
+    torch.autograd.profiler._run_on_profiler_start = _run_on_profiler_start
+    return True
+
+
+def uninstall_window_hook() -> None:
+    global _ORIG_RUN_ON_PROFILER_START
+    if _ORIG_RUN_ON_PROFILER_START is None:
+        return
+    torch.autograd.profiler._run_on_profiler_start = _ORIG_RUN_ON_PROFILER_START
+    _ORIG_RUN_ON_PROFILER_START = None
 
 
 def _ensure_global_metadata_emitted() -> None:
     """
-    Emit the ``chakra_global_metadata`` region once per enable cycle.
+    Emit the ``chakra_global_metadata`` region once per window, from any thread.
 
     Emitted lazily, on the first storage event that fires inside an active
     profiler. While no profiler is active (a warm-up epoch, for example),
-    do nothing and leave the flag unset: the next event tries again.
+    do nothing and leave the claim free: the next event tries again.
 
     Per-trace identity (``backend_type``, ``target``, ``rank``, ``world_size``)
     is emitted here once and can be lifted by a converter
@@ -85,9 +122,11 @@ def _ensure_global_metadata_emitted() -> None:
     onto every node — every event in a per-rank, per-worker trace shares
     the same rank/world_size, so emitting them N times would be redundant.
     """
-    if getattr(_local, "global_emitted", False):
-        return
     if not _profiler_active():
+        return
+    # A claim that is never released, not a lock around the emit: a worker that forks while another
+    # thread emits must not inherit a lock that nobody releases. A new window brings a new claim.
+    if not _metadata_claim.acquire(blocking=False):
         return
     bh = get_backend_hint()
     tg = get_target()
@@ -106,12 +145,9 @@ def _ensure_global_metadata_emitted() -> None:
     if wid is not None:
         fields["worker_id"] = wid
     if not fields:
-        # Nothing to emit; mark done so we don't re-check on every event.
-        _local.global_emitted = True
         return
     with record_function(encode(KIND_GLOBAL_METADATA, **fields)):
         pass
-    _local.global_emitted = True
 
 
 @contextmanager

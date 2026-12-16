@@ -94,6 +94,17 @@ def test_fs_read_marker_becomes_typed_storage_node():
     assert _attrs(n)["dataset_idx"] == 7
 
 
+def test_a_value_with_a_byte_that_is_not_utf8_becomes_valid_text():
+    # An encoded value can carry a byte that is not UTF-8 (a path read with surrogateescape).
+    name = encode("storage_op", storage_level="fs", fs_op="open", pathname="file:///d/bad\udcff.bin")
+    m = _map(_node(1, name))
+    apply_storage_pass(m)
+    pathname = m[1].storage.fs.pathname
+    assert pathname.startswith("file:///d/bad") and pathname.endswith(".bin")
+    assert _attrs(m[1])["pathname"] == pathname
+    m[1].SerializeToString()
+
+
 def test_fs_op_strings_map_to_enum():
     cases = {
         "open": FsOp.FS_OP_OPEN,
@@ -332,6 +343,26 @@ def test_global_metadata_of_workers_with_different_ids_and_no_main_has_no_worker
         _node(521, "chakra_global_metadata|worker_id=1"),
     )
     assert "worker_id" not in apply_storage_pass(m)
+
+
+def test_global_metadata_of_main_and_a_worker_has_no_worker_id_when_main_sent_no_metadata():
+    # Without a backend hint, a target or a rank, main has no field to send and sends no metadata node.
+    # The merge gives each node of main the worker_id -1.
+    m = _map(
+        _node(530, "chakra_global_metadata|worker_id=0"),
+        _node(531, "batch|dl_kind=consume|loader=0|iterator=0|seq=0", worker_id=-1),
+        _node(532, "batch|dl_kind=produce|loader=0|iterator=0|seq=0|worker_id=0"),
+    )
+    assert "worker_id" not in apply_storage_pass(m)
+
+
+def test_global_metadata_of_a_worker_only_trace_whose_nodes_name_the_worker_keeps_its_worker_id():
+    m = _map(
+        _node(540, "chakra_global_metadata|worker_id=1"),
+        _node(541, "batch|dl_kind=getitem|idx=0|worker_id=1"),
+        _node(542, "aten::add", worker_id=1),
+    )
+    assert apply_storage_pass(m)["worker_id"] == "1"
 
 
 # ---- bridge_thread_roots ----------------------------------------------------
@@ -692,6 +723,58 @@ def test_converter_does_not_fail_on_an_unknown_size(make_trace_data, make_node, 
     _, nodes = _convert(data, tmp_path, "unknown_size.et", passes=[StoragePass()])
     assert nodes[4].type == STORAGE_NODE
     assert [a.int64_val for a in nodes[4].attr if a.name == "size_bytes"] == [-1]
+
+
+def _unmerged_trace(make_trace_data, make_node) -> dict:
+    """
+    Return the host trace of one process with a read and a torch.save, as ExecutionTraceObserver writes it.
+
+    No merge folded its markers. The observer writes a node when its op ends, so a node comes after its children.
+    """
+    cid = "torch_save:7:0"
+    write = f"storage_op|storage_level=fs|fs_op=write|func=torch.save|pathname=file:///c|checkpoint_id={cid}|op_id=1"
+    return make_trace_data(
+        nodes=[
+            make_node(2, "[pytorch|profiler|execution_trace|thread]", 1),
+            make_node(4, "storage_op|storage_level=fs|fs_op=result|size_bytes=128", 3),
+            make_node(3, "storage_op|storage_level=fs|fs_op=read|func=read|pathname=file:///d/x|offset=0", 2),
+            make_node(7, "storage_op|storage_level=fs|fs_op=result|size_bytes=1748", 6),
+            make_node(6, write, 5),
+            make_node(5, f"checkpoint|uri=file:///c|func=torch.save|checkpoint_id={cid}|op_id=0", 2),
+            make_node(8, f"checkpoint|uri=file:///c|func=torch.save|total_bytes=1748|checkpoint_id={cid}", 2),
+            make_node(1, "[pytorch|profiler|execution_trace|process]", 1),
+        ]
+    )
+
+
+def test_the_pass_folds_the_markers_of_a_host_trace_that_no_merge_folded(make_trace_data, make_node, tmp_path):
+    _, nodes = _convert(_unmerged_trace(make_trace_data, make_node), tmp_path, "unmerged.et", passes=[StoragePass()])
+    assert (nodes[3].storage.fs.op, nodes[3].storage.fs.size_bytes) == (FsOp.FS_OP_READ, 128)
+    assert (nodes[6].storage.fs.op, nodes[6].storage.fs.size_bytes) == (FsOp.FS_OP_WRITE, 1748)
+    assert {4, 7, 8}.isdisjoint(nodes)
+    assert [n.id for n in nodes.values() if n.type == DATA_OP_NODE and n.data_op == DATA_OP_CHECKPOINT] == [5]
+    assert _attrs(nodes[5])["total_bytes"] == 1748
+
+
+def test_a_host_trace_without_the_merge_gets_the_storage_nodes_of_the_merge(make_trace_data, make_node, tmp_path):
+    from chakra.src.capture.storage.trace_merge import merge_per_rank
+
+    data = _unmerged_trace(make_trace_data, make_node)
+    (tmp_path / "host_rank0.json").write_text(json.dumps(data))
+    with pytest.warns(UserWarning, match="device_rank0.json is missing"):
+        merged = json.loads(Path(merge_per_rank(str(tmp_path), 0)).read_text())
+
+    def typed(nodes: dict[int, Node]) -> dict:
+        return {
+            nid: (n.name, n.type, n.data_op, n.storage)
+            for nid, n in nodes.items()
+            if n.type in (STORAGE_NODE, DATA_OP_NODE)
+        }
+
+    _, without_merge = _convert(data, tmp_path, "unmerged.et", passes=[StoragePass()])
+    _, with_merge = _convert(merged, tmp_path, "merged.et", passes=[StoragePass()])
+    assert typed(without_merge) == typed(with_merge)
+    assert len(typed(with_merge)) == 3
 
 
 def test_a_path_with_a_pipe_and_a_percent_reaches_the_node_as_the_real_path():

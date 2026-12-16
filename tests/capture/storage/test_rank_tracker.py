@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Keysight Technologies, Inc.
 
 """Tests for rank_tracker — wraps torch.distributed.init_process_group
-and destroy_process_group to maintain a thread-local rank/world_size
+and destroy_process_group to maintain a process-wide rank/world_size
 that storage events pick up.
 """
 

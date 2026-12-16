@@ -4,7 +4,7 @@
 Tracks DDP rank/world_size by wrapping torch.distributed.init_process_group.
 
 After install_rank_tracker(), every call to torch.distributed.init_process_group
-populates a thread-local rank/world_size in the ``_state`` module, which
+populates a process-wide rank/world_size in the ``_state`` module, which
 _emit writes once into the global metadata region.
 """
 

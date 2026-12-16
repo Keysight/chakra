@@ -15,6 +15,7 @@ import json
 import multiprocessing
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,7 @@ import networkx
 import pytest
 from chakra.src.capture.storage._patterns import name_worker_id, parse
 from chakra.src.capture.storage.storage_pass import StoragePass
-from chakra.src.capture.storage.trace_merge import MAIN_PROCESS_WORKER_ID
+from chakra.src.capture.storage.trace_merge import MAIN_PROCESS_WORKER_ID, merge_all
 from chakra.src.converter.pytorch_converter import PyTorchConverter
 from chakra.src.host_trace.names import PROCESS_ANNOTATION, THREAD_ANNOTATION
 
@@ -275,6 +276,21 @@ def test_early_stop_merges_and_keeps_the_batches_that_main_never_consumed(tmp_pa
 
 
 @pytest.mark.integration
+def test_saves_in_two_workers_get_their_own_checkpoint_ids_and_merge(tmp_path):
+    seen = _run_scenario("caching", tmp_path)
+
+    assert seen["error"] is None
+    assert seen["not_restored"] == []
+    assert seen["merge_error"] is None
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    regions = [parse(n["name"])[1] for n in nodes if n["name"].startswith("checkpoint|")]
+    assert len(regions) == _NUM_ITEMS
+    assert len({region["checkpoint_id"] for region in regions}) == _NUM_ITEMS
+    assert {region["uri"] for region in regions} == {f"file://{tmp_path}/cache/{idx}.pt" for idx in range(_NUM_ITEMS)}
+    assert all(int(region["total_bytes"]) > 0 for region in regions)
+
+
+@pytest.mark.integration
 def test_persistent_workers_keep_one_set_of_files_over_two_epochs(tmp_path):
     seen = _run_scenario("persistent", tmp_path)
 
@@ -323,6 +339,9 @@ def test_a_warmup_epoch_before_the_profiler_does_not_use_up_the_one_time_marks(t
     nodes = merged["nodes"]
     assert len(_marks(nodes, "recipe")) == 1
     assert [(int(m["epoch"]), int(m["iterator"])) for m in _marks(nodes, "iter")] == [(1, 1)]
+    # The workers made and main used the batches of the warm-up epoch before the profiler: the merge drops them.
+    assert sorted(_by_key(nodes, "produce")) == [(1, seq) for seq in range(_NUM_BATCHES)]
+    assert sorted(int(m["idx"]) for m in _marks(nodes, "getitem")) == list(range(_NUM_ITEMS))
     # Main sends its own metadata node (no worker_id), next to the node of each worker.
     metadata = [
         fields
@@ -331,6 +350,63 @@ def test_a_warmup_epoch_before_the_profiler_does_not_use_up_the_one_time_marks(t
         for fields in [parsed[1]]
     ]
     assert any("worker_id" not in fields for fields in metadata), metadata
+
+
+@pytest.mark.integration
+def test_a_merge_before_the_persistent_workers_stop_raises_and_a_merge_after_finalize_keeps_them(tmp_path):
+    seen = _run_scenario("merge_before_finalize", tmp_path)
+
+    assert seen["error"] is None
+    early = seen["early_merge_error"]
+    assert early["type"] == "RuntimeError"
+    assert _worker_file("host", 0) in early["text"]
+    assert _worker_file("host", 1) in early["text"]
+    assert "finalize_worker_traces" in early["text"]
+
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    _assert_worker_files_parse(tmp_path)
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    assert _process_ids(nodes) == {_MAIN_PROCESS, 0, 1}
+    produces = _by_key(nodes, "produce")
+    assert sorted(produces) == [(0, seq) for seq in range(_NUM_BATCHES)]
+    for key, consume in _by_key(nodes, "consume").items():
+        _assert_data_edge(nodes, consume, produces[key])
+
+
+@pytest.mark.integration
+def test_a_pass_after_the_disable_leaves_the_worker_files_and_the_merge_keeps_them(tmp_path):
+    """The pass forks new workers after the capture is disabled. They must not write over the profiled files."""
+    seen = _run_scenario("pass_after_disable", tmp_path)
+
+    assert seen["error"] is None
+    assert seen["changed_worker_files"] == []
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    _assert_worker_files_parse(tmp_path)
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    produces = _by_key(nodes, "produce")
+    assert sorted(produces) == [(0, seq) for seq in range(_NUM_BATCHES)]
+    for key, consume in _by_key(nodes, "consume").items():
+        _assert_data_edge(nodes, consume, produces[key])
+
+
+@pytest.mark.integration
+def test_finalize_waits_for_a_worker_that_writes_its_files_longer_than_the_dataloader_shutdown(tmp_path):
+    """Worker 0 writes for 11 s. The DataLoader shutdown sends SIGTERM after 5 s and stops waiting after 10 s."""
+    seen = _run_scenario("slow_flush", tmp_path)
+
+    assert seen["error"] is None
+    assert seen["stop_seconds"] > 10
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    _assert_worker_files_parse(tmp_path)
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    assert _process_ids(nodes) == {_MAIN_PROCESS, 0, 1}
+    produces = _by_key(nodes, "produce")
+    assert sorted(produces) == [(0, seq) for seq in range(_NUM_BATCHES)]
+    for key, consume in _by_key(nodes, "consume").items():
+        _assert_data_edge(nodes, consume, produces[key])
 
 
 @pytest.mark.integration
@@ -349,7 +425,8 @@ def test_getitem_error_in_a_worker_reaches_main(tmp_path):
     _load(tmp_path / "host_rank0.json")
 
     # The merge passes. All 4 tasks were queued at the start, so the workers fetched all 4 batches,
-    # also batch 2 that raised and batch 3 behind it. Main consumed batches 0 and 1 only.
+    # also batch 2 that raised and batch 3 behind it. Main consumed batches 0 and 1 only. The items of
+    # batches 2 and 3 wait until main is in the consume loop, so their produces are in the window and stay.
     assert seen["merge_error"] is None
     assert seen["merge_warnings"] == []
     assert seen["merged"] == ["host_rank0_merged.json"]
@@ -390,12 +467,15 @@ def test_worker_that_dies_raises_in_main_and_does_not_hang(tmp_path):
     _load(tmp_path / _worker_file("device", 1))
     _load(tmp_path / "host_rank0.json")
 
-    # The merge skips the file of worker 0 and says so. The rest of the rank is merged.
-    assert seen["merge_error"] is None
-    assert seen["merged"] == ["host_rank0_merged.json"]
-    (warning,) = seen["merge_warnings"]
-    assert _worker_file("host", 0) in warning
-    assert "worker trace is skipped" in warning
+    # The records of worker 0 are lost: the merge refuses, names the file, and tells how to merge the rest.
+    assert seen["merged"] is None
+    assert seen["merge_error"]["type"] == "RuntimeError"
+    assert _worker_file("host", 0) in seen["merge_error"]["text"]
+    assert "no longer run" in seen["merge_error"]["text"]
+    (tmp_path / _worker_file("host", 0)).unlink()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert [Path(p).name for p in merge_all(str(tmp_path))] == ["host_rank0_merged.json"]
     nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
     assert _process_ids(nodes) == {_MAIN_PROCESS, 1}
     produces = _by_key(nodes, "produce")
@@ -508,7 +588,8 @@ def test_unbalanced_iterable_pairs_each_consume_with_the_worker_that_made_its_it
 
 
 @pytest.mark.integration
-def test_a_loader_that_is_not_in_order_has_no_data_edge_on_its_consumes(tmp_path):
+def test_a_loader_that_is_not_in_order_keeps_the_batches_made_before_the_window_and_their_edges(tmp_path):
+    """The workers make the 4 batches before the profiler starts. Main receives them inside it, so they stay."""
     seen = _run_scenario("out_of_order", tmp_path)
 
     assert seen["error"] is None
@@ -523,12 +604,17 @@ def test_a_loader_that_is_not_in_order_has_no_data_edge_on_its_consumes(tmp_path
     produces = _by_key(nodes, "produce")
     assert sorted(produces) == [(0, seq) for seq in range(_NUM_BATCHES)]
     if seen["out_of_order"]:
-        # A torch with in_order=False: the loader returns batches as they arrive, so a consume has no seq.
-        assert all("seq" not in fields for _, fields in consumes)
-        assert all("inter_thread_dep" not in node for node, _ in consumes)
+        # A torch with in_order=False: a consume has the task it returned, and the order main received it in.
+        assert [int(fields["order"]) for _, fields in consumes] == list(range(_NUM_BATCHES))
+        by_key = _by_key(nodes, "consume")
+        assert sorted(by_key) == sorted(produces)
+        for key, consume in by_key.items():
+            _assert_data_edge(nodes, consume, produces[key])
         # The 4 batches fit in the prefetch window: each produce waits for the iter marker.
-        iter_id = _iter_nodes(nodes)[0]["id"]
-        assert all(produce["inter_thread_dep"] == iter_id for produce in produces.values())
+        _assert_prefetch_edges(nodes)
+        iter_ts = _iter_nodes(nodes)[0]["ts"]
+        assert any(produce["ts"] < iter_ts for produce in produces.values())  # made before the window
+        assert len([op for op in _storage_ops(nodes) if op[1]["fs_op"] == "read"]) == _NUM_ITEMS
     else:
         # A torch without the argument always returns batches in order: the normal rules hold.
         by_key = _by_key(nodes, "consume")
@@ -721,7 +807,7 @@ def _dependency_graph(nodes: list[dict]) -> tuple[networkx.DiGraph, list[tuple[i
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("scenario", ["normal", "two_worker_loaders"])
+@pytest.mark.parametrize("scenario", ["normal", "two_worker_loaders", "out_of_order"])
 def test_converted_merged_trace_is_one_acyclic_graph_with_cross_process_edges(scenario, tmp_path):
     """Convert the merged trace of a real capture with the storage pass. Check the dependency graph of the .et file.
 

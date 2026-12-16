@@ -1,6 +1,12 @@
 # Copyright (c) 2026 Keysight Technologies, Inc.
 
-"""Thread-local state used across overlay hooks."""
+"""
+State used across overlay hooks.
+
+The state of one call (batch, dataset index, suppression, checkpoint scope) is thread-local.
+The identity of the process (rank, world size, worker id) is process-wide: a helper thread
+of a worker, or a DCP writer thread, belongs to the same rank and worker.
+"""
 
 from __future__ import annotations
 
@@ -21,12 +27,6 @@ def _ensure() -> None:
         _local.suppressed_depth = 0
     if not hasattr(_local, "checkpoint_depth"):
         _local.checkpoint_depth = 0
-    if not hasattr(_local, "rank"):
-        _local.rank = None
-    if not hasattr(_local, "world_size"):
-        _local.world_size = None
-    if not hasattr(_local, "worker_id"):
-        _local.worker_id = None
 
 
 def set_batch_id(v: int | None) -> None:
@@ -87,34 +87,36 @@ def checkpoint_scope() -> Iterator[None]:
         _local.checkpoint_depth -= 1
 
 
+_rank: int | None = None
+_world_size: int | None = None
+_worker_id: int | None = None
+
+
 def set_rank(v: int | None) -> None:
-    _ensure()
-    _local.rank = v
+    global _rank
+    _rank = v
 
 
 def get_rank() -> int | None:
-    _ensure()
-    return _local.rank
+    return _rank
 
 
 def set_world_size(v: int | None) -> None:
-    _ensure()
-    _local.world_size = v
+    global _world_size
+    _world_size = v
 
 
 def get_world_size() -> int | None:
-    _ensure()
-    return _local.world_size
+    return _world_size
 
 
 def set_worker_id(v: int | None) -> None:
-    _ensure()
-    _local.worker_id = v
+    global _worker_id
+    _worker_id = v
 
 
 def get_worker_id() -> int | None:
-    _ensure()
-    return _local.worker_id
+    return _worker_id
 
 
 # Module-local op_id counter — assigned to each storage_op_region, batch_region
@@ -150,18 +152,19 @@ def get_target() -> str | None:
     return _target
 
 
-# True in a DataLoader worker that records no storage data. The worker loop sets it. Process-wide, not
-# thread-local: a worker process has one capture state.
-_worker_capture_off = False
+# True only in a DataLoader worker whose patched worker loop ends its trace files when it stops. A worker
+# that runs another loop (forked after the capture was disabled, or spawned) records nothing: no code would
+# end its files. Process-wide, not thread-local: a worker process has one capture state.
+_worker_capture_on = False
 
 
-def set_worker_capture_off(v: bool) -> None:
-    global _worker_capture_off
-    _worker_capture_off = v
+def set_worker_capture_on(v: bool) -> None:
+    global _worker_capture_on
+    _worker_capture_on = v
 
 
-def worker_capture_off() -> bool:
-    return _worker_capture_off
+def worker_capture_on() -> bool:
+    return _worker_capture_on
 
 
 class BatchPosition:

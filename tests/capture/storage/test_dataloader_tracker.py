@@ -17,7 +17,12 @@ from chakra.src.capture.storage.dataloader_tracker import (
     install_dataloader_tracker,
     uninstall_dataloader_tracker,
 )
+from chakra.src.capture.storage.enable import disable_storage_capture, enable_storage_capture
+from torch.profiler import ExecutionTraceObserver, ProfilerActivity, profile
 from torch.utils.data import DataLoader, Dataset, DistributedSampler
+
+# Read at import, before the autouse fixture patches it.
+_REAL_PROFILER_ACTIVE = dt._emit._profiler_active
 
 
 @pytest.fixture
@@ -145,7 +150,6 @@ def test_the_recipe_waits_for_an_active_profiler(monkeypatch):
         for _ in loader:  # warm-up epoch: no profiler
             pass
         assert [c for c in calls if c["dl_kind"] == "recipe"] == []
-        assert not getattr(loader, "_chakra_capture_recipe_emitted", False)
         active[0] = True
         for _ in loader:
             pass
@@ -155,7 +159,141 @@ def test_the_recipe_waits_for_an_active_profiler(monkeypatch):
         uninstall_dataloader_tracker()
 
     assert len([c for c in calls if c["dl_kind"] == "recipe"]) == 1
-    assert loader._chakra_capture_recipe_emitted is True
+
+
+def test_the_recipe_and_iter_marks_wait_for_the_first_batch_with_an_active_profiler(monkeypatch):
+    calls = []
+    active = [False]
+    monkeypatch.setattr(dt, "emit_batch", lambda **fields: calls.append(fields))
+    monkeypatch.setattr(dt._emit, "_profiler_active", lambda: active[0])
+    install_dataloader_tracker()
+    try:
+        it = iter(DataLoader(_RecipeDataset(), batch_size=4, num_workers=0))
+        next(it)  # the wait and warm-up steps of a profiler schedule
+        next(it)
+        active[0] = True
+        next(it)
+        next(it)
+    finally:
+        uninstall_dataloader_tracker()
+    assert [(c["dl_kind"], c.get("epoch"), c.get("seq")) for c in calls] == [
+        ("consume", None, 0),
+        ("consume", None, 1),
+        ("recipe", None, None),
+        ("iter", 0, None),
+        ("consume", None, 2),
+        ("consume", None, 3),
+    ]
+
+
+def test_a_scheduled_profile_records_the_recipe_and_iter_marks_once(monkeypatch, tmp_path):
+    monkeypatch.setattr(dt._emit, "_profiler_active", _REAL_PROFILER_ACTIVE)
+    host = tmp_path / "host_rank0.json"
+    enable_storage_capture()
+    try:
+        loader = DataLoader(_Toy(), batch_size=1, num_workers=0)
+        et = ExecutionTraceObserver().register_callback(str(host))
+        schedule = torch.profiler.schedule(wait=1, warmup=1, active=2, repeat=1)
+        with profile(activities=[ProfilerActivity.CPU], schedule=schedule, execution_trace_observer=et) as prof:
+            for step, _ in enumerate(loader):
+                prof.step()
+                if step == 3:
+                    break
+    finally:
+        disable_storage_capture()
+    names = [node["name"] for node in json.loads(host.read_text())["nodes"]]
+    assert [sum(f"dl_kind={kind}|" in name for name in names) for kind in ("recipe", "iter")] == [1, 1]
+
+
+def test_one_iterator_records_the_recipe_and_iter_marks_in_each_window_of_a_profiler_schedule(monkeypatch, tmp_path):
+    """Without the marks of the second window, its first produces have no prefetch edge and no window."""
+    monkeypatch.setattr(dt._emit, "_profiler_active", _REAL_PROFILER_ACTIVE)
+    host = tmp_path / "host_rank0.json"
+    enable_storage_capture()
+    try:
+        loader = DataLoader(_Toy(), batch_size=1, num_workers=0)
+        et = ExecutionTraceObserver().register_callback(str(host))
+        schedule = torch.profiler.schedule(wait=1, warmup=1, active=1, repeat=2)
+        with profile(activities=[ProfilerActivity.CPU], schedule=schedule, execution_trace_observer=et) as prof:
+            for _ in loader:
+                prof.step()
+    finally:
+        disable_storage_capture()
+    names = [node["name"] for node in json.loads(host.read_text())["nodes"]]
+    assert sorted(name.split("|", 2)[1] for name in names if "dl_kind=recipe|" in name or "dl_kind=iter|" in name) == [
+        "dl_kind=iter",
+        "dl_kind=iter",
+        "dl_kind=recipe",
+        "dl_kind=recipe",
+    ]
+
+
+def _recipes_in_two_windows(monkeypatch, window):
+    """Read one loader to its end in each of two windows. Return the recipe marks."""
+    calls = []
+    monkeypatch.setattr(dt, "emit_batch", lambda **fields: calls.append(fields))
+    monkeypatch.setattr(dt._emit, "_profiler_active", _REAL_PROFILER_ACTIVE)
+    loader = DataLoader(_RecipeDataset(), batch_size=4, num_workers=0)
+    for _ in range(2):
+        with window():
+            list(loader)
+    return [c for c in calls if c["dl_kind"] == "recipe"]
+
+
+def test_a_loader_used_in_a_second_capture_cycle_sends_its_recipe_again(monkeypatch):
+    @contextlib.contextmanager
+    def _capture_cycle():
+        enable_storage_capture()
+        try:
+            with profile(activities=[ProfilerActivity.CPU]):
+                yield
+        finally:
+            disable_storage_capture()
+
+    assert len(_recipes_in_two_windows(monkeypatch, _capture_cycle)) == 2
+
+
+def test_a_loader_sends_its_recipe_in_each_profiler_window_of_one_capture_cycle(monkeypatch):
+    enable_storage_capture()
+    try:
+        recipes = _recipes_in_two_windows(monkeypatch, lambda: profile(activities=[ProfilerActivity.CPU]))
+    finally:
+        disable_storage_capture()
+    assert len(recipes) == 2
+
+
+def test_an_iterator_made_while_capture_is_on_sends_nothing_after_the_disable(monkeypatch):
+    calls = []
+    monkeypatch.setattr(dt, "emit_batch", lambda **fields: calls.append(fields))
+    enable_storage_capture()
+    try:
+        it = iter(DataLoader(_Toy(), batch_size=4, num_workers=0))
+    finally:
+        disable_storage_capture()
+    assert [batch.flatten().tolist() for batch in it] == [[0, 1, 2, 3], [4, 5, 6, 7]]
+    assert calls == []
+    assert get_batch_id() is None
+
+
+def test_the_wrapped_iterator_has_the_length_of_the_torch_iterator():
+    install_dataloader_tracker()
+    try:
+        assert len(iter(DataLoader(_Toy(), batch_size=3, num_workers=0))) == 3
+    finally:
+        uninstall_dataloader_tracker()
+
+
+def test_the_wrapped_iterator_gives_the_attributes_of_the_torch_iterator():
+    install_dataloader_tracker()
+    try:
+        loader = DataLoader(_Toy(), batch_size=3, num_workers=0)
+        it = iter(loader)
+        next(it)
+        assert it._num_yielded == 1
+        assert it._dataset is loader.dataset
+        assert it._index_sampler is loader._index_sampler
+    finally:
+        uninstall_dataloader_tracker()
 
 
 def test_install_swaps_worker_loop():
@@ -578,19 +716,45 @@ def test_the_consume_seq_is_the_task_index_the_inner_iterator_returned(monkeypat
     assert _consumes(monkeypatch, _FakeInner([1, 2, 4]), nexts=3) == [0, 1, 3]
 
 
-def test_the_consume_of_a_multi_process_loader_that_is_not_in_order_has_no_seq(monkeypatch):
+class _UnorderedInner:
+    """A multi-process iterator that is not in order: next() removes the tasks it returns from ``_task_info``."""
+
+    def __init__(self, pending, removed_by_each_next):
+        self._task_info = dict.fromkeys(pending, ())
+        self._removed = list(removed_by_each_next)
+        self._rcvd_idx = 0  # torch moves it only for the task it waits for: it does not tell which task came
+
+    def __next__(self):
+        for task in self._removed.pop(0):
+            del self._task_info[task]
+        self._task_info[max(self._task_info, default=-1) + 1] = ()  # the task that the freed slot sends
+        return "batch"
+
+
+def _unordered_consumes(monkeypatch, inner, nexts):
     calls = []
     monkeypatch.setattr(dt, "emit_batch", lambda **fields: calls.append(fields))
-    monkeypatch.setattr(dt, "_ORIG_ITER", lambda loader: _FakeInner([1, 3]))
+    monkeypatch.setattr(dt, "_ORIG_ITER", lambda loader: inner)
     loader = DataLoader(_Toy(), batch_size=4, num_workers=2)
     loader.in_order = False  # a torch without the argument has no such attribute: set it as a newer torch does
     wrapped = dt._wrapped_iter(loader)
-    next(wrapped)
-    next(wrapped)
-    assert [c for c in calls if c["dl_kind"] == "consume"] == [
-        {"dl_kind": "consume", "loader": 0, "iterator": 0},
-        {"dl_kind": "consume", "loader": 0, "iterator": 0},
+    for _ in range(nexts):
+        next(wrapped)
+    return [c for c in calls if c["dl_kind"] == "consume"]
+
+
+def test_the_consume_of_a_loader_that_is_not_in_order_has_the_task_it_returned_and_its_order(monkeypatch):
+    consumes = _unordered_consumes(monkeypatch, _UnorderedInner([0, 1, 2, 3], [[2], [0]]), nexts=2)
+    assert consumes == [
+        {"dl_kind": "consume", "loader": 0, "iterator": 0, "seq": 2, "order": 0},
+        {"dl_kind": "consume", "loader": 0, "iterator": 0, "seq": 0, "order": 1},
     ]
+
+
+def test_the_consume_of_a_loader_that_is_not_in_order_has_no_seq_when_next_removes_two_tasks(monkeypatch):
+    # The task of an iterable dataset that ended in a worker stays in the table until a later next() removes it.
+    consumes = _unordered_consumes(monkeypatch, _UnorderedInner([0, 1, 2], [[0, 1]]), nexts=1)
+    assert consumes == [{"dl_kind": "consume", "loader": 0, "iterator": 0}]
 
 
 def test_the_consume_of_a_loader_without_workers_has_a_seq_even_when_it_is_not_in_order(monkeypatch):

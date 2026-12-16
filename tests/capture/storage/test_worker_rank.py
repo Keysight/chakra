@@ -2,7 +2,7 @@
 
 """make_worker_init_fn must capture the DDP rank in the MAIN process.
 
-A forked DataLoader worker loses the rank_tracker thread-local, so
+A DataLoader worker can start without the rank that rank_tracker set in main. Then
 ``get_rank()`` returns None inside the worker and every worker's host JSON
 gets mislabeled ``host_rank0_l*_i*_w*.json`` on non-zero ranks — which makes the
 per-rank merge on the secondary host silently drop the workers' getitem/FS
@@ -12,6 +12,7 @@ callable.
 """
 
 import chakra.src.capture.storage.dataloader_tracker as dlt
+import pytest
 
 
 def test_captures_rank_from_get_rank(monkeypatch):
@@ -32,6 +33,13 @@ def test_defaults_to_zero(monkeypatch):
     monkeypatch.delenv("RANK", raising=False)
     fn = dlt.make_worker_init_fn("/tmp/x")
     assert fn._rank == 0
+
+
+@pytest.mark.parametrize("value", ["", " "])
+def test_an_empty_rank_env_defaults_to_zero(monkeypatch, value):
+    monkeypatch.setattr(dlt, "get_rank", lambda: None)
+    monkeypatch.setenv("RANK", value)
+    assert dlt.make_worker_init_fn("/tmp/x")._rank == 0
 
 
 def test_none_output_dir_returns_none():

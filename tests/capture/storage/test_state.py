@@ -9,13 +9,19 @@ from chakra.src.capture.storage._state import (
     get_backend_hint,
     get_batch_id,
     get_dataset_idx,
+    get_rank,
     get_target,
+    get_worker_id,
+    get_world_size,
     set_batch_id,
     set_dataset_idx,
+    set_rank,
     set_trace_identity,
     set_worker_id,
+    set_world_size,
     suppress_capture,
 )
+from chakra.src.capture.storage.enable import disable_storage_capture, enable_storage_capture
 
 # Read at import, before the autouse fixture patches it.
 _REAL_PROFILER_ACTIVE = _emit._profiler_active
@@ -71,15 +77,26 @@ def test_state_is_thread_local():
     set_batch_id(None)
 
 
+def test_the_rank_the_world_size_and_the_worker_id_are_the_same_in_every_thread():
+    set_rank(2)
+    set_world_size(4)
+    set_worker_id(1)
+    seen = []
+    thread = threading.Thread(target=lambda: seen.append((get_rank(), get_world_size(), get_worker_id())))
+    thread.start()
+    thread.join()
+    assert seen == [(2, 4, 1)]
+
+
 @pytest.fixture
 def fresh_metadata_flag():
-    """Start with no trace identity and no metadata region emitted, as after a new enable. Give the identity back."""
+    """Start with no trace identity and no metadata region emitted, as in a new window. Give the identity back."""
     identity = (get_backend_hint(), get_target())
     set_trace_identity(None, None)
-    _emit.reset_global_metadata_flag()
+    _emit.start_window()
     yield
     set_trace_identity(*identity)
-    _emit.reset_global_metadata_flag()
+    _emit.start_window()
 
 
 def _call_storage_op_call():
@@ -180,7 +197,7 @@ def test_no_metadata_region_is_sent_while_no_profiler_is_active_and_the_flag_sta
     try:
         _emit._ensure_global_metadata_emitted()
         assert captured.names() == []
-        assert _emit._local.global_emitted is False
+        assert _emit._metadata_claim.locked() is False
     finally:
         set_worker_id(None)
 
@@ -200,7 +217,55 @@ def test_the_metadata_region_is_sent_by_the_first_emit_after_a_profiler_starts(m
         set_worker_id(None)
     metadata = [name for name in captured.names() if name.startswith("chakra_global_metadata|")]
     assert metadata == ["chakra_global_metadata|worker_id=2"]
-    assert _emit._local.global_emitted is True
+    assert _emit._metadata_claim.locked() is True
+
+
+def _metadata(captured):
+    return [name for name in captured.names() if name.startswith("chakra_global_metadata|")]
+
+
+@pytest.mark.usefixtures("fresh_metadata_flag")
+def test_two_threads_send_one_metadata_region(monkeypatch, capture_record_function):
+    captured = capture_record_function(monkeypatch)
+    set_trace_identity("local", None)
+    _emit.emit_batch(dl_kind="iter")
+    thread = threading.Thread(target=lambda: _emit.emit_batch(dl_kind="iter"))
+    thread.start()
+    thread.join()
+    assert _metadata(captured) == ["chakra_global_metadata|backend_type=local"]
+
+
+def test_each_capture_cycle_sends_its_metadata_region_also_from_another_thread(monkeypatch, capture_record_function):
+    from concurrent.futures import ThreadPoolExecutor
+
+    captured = capture_record_function(monkeypatch)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for hint in ("run1", "run2"):
+            enable_storage_capture(backend_hint=hint)
+            try:
+                pool.submit(_emit.emit_batch, dl_kind="iter").result()
+            finally:
+                disable_storage_capture()
+    assert _metadata(captured) == [
+        "chakra_global_metadata|backend_type=run1",
+        "chakra_global_metadata|backend_type=run2",
+    ]
+
+
+def test_each_profiler_window_of_one_capture_cycle_sends_its_metadata_region(monkeypatch, capture_record_function):
+    from torch.profiler import ProfilerActivity, profile
+
+    monkeypatch.setattr(_emit, "_profiler_active", _REAL_PROFILER_ACTIVE)
+    captured = capture_record_function(monkeypatch)
+    enable_storage_capture(backend_hint="nvme_local")
+    try:
+        for _ in range(2):
+            with profile(activities=[ProfilerActivity.CPU]):
+                _emit.emit_batch(dl_kind="iter")
+                _emit.emit_batch(dl_kind="iter")
+    finally:
+        disable_storage_capture()
+    assert _metadata(captured) == ["chakra_global_metadata|backend_type=nvme_local"] * 2
 
 
 def test_the_profiler_is_active_only_inside_a_profile_block(monkeypatch):

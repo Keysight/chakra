@@ -113,6 +113,22 @@ def test_checkpoint_id_ties_region_to_marker(saved):
     names, _ = saved
     ids = {f["checkpoint_id"] for f in _of_kind(names, "checkpoint", func="dcp.save")}
     assert len(ids) == 1, ids
+    assert ids.pop().startswith(f"dcp_save:{os.getpid()}:")
+
+
+@pytest.mark.skipif(not _SINGLE_PROCESS, reason="this torch has no no_dist argument")
+def test_a_save_without_a_process_group_counts_the_rank_0_files_whatever_the_rank(captured, tmp_path, monkeypatch):
+    # Without a process group, DCP writes as the coordinator (rank 0) even when RANK names another rank.
+    monkeypatch.setenv("RANK", "1")
+    checkpoint_dir = tmp_path / "checkpoint"
+    enable_storage_capture()
+    try:
+        dcp.save({"w": torch.ones(64)}, checkpoint_id=checkpoint_dir.as_posix(), **_SINGLE_PROCESS)
+    finally:
+        disable_storage_capture()
+    (marker,) = [f for f in _of_kind(captured.names(), "checkpoint", func="dcp.save") if "total_bytes" in f]
+    assert int(marker["total_bytes"]) == sum(p.stat().st_size for p in checkpoint_dir.iterdir())
+    assert int(marker["total_bytes"]) > 0
 
 
 def test_shard_writes_are_inside_the_checkpoint_region_when_no_root_is_set(captured, tmp_path):
@@ -220,6 +236,17 @@ def test_a_failed_dcp_save_raises_its_error_and_still_sends_the_total_bytes_mark
     (marker,) = [f for f in checkpoints if "total_bytes" in f]
     assert marker["checkpoint_id"] == region["checkpoint_id"]
     assert marker["total_bytes"] == "-1"  # the directory does not exist
+
+
+def test_a_failed_dcp_save_into_a_checkpoint_of_before_does_not_send_its_bytes(captured, failing_dcp_save, tmp_path):
+    checkpoint_dir = tmp_path / "checkpoint"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "__0_0.distcp").write_bytes(b"x" * 100)
+    (checkpoint_dir / ".metadata").write_bytes(b"m" * 10)
+    with pytest.raises(RuntimeError):
+        dcp_patch._patched_dcp_save({"w": torch.ones(2)}, checkpoint_id=checkpoint_dir.as_posix())
+    (marker,) = [f for f in _of_kind(captured.names(), "checkpoint", func="dcp.save") if "total_bytes" in f]
+    assert marker["total_bytes"] == "-1"
 
 
 def test_the_region_and_marker_of_a_failed_dcp_save_fold_in_the_merge(captured, failing_dcp_save, tmp_path):

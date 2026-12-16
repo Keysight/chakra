@@ -618,6 +618,28 @@ def test_construct_et_plus_data(mock_process_op_and_dependents, trace_linker):
     assert pytorch_et_plus_data["nodes"] == [{"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}]
 
 
+def test_construct_et_plus_data_keeps_the_inter_thread_dep_of_the_input_on_the_new_ids(trace_linker):
+    """Node 30 is timed and has its own edge to node 10, which wins over the linker's edge to node 20. Untimed node
+    20 has an edge to node 40, later in the trace. Each edge names the new ID of its node, as ctrl_deps does."""
+    host_trace_data = {
+        "nodes": [
+            {"id": 10, "ctrl_deps": 10},
+            {"id": 20, "ctrl_deps": 10, "inter_thread_dep": 40},
+            {"id": 30, "ctrl_deps": 10, "inter_thread_dep": 10},
+            {"id": 40, "ctrl_deps": 10},
+            {"id": 50, "ctrl_deps": 10},
+        ]
+    }
+    timed = {10: 1, 30: 1, 50: 1}
+
+    data = trace_linker.construct_et_plus_data(host_trace_data, {}, timed, timed, timed, {10: None, 30: 20, 50: 20})
+
+    nodes = {node["id"]: node for node in data["nodes"]}
+    assert sorted(nodes) == [0, 1, 2, 3, 4]  # 10, 20, 30, 40 and 50 in that order
+    assert {i: nodes[i].get("inter_thread_dep") for i in nodes} == {0: None, 1: 3, 2: 0, 3: None, 4: 1}
+    assert host_trace_data["nodes"][2]["inter_thread_dep"] == 10  # the input stays as it is
+
+
 @pytest.mark.parametrize("dst_first", [False, True])
 def test_construct_et_plus_data_adds_stream_wait_dep(trace_linker, dst_first):
     host_trace_data = {"nodes": [{"id": 1, "inputs": [], "outputs": []}, {"id": 2, "inputs": [], "outputs": []}]}

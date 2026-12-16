@@ -14,13 +14,14 @@ import pickle
 from unittest.mock import MagicMock
 
 from chakra.src.capture.storage import dataloader_tracker
-from chakra.src.capture.storage._state import batch_position, set_rank, set_worker_capture_off
+from chakra.src.capture.storage._state import batch_position, set_rank, set_worker_capture_on
 
 
 def _patch_for_worker_init(monkeypatch):
     """Mock ExecutionTraceObserver + profile so __call__ doesn't actually
     register C-level state. Returns (fake_et, fake_prof) so tests can
-    assert on calls."""
+    assert on calls. Turn the worker capture on, as the patched worker loop does."""
+    set_worker_capture_on(True)
     fake_et = MagicMock()
     fake_prof = MagicMock()
     fake_prof.__enter__ = MagicMock(return_value=fake_prof)
@@ -104,7 +105,7 @@ def test_worker_init_fn_stashes_profile_globals(tmp_path, monkeypatch):
 
 
 def test_worker_init_fn_sets_worker_id(tmp_path, monkeypatch):
-    """Worker_id should be set in thread-local state so the worker's
+    """Worker_id should be set in process-wide state so the worker's
     chakra_global_metadata region carries it."""
     _patch_for_worker_init(monkeypatch)
 
@@ -132,12 +133,13 @@ def test_worker_init_fn_names_the_files_by_the_loader_and_the_iterator_of_the_fo
     assert dataloader_tracker._WORKER_DEVICE_PATH.endswith("device_rank0_l2_i3_w1.json")
 
 
-def test_worker_init_fn_does_nothing_when_the_worker_capture_is_off(tmp_path, monkeypatch):
+def test_worker_init_fn_does_nothing_when_the_patched_worker_loop_does_not_run_the_worker(tmp_path, monkeypatch):
+    """A worker that forks after the capture is disabled runs the torch loop. Its files would overwrite the old ones."""
     fake_et, fake_prof = _patch_for_worker_init(monkeypatch)
     monkeypatch.setattr(dataloader_tracker, "_WORKER_PROFILE", None)
     monkeypatch.setattr(dataloader_tracker, "_WORKER_DEVICE_PATH", None)
     out = tmp_path / "out"
-    set_worker_capture_off(True)
+    set_worker_capture_on(False)
 
     dataloader_tracker.make_worker_init_fn(str(out))(0)
 

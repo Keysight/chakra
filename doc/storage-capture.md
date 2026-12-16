@@ -55,20 +55,45 @@ kind|key=value|key=value|...
 ```
 
 Known kinds include `storage_op`, `batch`, `checkpoint`, and
-`chakra_global_metadata`. Values escape `%` and `|` so parsers stay
-unambiguous.
+`chakra_global_metadata`. A value writes each `%`, `|`, `"`, `\`, control
+character and lone surrogate as the `%XX` of its UTF-8 bytes, so parsers stay
+unambiguous and the host JSON stays valid.
 
 ### Host JSON
 
 PyTorch `ExecutionTraceObserver` writes one host JSON per process. With
-workers, each worker writes `host_rank<R>_w<W>.json`. Merge produces
+workers, each worker writes `host_rank<R>_l<L>_i<I>_w<W>.json`: `L` is the
+loader number, `I` the iterator number of the `iter()` call that forked the
+worker, and `W` the worker id. Merge produces
 `host_rank<R>_merged.json` (or the documented merge output name) for convert.
+
+Merge keeps:
+
+- the worker files of this run: their trace overlaps the trace of main in
+  time. It skips the other files with a warning.
+- the worker records in the profiled window of main (the span of
+  `device_rank<R>.json`), and each batch that main consumed in that window.
+
+Merge raises `RuntimeError` when a worker file is not finished: its worker
+still runs (call `finalize_worker_traces`), or it died and its records are
+lost (delete the file to merge the rest). `merge_all` raises
+`FileNotFoundError` when the folder has no `host_rank<R>.json`. Merge leaves a
+`checkpoint|...` node without `checkpoint_id` as it is: it is a
+`record_function` of the workload. It drops, with a warning, an fs result marker or a checkpoint
+`total_bytes` marker whose span or region began before the profiler. It
+rebases the worker ids and rf_ids, so that they do not collide with main's.
+A timed node carries `ts`, `inclusive_dur` and `exclusive_dur` (self time).
 
 ### Typed storage
 
 `StoragePass` maps mark fields onto protobuf `StorageInfo` and related attrs.
 The pass may also move global-metadata fields into trace `GlobalMetadata`
-(for example `storage_schema`).
+(for example `storage_schema`). It lifts `worker_id` only when every
+metadata node and every node with a `worker_id` names the same worker.
+
+A host JSON that no merge folded (one process without workers) still has
+the fs result and checkpoint `total_bytes` markers. The pass folds them
+first, with the fold functions of the merge.
 
 ### Listener / scope contract
 
@@ -83,7 +108,8 @@ devices belong to the workload. Chakra itself does not consume those marks.
   back hooks this call installed.
 - A second enable without disable is a no-op (idempotent arm).
 - `disable_storage_capture()` uninstalls hooks this enable installed and
-  restores prior wrappers when a hook was already present.
+  restores prior wrappers when a hook was already present. A dataset that
+  `wrap_dataset` wrapped sends nothing until the next enable.
 - Optional args: `backend_hint`, `target`, `unconditional`, `dataset_root`,
   `checkpoint_root` (see USER_GUIDE).
 
@@ -98,9 +124,16 @@ devices belong to the workload. Chakra itself does not consume those marks.
    `CHAKRA_CAPTURE_STORAGE_WRAP_FETCHER_DATASET`.
 4. With DataLoader workers, use fork, `make_worker_init_fn(output_dir)`, and
    pre-spawn (`iter(loader)` before `ExecutionTraceObserver`).
-5. Profile with `execution_trace_observer` writing `host_rank<R>.json`.
-6. `disable_storage_capture()`, then `trace_merge.merge_all(output_dir)`.
-7. Convert the merged JSON with `passes=[StoragePass()]`.
+5. Profile with `execution_trace_observer` writing `host_rank<R>.json`. After
+   the profiler stops, export `device_rank<R>.json` with
+   `prof.export_chrome_trace`.
+6. With persistent workers, call
+   `dataloader_tracker.finalize_worker_traces(loader)` for each loader. It
+   waits until the workers have written their files.
+7. `disable_storage_capture()`, then `trace_merge.merge_all(output_dir)`. Use
+   one output folder for each run. A worker that starts after the disable
+   records nothing.
+8. Convert the merged JSON with `passes=[StoragePass()]`.
 
 Full commands and environment variables: USER_GUIDE § Storage capture.
 
@@ -120,8 +153,9 @@ Empty `passes=()` preserves pre-pass convert behavior.
 - Unit tests under `tests/capture/storage/` and converter pass tests.
 - Integration tests for workers / DDP.
 - An end-to-end demo-style test: enable → synthetic on-disk dataset → short
-  train loop + checkpoint → host ET → merge (if needed) → convert with
-  `StoragePass` → assert typed storage / dataloader nodes.
+  train loop + checkpoint → host ET → merge → convert with
+  `StoragePass` → assert typed storage / dataloader nodes, and the same
+  typed nodes from the host ET converted without the merge.
 
 ## How this document relates to the code
 

@@ -32,12 +32,15 @@ around __getitem__ still scopes the BLKIO that fires during os.read.
 from __future__ import annotations
 
 import builtins
+import contextlib
+import fcntl
 import io
 import os
 from typing import Any
 
 from . import marks
 from ._emit import emit_fs_op_result, storage_op_call
+from ._patterns import file_uri
 from ._state import (
     capture_suppressed,
     get_dataset_idx,
@@ -46,9 +49,9 @@ from ._state import (
 )
 
 
-def _traced_call(fields, call, size_of=None):
+def _traced_call(fields, call, size_of=None, *, suppress=True):
     """
-    Run ``call()`` with capture suppressed, inside a span of ``fields``.
+    Run ``call()`` inside a span of ``fields``, with capture suppressed unless ``suppress`` is False.
 
     The node times the call itself. ``size_of(result)`` gives the byte count for a call that
     learns it only on return; it becomes the span's ``size_bytes`` at merge. ``fields``
@@ -58,11 +61,19 @@ def _traced_call(fields, call, size_of=None):
         with suppress_capture():
             return call()
     with storage_op_call(**fields):
-        with suppress_capture():
+        with suppress_capture() if suppress else contextlib.nullcontext():
             result = call()
         if size_of is not None:
             emit_fs_op_result(size_of(result))
     return result
+
+
+def _tell(f) -> int | None:
+    """Return the position of a file, or None when it cannot tell (unseekable, closed)."""
+    try:
+        return int(f.tell())
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def _data_len(data) -> int:
@@ -130,15 +141,31 @@ def _mode_flags(mode) -> int | None:
 
 def _uri_for(file) -> str:
     """
-    Resolve `open()`'s first arg into a file:// URI.
+    Resolve a path into a file:// URI.
 
     Accepts str, bytes, and os.PathLike (which covers pathlib.Path). Falls
-    back to a synthetic placeholder for integer file descriptors and
-    file-like objects.
+    back to a synthetic placeholder for anything else, such as None for an
+    fd whose path is unknown.
     """
     if isinstance(file, (str, bytes, os.PathLike)):
-        return f"file://{os.fspath(file)}"
+        return file_uri(file)
     return "file:///<fd>"
+
+
+def _open_path(file, dir_fd=None):
+    """
+    Return the path that an open of `file` names.
+
+    An fd gives its own path, or None when that is unknown. A relative path with a `dir_fd`
+    is joined to the path of `dir_fd`. Any other `file` is returned as it is.
+    """
+    if isinstance(file, int):
+        return _fd_path(file)
+    if dir_fd is not None and not os.path.isabs(file):
+        base = _fd_path(dir_fd)
+        if base is not None:
+            return os.path.join(base, os.fsdecode(file))
+    return file
 
 
 class _TracedFile:
@@ -147,10 +174,14 @@ class _TracedFile:
 
     Intercepts the read/write surface to emit ``storage_op`` regions with actual
     byte counts; passes every other attribute through to the wrapped file via
-    ``__getattr__``.
+    ``__getattr__``. A text read counts the bytes of its text in the encoding of the file.
+
+    The subclass for each io kind defines only the read methods of that kind, and is
+    registered with its io class: ``hasattr`` and ``isinstance`` give the answers of the
+    wrapped file. A file can stay open after ``disable_storage_capture()``: it then sends nothing.
     """
 
-    __slots__ = ("_inner", "_uri")
+    __slots__ = ("_inner", "_uri", "__weakref__")
 
     def __init__(self, inner, uri: str):
         # Use object.__setattr__ to bypass our own __setattr__ proxy.
@@ -168,7 +199,23 @@ class _TracedFile:
         return False
 
     def __iter__(self):
-        return iter(self._inner)
+        return self
+
+    def _tracing(self) -> bool:
+        return _INSTALLED and not capture_suppressed()
+
+    def _byte_len(self, data) -> int:
+        """
+        Return the byte count of the data of one call. None (a non-blocking read) is 0.
+
+        A text counts in the encoding that the file has now, without the BOM that the encoding puts first.
+        """
+        if data is None:
+            return 0
+        if isinstance(data, str):
+            encoding = getattr(self._inner, "encoding", None) or "utf-8"
+            return len(data.encode(encoding, "replace")) - len("".encode(encoding))
+        return memoryview(data).nbytes
 
     def _position(self) -> int | None:
         """
@@ -179,13 +226,9 @@ class _TracedFile:
         raises OSError; a closed handle raises ValueError; and a text-mode
         handle's tell() returns an opaque decoder cookie, not a position.
         """
-        inner = self._inner
-        if isinstance(inner, io.TextIOBase):
+        if isinstance(self._inner, io.TextIOBase):
             return None
-        try:
-            return int(inner.tell())
-        except (OSError, ValueError, AttributeError):
-            return None
+        return _tell(self._inner)
 
     def _fields(self, *, op: str, func: str, offset: int | None = None) -> dict[str, object]:
         """Return the span fields of one proxy call."""
@@ -202,41 +245,59 @@ class _TracedFile:
             fields["idx"] = didx
         return fields
 
+    def _read(self, func: str, call, size_of):
+        """Run one read call of the wrapped file, traced while the capture is on."""
+        if not self._tracing():
+            return call()
+        return _traced_call(self._fields(op="read", func=func, offset=self._position()), call, size_of)
+
     def read(self, size=-1):
-        if capture_suppressed():
-            return self._inner.read(size)
-        return _traced_call(
-            self._fields(op="read", func="read", offset=self._position()), lambda: self._inner.read(size), _data_len
+        return self._read("read", lambda: self._inner.read(size), self._byte_len)
+
+    def readline(self, size=-1):
+        return self._read("readline", lambda: self._inner.readline(size), self._byte_len)
+
+    def readlines(self, hint=-1):
+        return self._read(
+            "readlines", lambda: self._inner.readlines(hint), lambda lines: sum(map(self._byte_len, lines))
         )
 
-    def read1(self, size=-1):
-        if capture_suppressed():
-            return self._inner.read1(size)
-        return _traced_call(
-            self._fields(op="read", func="read1", offset=self._position()), lambda: self._inner.read1(size), _data_len
-        )
+    def __next__(self):
+        # next(inner, None): a StopIteration must not pass through the span.
+        line = self._read("__next__", lambda: next(self._inner, None), self._byte_len)
+        if line is None:
+            raise StopIteration
+        return line
 
-    def readinto(self, buf):
-        if capture_suppressed():
-            return self._inner.readinto(buf)
-        return _traced_call(
-            self._fields(op="read", func="readinto", offset=self._position()),
-            lambda: self._inner.readinto(buf),
-            lambda n: int(n or 0),
-        )
+    def _write(self, func: str, call, size_of, *, suppress: bool = True):
+        """Run one write call of the wrapped file, traced while the capture is on."""
+        if not self._tracing():
+            return call()
+        fields = self._fields(op="write", func=func, offset=self._position())
+        return _traced_call(fields, call, size_of, suppress=suppress)
 
     def write(self, b):
-        if capture_suppressed():
-            return self._inner.write(b)
-        fallback_len = len(b) if hasattr(b, "__len__") else 0
-        return _traced_call(
-            self._fields(op="write", func="write", offset=self._position()),
-            lambda: self._inner.write(b),
-            lambda n: int(n) if n is not None else fallback_len,
+        # A text write returns its count of characters, and a raw write that would block returns None.
+        return self._write(
+            "write", lambda: self._inner.write(b), lambda n: self._byte_len(b) if isinstance(b, str) else int(n or 0)
+        )
+
+    def writelines(self, lines):
+        written = [0]
+
+        def _counted():
+            for line in lines:
+                yield line
+                # Count a line only after the wrapped file took it.
+                written[0] += self._byte_len(line)
+
+        # The iterable runs inside the call: a file that it reads is captured.
+        return self._write(
+            "writelines", lambda: self._inner.writelines(_counted()), lambda _: written[0], suppress=False
         )
 
     def close(self):
-        if capture_suppressed():
+        if not self._tracing():
             return self._inner.close()
         return _traced_call(self._fields(op="close", func="close"), self._inner.close)
 
@@ -245,6 +306,79 @@ class _TracedFile:
 
     def __setattr__(self, name, value):
         setattr(self._inner, name, value)
+
+
+class _TracedTextFile(_TracedFile):
+    """
+    The proxy of a text file. A write sends how far it moved the byte buffer of the file.
+
+    The encoding, the newline translation and a first BOM decide the bytes of a text. A text
+    file keeps small writes back from its byte buffer, so a writable one is set to ``write_through``:
+    each write then passes its bytes to the buffer, and no more often to the disk. A buffer that
+    cannot tell (a pipe) gives the bytes of the text in the encoding of the file.
+    """
+
+    __slots__ = ()
+
+    def __init__(self, inner, uri: str):
+        super().__init__(inner, uri)
+        if inner.writable():
+            inner.reconfigure(write_through=True)
+
+    def _buffer_position(self) -> int | None:
+        try:
+            return int(self._inner.buffer.tell()) if self._inner.write_through else None
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    def _buffer_moved(self, start: int) -> int:
+        end = self._buffer_position()
+        return end - start if end is not None else -1
+
+    def _write(self, func: str, call, size_of, *, suppress: bool = True):
+        start = self._buffer_position() if self._tracing() else None
+        if start is None:
+            return super()._write(func, call, size_of, suppress=suppress)
+        return super()._write(func, call, lambda _: self._buffer_moved(start), suppress=suppress)
+
+
+class _TracedBufferedFile(_TracedFile):
+    __slots__ = ()
+
+    def read1(self, size=-1):
+        return self._read("read1", lambda: self._inner.read1(size), _data_len)
+
+    def readinto(self, buf):
+        return self._read("readinto", lambda: self._inner.readinto(buf), lambda n: int(n or 0))
+
+    def readinto1(self, buf):
+        return self._read("readinto1", lambda: self._inner.readinto1(buf), lambda n: int(n or 0))
+
+
+class _TracedRawFile(_TracedFile):
+    __slots__ = ()
+
+    def readinto(self, buf):
+        return self._read("readinto", lambda: self._inner.readinto(buf), lambda n: int(n or 0))
+
+    def readall(self):
+        return self._read("readall", self._inner.readall, _data_len)
+
+
+io.TextIOBase.register(_TracedTextFile)
+io.BufferedIOBase.register(_TracedBufferedFile)
+io.RawIOBase.register(_TracedRawFile)
+
+
+def _traced_file(inner, uri: str) -> _TracedFile:
+    """Wrap a file that open() returned in the proxy of its io kind."""
+    if isinstance(inner, io.TextIOBase):
+        return _TracedTextFile(inner, uri)
+    if isinstance(inner, io.BufferedIOBase):
+        return _TracedBufferedFile(inner, uri)
+    if isinstance(inner, io.RawIOBase):
+        return _TracedRawFile(inner, uri)
+    return _TracedFile(inner, uri)
 
 
 def _maybe_scope_inode(file, fd_obj) -> None:
@@ -273,8 +407,17 @@ def _maybe_scope_inode(file, fd_obj) -> None:
         pass
 
 
+def _under(path: str, roots: tuple[str, ...]) -> bool:
+    # os.path.join(root, "") ends the root with one separator, also for the root "/".
+    return any(path == root or path.startswith(os.path.join(root, "")) for root in roots)
+
+
 def _in_scoped_root(file) -> bool:
-    """Return True when `file` resolves to a path under one of the configured roots."""
+    """
+    Return True when `file` is under one of the configured roots, by its own name or by its real path.
+
+    The roots are real paths. A file named through a symlink matches by its real path.
+    """
     roots = _scoped_roots()
     if not roots:
         return False
@@ -283,40 +426,36 @@ def _in_scoped_root(file) -> bool:
     try:
         # os.fsdecode normalizes bytes paths to str so the prefix compare
         # against the (str) roots never hits a str/bytes type mismatch.
-        path = os.fsdecode(os.path.abspath(os.fspath(file)))
+        path = os.path.abspath(os.fsdecode(file))
+        return _under(path, roots) or _under(os.path.realpath(path), roots)
     except Exception:
         return False
-    return any(path == root or path.startswith(root + os.sep) for root in roots)
 
 
 def _should_emit(file) -> bool:
     """
     Decide whether to emit a storage_op for `file`.
 
-    Always emit inside a checkpoint save: the shard writes of a save land under its
-    region, with or without a configured root. Outside a save, when a dataset_root or a
-    checkpoint_root is configured, capture is SCOPED to files under them (the
-    dataloader's dataset, the checkpoints it writes) — framework noise (.py
-    imports, shared libs, site-packages) is skipped. With neither, fall back to
-    dataset-region / unconditional mode.
+    Emit when one of these is true: a checkpoint save is open (its shard writes land under its
+    region), a dataset region is open (``wrap_dataset``), ``unconditional`` is set, or the file
+    is under the dataset_root or the checkpoint_root. A root adds its files: it does not remove
+    the others. Outside a region and outside the roots, framework noise (.py imports, shared
+    libs, site-packages) is skipped.
     """
-    if in_checkpoint():
-        return True
-    if _scoped_roots():
-        return _in_scoped_root(file)
-    return get_dataset_idx() is not None or _UNCONDITIONAL
+    return in_checkpoint() or _UNCONDITIONAL or get_dataset_idx() is not None or _in_scoped_root(file)
 
 
 def _patched_open(file, *args, **kwargs):
     if capture_suppressed():
         return _ORIG_OPEN(file, *args, **kwargs)
     didx = get_dataset_idx()
-    if not _should_emit(file):
+    path = _open_path(file)
+    if not _should_emit(path):
         with suppress_capture():
             inner = _ORIG_OPEN(file, *args, **kwargs)
-        _maybe_scope_inode(file, inner)
+        _maybe_scope_inode(path, inner)
         return inner
-    uri = _uri_for(file)
+    uri = _uri_for(path)
     fields: dict[str, object] = {
         "storage_level": "fs",
         "fs_op": "open",
@@ -329,8 +468,8 @@ def _patched_open(file, *args, **kwargs):
     if didx is not None:
         fields["idx"] = didx
     inner = _traced_call(fields, lambda: _ORIG_OPEN(file, *args, **kwargs))
-    _maybe_scope_inode(file, inner)
-    return _TracedFile(inner, uri)
+    _maybe_scope_inode(path, inner)
+    return _traced_file(inner, uri)
 
 
 def _patched_os_open(path, flags, *args, **kwargs):
@@ -338,12 +477,13 @@ def _patched_os_open(path, flags, *args, **kwargs):
     if capture_suppressed():
         return _ORIG_OS_OPEN(path, flags, *args, **kwargs)
     didx = get_dataset_idx()
-    if not _should_emit(path):
+    target = _open_path(path, kwargs.get("dir_fd"))
+    if not _should_emit(target):
         with suppress_capture():
             fd = _ORIG_OS_OPEN(path, flags, *args, **kwargs)
-        _maybe_scope_inode(path, fd)
+        _maybe_scope_inode(target, fd)
         return fd
-    uri = _uri_for(path)
+    uri = _uri_for(target)
     fields: dict[str, object] = {
         "storage_level": "fs",
         "fs_op": "open",
@@ -354,49 +494,70 @@ def _patched_os_open(path, flags, *args, **kwargs):
     if didx is not None:
         fields["idx"] = didx
     fd = _traced_call(fields, lambda: _ORIG_OS_OPEN(path, flags, *args, **kwargs))
-    _maybe_scope_inode(path, fd)
+    _maybe_scope_inode(target, fd)
     return fd
+
+
+# macOS names the path of an fd through fcntl, into a buffer of MAXPATHLEN bytes.
+_F_GETPATH = getattr(fcntl, "F_GETPATH", None)
+_MAXPATHLEN = 1024
 
 
 def _fd_path(fd: int) -> str | None:
     """
     Return the local path of an fd, or None.
 
-    Best-effort fd → local path via /proc (Linux). None on macOS / closed
-    fds / non-file fds. Costs one readlink syscall per marker emission — fine
-    at fsync frequency; if pread-heavy paths (dcp.load) ever dominate, resolve
-    at open instead.
+    Best-effort fd → local path via /proc (Linux) or fcntl F_GETPATH (macOS).
+    None on other platforms / closed fds / non-file fds. Costs a syscall or two
+    per marker emission — fine at fsync frequency; if pread-heavy paths
+    (dcp.load) ever dominate, resolve at open instead.
     """
     try:
         return os.readlink(f"/proc/self/fd/{int(fd)}")
     except OSError:
+        pass
+    if _F_GETPATH is None:
+        return None
+    try:
+        path = fcntl.fcntl(int(fd), _F_GETPATH, bytes(_MAXPATHLEN))
+    except OSError:
+        return None
+    return os.fsdecode(path.split(b"\0", 1)[0]) or None
+
+
+def _fd_number(fd) -> int | None:
+    """Return the fd number that an os call reads from `fd`: an int, or the fileno() of an object. Else None."""
+    if isinstance(fd, int):
+        return fd
+    try:
+        return int(fd.fileno())
+    except Exception:
         return None
 
 
-def _fd_pathname(fd: int) -> str:
-    """Return the fd's file:// pathname, or a placeholder when it cannot be resolved (see _fd_path)."""
-    path = _fd_path(fd)
-    return f"file://{path}" if path is not None else "file:///<fd>"
-
-
-def _fd_op_fields(op: str, func: str, fd: int, **extra) -> dict[str, object] | None:
+def _fd_op_fields(op: str, func: str, fd, **extra) -> dict[str, object] | None:
     """
     Return span fields for an fd-level syscall, or None when it is not captured.
 
-    Same gating as the open hooks, applied to the path the fd resolves to, or to
-    the fd itself when the path cannot be resolved. The current dataset index is
-    attached when present.
+    Same gating as the open hooks, applied to the path of the fd, or to the fd itself
+    when the path cannot be resolved. A file object gives the path it was opened with,
+    as its open and its writes do. The current dataset index is attached when present.
+    An `fd` with no fd number is not captured: the os call raises its own error.
     """
-    path = _fd_path(fd)
+    number = _fd_number(fd)
+    if number is None:
+        return None
+    name = getattr(fd, "name", None)
+    path = name if isinstance(name, (str, bytes)) else _fd_path(number)
     didx = get_dataset_idx()
-    if not _should_emit(path if path is not None else fd):
+    if not _should_emit(path if path is not None else number):
         return None
     fields: dict[str, object] = {
         "storage_level": "fs",
         "fs_op": op,
         "func": func,
-        "pathname": _fd_pathname(fd),
-        "fd": int(fd),
+        "pathname": _uri_for(path),
+        "fd": number,
     }
     fields.update(extra)
     if didx is not None:
@@ -420,7 +581,7 @@ def _patched_os_pread(fd, n, offset):
     if capture_suppressed():
         return _ORIG_OS_PREAD(fd, n, offset)
     return _traced_call(
-        _fd_op_fields("pread", "os.pread", fd, offset=int(offset)), lambda: _ORIG_OS_PREAD(fd, n, offset), len
+        _fd_op_fields("pread", "os.pread", fd, offset=offset), lambda: _ORIG_OS_PREAD(fd, n, offset), len
     )
 
 
@@ -428,7 +589,7 @@ def _patched_os_pwrite(fd, data, offset):
     if capture_suppressed():
         return _ORIG_OS_PWRITE(fd, data, offset)
     return _traced_call(
-        _fd_op_fields("pwrite", "os.pwrite", fd, offset=int(offset)), lambda: _ORIG_OS_PWRITE(fd, data, offset), int
+        _fd_op_fields("pwrite", "os.pwrite", fd, offset=offset), lambda: _ORIG_OS_PWRITE(fd, data, offset), int
     )
 
 
@@ -445,8 +606,8 @@ def install_posix_fallback(
     global _DATASET_ROOT, _CHECKPOINT_ROOT
     global _ORIG_OS_FSYNC, _ORIG_OS_FDATASYNC, _ORIG_OS_PREAD, _ORIG_OS_PWRITE
     _UNCONDITIONAL = unconditional
-    _DATASET_ROOT = os.path.abspath(dataset_root) if dataset_root else None
-    _CHECKPOINT_ROOT = os.path.abspath(checkpoint_root) if checkpoint_root else None
+    _DATASET_ROOT = os.path.realpath(os.fsdecode(dataset_root)) if dataset_root else None
+    _CHECKPOINT_ROOT = os.path.realpath(os.fsdecode(checkpoint_root)) if checkpoint_root else None
     if _INSTALLED:
         return False
     # Read every original first, so a missing symbol patches nothing.

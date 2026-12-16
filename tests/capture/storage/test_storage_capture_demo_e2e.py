@@ -130,7 +130,7 @@ def test_storage_capture_demo_enable_train_merge_convert(tmp_path: Path) -> None
         with torch.profiler.profile(
             activities=[torch.profiler.ProfilerActivity.CPU],
             execution_trace_observer=et_obs,
-        ):
+        ) as prof:
             for _ in range(_STEPS):
                 try:
                     x, y = next(it)
@@ -143,6 +143,7 @@ def test_storage_capture_demo_enable_train_merge_convert(tmp_path: Path) -> None
                 opt.step()
                 steps_done += 1
             torch.save({"step": steps_done, "state_dict": model.state_dict()}, ckpt_path.as_posix())
+        prof.export_chrome_trace((out / "device_rank0.json").as_posix())
     finally:
         disable_storage_capture()
 
@@ -168,3 +169,19 @@ def test_storage_capture_demo_enable_train_merge_convert(tmp_path: Path) -> None
     assert storage, "expected STORAGE_NODE entries after StoragePass"
     assert dataloader, "expected DATA_OP_DATALOADER nodes"
     assert checkpoint, "expected DATA_OP_CHECKPOINT nodes"
+    (save_write,) = [n for n in storage if "func=torch.save" in n["name"]]
+    assert int(save_write["storage"]["fs"]["size_bytes"]) == ckpt_path.stat().st_size
+
+    # A loader without workers: the host trace of main converts to the same typed nodes without the merge.
+    unmerged_et = out / "unmerged.et"
+    PyTorchConverter().convert(str(host_trace), str(unmerged_et), False, passes=[StoragePass()])
+    assert _typed(decode_et(unmerged_et)["nodes"]) == _typed(nodes)
+
+
+def _typed(nodes: list[dict]) -> dict:
+    """Return the name, type, data op and storage of each typed node, by id."""
+    return {
+        n["id"]: (n["name"], n.get("type"), n.get("data_op"), n.get("storage"))
+        for n in nodes
+        if _node_type(n) in (STORAGE_NODE, DATA_OP_NODE)
+    }

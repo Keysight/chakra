@@ -1,5 +1,7 @@
 # Copyright (c) 2026 Keysight Technologies, Inc.
 
+import json
+
 import pytest
 from chakra.src.capture.storage import storage_pass
 from chakra.src.capture.storage._patterns import _KNOWN_KINDS, encode, parse
@@ -11,7 +13,9 @@ _KEYS = st.text(min_size=1).filter(lambda key: "|" not in key and "=" not in key
 # st.text() almost never draws an escape. The second branch builds values from the pieces of the escape grammar.
 _VALUES = st.one_of(
     st.text(),
-    st.lists(st.sampled_from(["%", "%7C", "%25", "|", "=", "7C", "25", "a", "é", ""])).map("".join),
+    st.lists(
+        st.sampled_from(["%", "%7C", "%25", "%22", "|", "=", "7C", "25", '"', "\\", "\n", "a", "é", "\udcff", ""])
+    ).map("".join),
 )
 # A name with no field has no '|', so parse does not read it. Each case has one field or more.
 _FIELDS = st.dictionaries(_KEYS, _VALUES, min_size=1, max_size=5)
@@ -92,8 +96,22 @@ def test_json_value_with_equals_sign_roundtrips():
 
     recipe = '{"dataset_kwargs":{"root":"/data/imagenet=v2"},"world_size":4}'
     s = encode(KIND_BATCH, dl_kind="recipe", recipe=recipe)
-    assert s == f"batch|dl_kind=recipe|recipe={recipe}"
+    assert s == "batch|dl_kind=recipe|recipe=" + recipe.replace('"', "%22")
     assert parse(s) == ("batch", {"dl_kind": "recipe", "recipe": recipe})
+
+
+@pytest.mark.parametrize("value", ['the "best".bin', "a\\b", "a\nb\tc", "nul\x00", "\x1f", "bad\udcffbyte"])
+def test_a_value_goes_into_a_json_string_as_it_is_and_reads_back(value):
+    # The trace observer writes each name between quotes, as UTF-8, and escapes nothing.
+    name = encode("storage_op", uri=value)
+    assert json.loads(f'"{name}"'.encode()) == name
+    assert parse(name) == ("storage_op", {"uri": value})
+
+
+@given(value=_VALUES)
+def test_any_value_goes_into_a_json_string_as_it_is(value):
+    name = encode("storage_op", k=value)
+    assert json.loads(f'"{name}"'.encode()) == name
 
 
 @pytest.mark.parametrize("value", ["a|b", "a%7Cb", "100%", "%25", "a=b|c"])
@@ -129,16 +147,21 @@ def test_encode_rejects_any_key_that_is_empty_or_has_a_pipe_or_an_equal_sign(kin
         encode(kind, **{key: value})
 
 
+def _as_utf8_text(fields):
+    """The fields as a protobuf string can hold them: a byte that is not UTF-8 (a lone surrogate) is U+FFFD."""
+    return {k: v.encode("utf-8", "surrogateescape").decode("utf-8", "replace") for k, v in fields.items()}
+
+
 @_with_edge_values
 @given(kind=st.sampled_from(sorted(set(_KNOWN_KINDS) & set(storage_pass._ALL_KINDS))), fields=_FIELDS)
 def test_the_storage_pass_reads_back_what_encode_wrote(kind, fields):
-    assert storage_pass._parse(encode(kind, **fields)) == (kind, fields)
+    assert storage_pass._parse(encode(kind, **fields)) == (kind, _as_utf8_text(fields))
 
 
 @given(fields=_FIELDS)
 def test_the_storage_pass_reads_the_old_dataloader_sync_head(fields):
     name = encode("batch", **fields).replace("batch", "dataloader_sync", 1)
-    assert storage_pass._parse(name) == ("dataloader_sync", fields)
+    assert storage_pass._parse(name) == ("dataloader_sync", _as_utf8_text(fields))
 
 
 def test_encode_rejects_an_unknown_kind():
