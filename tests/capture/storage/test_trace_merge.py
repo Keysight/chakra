@@ -991,6 +991,15 @@ def test_merge_raises_a_value_error_that_names_a_main_file_that_is_not_json(tmp_
     assert isinstance(raised.value.__cause__, json.JSONDecodeError)
 
 
+def test_merge_raises_a_value_error_that_names_a_main_file_cut_inside_a_utf8_character(tmp_path):
+    _empty_main(tmp_path / "host_rank0.json")
+    main = tmp_path / "host_rank0.json"
+    main.write_bytes(main.read_bytes()[:60] + "π".encode()[:1])
+    with pytest.raises(ValueError, match=r"host_rank0\.json") as raised:
+        trace_merge.merge_per_rank(str(tmp_path), 0)
+    assert isinstance(raised.value.__cause__, json.JSONDecodeError)
+
+
 def test_merge_refuses_the_unfinished_file_of_a_worker_that_died_until_it_is_deleted(tmp_path):
     """A worker that died, or that DataLoader shutdown stopped while it wrote, leaves a host file without its
     closing brackets. Its records are lost: a merge that skips it would look complete."""
@@ -1003,6 +1012,11 @@ def test_merge_refuses_the_unfinished_file_of_a_worker_that_died_until_it_is_del
     with pytest.raises(RuntimeError, match=r"host_rank0_l0_i0_w0\.json.*no longer run.*delete these files"):
         trace_merge.merge_per_rank(str(tmp_path), 0)
     assert not (tmp_path / "host_rank0_merged.json").exists()
+
+    # A cut inside a UTF-8 character is the same unfinished file.
+    broken.write_bytes(broken.read_bytes() + "π".encode()[:1])
+    with pytest.raises(RuntimeError, match=r"host_rank0_l0_i0_w0\.json.*no longer run.*delete these files"):
+        trace_merge.merge_per_rank(str(tmp_path), 0)
 
     broken.unlink()
     merged = json.loads(Path(trace_merge.merge_per_rank(str(tmp_path), 0)).read_text())

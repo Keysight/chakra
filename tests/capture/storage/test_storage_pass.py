@@ -570,6 +570,18 @@ def test_negative_size_bytes_is_an_attribute_and_not_a_typed_field():
     assert _attrs(m[1])["size_bytes"] == -1
 
 
+def test_a_number_out_of_range_of_its_typed_field_is_an_attribute_and_not_a_typed_field():
+    # fd is int32, flags is uint32, size_bytes is uint64.
+    name = "storage_op|storage_level=fs|fs_op=write|pathname=file:///x|fd=2147483648|flags=4294967296|size_bytes=18446744073709551616|offset=7"
+    m = _map(_node(1, name))
+    apply_storage_pass(m)
+    assert m[1].type == STORAGE_NODE
+    assert (m[1].storage.fs.fd, m[1].storage.fs.flags, m[1].storage.fs.size_bytes) == (0, 0, 0)
+    assert m[1].storage.fs.offset == 7
+    attrs = _attrs(m[1])
+    assert (attrs["fd"], attrs["flags"], attrs["size_bytes"]) == (2147483648, 4294967296, "18446744073709551616")
+
+
 @pytest.mark.parametrize("name", ["batch|dl_kind", "storage_op|storage_level=fs|broken", "checkpoint|uri=a|"])
 def test_a_name_with_a_field_that_has_no_equal_sign_is_left_alone(name):
     m = _map(_node(1, name))
@@ -723,6 +735,15 @@ def test_converter_does_not_fail_on_an_unknown_size(make_trace_data, make_node, 
     _, nodes = _convert(data, tmp_path, "unknown_size.et", passes=[StoragePass()])
     assert nodes[4].type == STORAGE_NODE
     assert [a.int64_val for a in nodes[4].attr if a.name == "size_bytes"] == [-1]
+
+
+def test_converter_does_not_fail_on_a_number_out_of_range(make_trace_data, make_node, tmp_path):
+    data = _storage_trace(make_trace_data, make_node)
+    data["nodes"][3]["name"] = "storage_op|storage_level=fs|fs_op=write|pathname=file:///x|fd=2147483648"
+    _, nodes = _convert(data, tmp_path, "overflow.et", passes=[StoragePass()])
+    assert nodes[4].type == STORAGE_NODE
+    assert nodes[4].storage.fs.fd == 0
+    assert [a.uint64_val for a in nodes[4].attr if a.name == "fd"] == [2147483648]
 
 
 def _unmerged_trace(make_trace_data, make_node) -> dict:

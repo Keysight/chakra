@@ -9,11 +9,23 @@ from chakra.src.capture.storage._state import set_trace_identity
 from chakra.src.capture.storage.enable import disable_storage_capture, enable_storage_capture
 
 
-def test_enable_then_disable_is_idempotent():
+def test_enable_then_disable_is_idempotent(patched_symbols):
+    from chakra.src.capture.storage.enable import current_backend_hint
+
+    before = patched_symbols()
     enable_storage_capture(backend_hint="local_nvme")
-    enable_storage_capture(backend_hint="local_nvme")
-    disable_storage_capture()
-    disable_storage_capture()
+    try:
+        enabled = patched_symbols()
+        assert enabled != before
+        enable_storage_capture(backend_hint="other")
+        assert patched_symbols() == enabled
+        assert current_backend_hint() == "local_nvme"
+        disable_storage_capture()
+        disable_storage_capture()
+        assert patched_symbols() == before
+        assert current_backend_hint() is None
+    finally:
+        disable_storage_capture()
 
 
 def test_enable_records_hint_for_emitters(monkeypatch):

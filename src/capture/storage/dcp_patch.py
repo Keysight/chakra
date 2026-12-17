@@ -75,17 +75,18 @@ _METADATA_NAME = ".metadata"
 _COORDINATOR_RANK = 0
 
 
-def _target_dir(kwargs) -> str | None:
+def _target_dir(args, kwargs) -> str | None:
     """
     Return the checkpoint directory a dcp.save call writes into, or None.
 
     Either passed directly as checkpoint_id, or carried by the storage_writer
-    the caller supplied instead.
+    the caller supplied instead. Torch still takes the writer as the second
+    positional argument: ``dcp.save(state_dict, writer)``.
     """
     checkpoint_id = kwargs.get("checkpoint_id")
     if checkpoint_id is not None:
         return os.fspath(checkpoint_id)
-    writer = kwargs.get("storage_writer")
+    writer = args[1] if len(args) == 2 else kwargs.get("storage_writer")
     path = getattr(writer, "path", None)
     return os.fspath(path) if path is not None else None
 
@@ -127,7 +128,7 @@ def _bytes_written(directory: str | None, rank: int) -> int:
 def _patched_dcp_save(*args, **kwargs):
     if capture_suppressed():
         return _ORIG_DCP_SAVE(*args, **kwargs)
-    directory = _target_dir(kwargs)
+    directory = _target_dir(args, kwargs)
     uri = file_uri(directory) if directory is not None else "file:///<unknown>"
     cid = f"dcp_save:{os.getpid()}:{next(_CHECKPOINT_COUNTER)}"
     total = -1

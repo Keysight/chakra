@@ -32,6 +32,7 @@ The module also has ``bridge_thread_roots`` and ``cleanup_worker_proc_artifacts`
 
 from __future__ import annotations
 
+import contextlib
 import urllib.parse
 from typing import Dict
 
@@ -157,16 +158,20 @@ def _set_attr_value(attr: AttributeProto, raw: str) -> None:
     attr.string_val = raw
 
 
-def _uint(fields: dict[str, str], key: str) -> int | None:
+def _set_uint(msg, fields: dict[str, str], key: str) -> None:
     raw = fields.get(key)
     if raw is None:
-        return None
+        return
     try:
         value = int(raw)
     except ValueError:
-        return None
+        return
     # The field is unsigned. A negative value (for example size_bytes=-1, an unknown size) stays an attribute only.
-    return value if value >= 0 else None
+    if value < 0:
+        return
+    # A value out of range for the proto field type stays an attribute only.
+    with contextlib.suppress(ValueError):
+        setattr(msg, key, value)
 
 
 def _populate_storage_info(node: Node, fields: dict[str, str]) -> bool:  # noqa: C901 (one branch for each level)
@@ -185,16 +190,12 @@ def _populate_storage_info(node: Node, fields: dict[str, str]) -> bool:  # noqa:
         if "pathname" in fields:
             fs.pathname = fields["pathname"]
         for key in ("fd", "offset", "size_bytes", "flags"):
-            v = _uint(fields, key)
-            if v is not None:
-                setattr(fs, key, v)
+            _set_uint(fs, fields, key)
     elif level == STORAGE_LEVEL_PAGE:
         pg = node.storage.page
         pg.op = _PAGE_OPS.get(fields.get("page_op", ""), PageOp.PAGE_OP_UNKNOWN)
         for key in ("inode", "page_index", "nr_pages"):
-            v = _uint(fields, key)
-            if v is not None:
-                setattr(pg, key, v)
+            _set_uint(pg, fields, key)
     elif level == STORAGE_LEVEL_BLOCK:
         blk = node.storage.block
         blk.op = _BLOCK_OPS.get(fields.get("block_op", ""), BlockOp.BLOCK_OP_UNKNOWN)
@@ -202,9 +203,7 @@ def _populate_storage_info(node: Node, fields: dict[str, str]) -> bool:  # noqa:
         if "device" in fields:
             blk.device = fields["device"]
         for key in ("lba", "nr_sectors", "req_op_flags"):
-            v = _uint(fields, key)
-            if v is not None:
-                setattr(blk, key, v)
+            _set_uint(blk, fields, key)
     # STORAGE_LEVEL_DEVICE has no typed detail. The values stay in the attributes.
     return True
 

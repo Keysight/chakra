@@ -49,10 +49,9 @@ class _WrappedDataset(Dataset):
     def _fetch(self, idx, call, method: str, **fields):
         from . import enable  # enable imports this module, through dataloader_tracker and recipe
 
-        if capture_suppressed() or not enable._ENABLED:
+        # A wrapped dataset can hold another one (Subset of a wrapped dataset): only the outer sample gets a region.
+        if capture_suppressed() or not enable._ENABLED or get_dataset_idx() is not None:
             return call()
-        # A wrapped dataset can hold another one: the index of the outer sample comes back after the inner call.
-        outer_idx = get_dataset_idx()
         set_dataset_idx(idx)
         func = f"{type(self._inner).__name__}.{method}"
         # -1 is the main process (a loader without workers).
@@ -64,7 +63,7 @@ class _WrappedDataset(Dataset):
                 return call()
         finally:
             marks.exit("getitem", idx, worker_id=worker_id)
-            set_dataset_idx(outer_idx)
+            set_dataset_idx(None)
 
 
 class _WrappedBatchedDataset(_WrappedDataset):

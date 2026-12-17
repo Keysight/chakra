@@ -259,6 +259,17 @@ def test_a_read_after_an_inner_wrapped_dataset_returns_has_the_index_of_the_oute
     assert get_dataset_idx() is None
 
 
+def test_a_subset_of_a_wrapped_dataset_wrapped_again_sends_one_region_for_each_sample(monkeypatch, recorder):
+    from torch.utils.data import Subset
+
+    captured = _captured_record_function_names(monkeypatch)
+    ds = wrap_dataset(Subset(wrap_dataset(_Toy()), [5, 6]))
+    assert int(ds[1].item()) == 6
+    getitems = [n for n in captured if n.startswith("batch|dl_kind=getitem")]
+    assert len(getitems) == 1 and "|idx=1|" in getitems[0] and "func=Subset.__getitem__" in getitems[0], getitems
+    assert [ident for event, kind, ident in recorder.seen if (event, kind) == ("enter", "getitem")] == [1]
+
+
 def test_an_attribute_set_on_the_wrapper_reaches_the_dataset():
     inner = _Toy()
     ds = wrap_dataset(inner)

@@ -160,17 +160,32 @@ def test_shard_writes_are_inside_the_checkpoint_region_when_no_root_is_set(captu
 
 
 def test_the_target_directory_is_the_checkpoint_id():
-    assert dcp_patch._target_dir({"checkpoint_id": "/a/b"}) == "/a/b"
+    assert dcp_patch._target_dir((), {"checkpoint_id": "/a/b"}) == "/a/b"
 
 
 def test_the_target_directory_is_the_path_of_the_storage_writer(tmp_path):
     writer = dcp.FileSystemWriter(tmp_path)
-    assert dcp_patch._target_dir({"storage_writer": writer}) == os.fspath(tmp_path)
+    assert dcp_patch._target_dir((), {"storage_writer": writer}) == os.fspath(tmp_path)
+    assert dcp_patch._target_dir(({}, writer), {}) == os.fspath(tmp_path)
 
 
 def test_there_is_no_target_directory_without_a_checkpoint_id_or_a_writer_path():
-    assert dcp_patch._target_dir({}) is None
-    assert dcp_patch._target_dir({"storage_writer": object()}) is None
+    assert dcp_patch._target_dir((), {}) is None
+    assert dcp_patch._target_dir((), {"storage_writer": object()}) is None
+
+
+def test_a_save_with_a_positional_storage_writer_names_its_directory_and_counts_its_bytes(captured, tmp_path):
+    checkpoint_dir = tmp_path / "checkpoint"
+    enable_storage_capture()
+    try:
+        with pytest.warns(UserWarning, match="argument order"):
+            dcp.save({"w": torch.ones(64)}, dcp.FileSystemWriter(checkpoint_dir), **_SINGLE_PROCESS)
+    finally:
+        disable_storage_capture()
+    (marker,) = [f for f in _of_kind(captured.names(), "checkpoint", func="dcp.save") if "total_bytes" in f]
+    assert marker["uri"] == f"file://{checkpoint_dir}"
+    assert int(marker["total_bytes"]) == sum(p.stat().st_size for p in checkpoint_dir.iterdir())
+    assert int(marker["total_bytes"]) > 0
 
 
 def test_the_bytes_written_are_unknown_without_a_directory_or_when_it_is_missing(tmp_path):

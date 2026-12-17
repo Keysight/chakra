@@ -314,7 +314,7 @@ def _capture(
                 if observed["error"] is not None:
                     # Reap the workers now, inside the profiler. Torch's SIGCHLD handler can
                     # raise in main until the workers are gone.
-                    it._inner._shutdown_workers()
+                    it._shutdown_workers()
                     break
         prof.export_chrome_trace(str(out / f"device_rank{rank}.json"))
         if merge_before_finalize:
@@ -327,7 +327,7 @@ def _capture(
             finalize_worker_traces(loader)
         else:
             assert it is not None, "a scenario has at least one epoch"
-            it._inner._shutdown_workers()
+            it._shutdown_workers()
         observed["stop_seconds"] = time.monotonic() - stop_start
     finally:
         disable_storage_capture()
@@ -387,7 +387,7 @@ def _two_loaders(out: Path) -> dict[str, Any]:
             _consume(train_it, observed)
         prof.export_chrome_trace(str(out / f"device_rank{rank}.json"))
         # Make the workers exit now, so that each one finalizes its files before the merge.
-        train_it._inner._shutdown_workers()
+        train_it._shutdown_workers()
     finally:
         disable_storage_capture()
     after = _symbols()

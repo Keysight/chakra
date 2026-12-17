@@ -55,8 +55,9 @@ Timing: each node with a kineto event gets ``ts`` (us after ``kineto_base_time_n
 ``inclusive_dur`` less the time of the timed nodes under it). ``kineto_base_time_ns``
 is the base of main's kineto trace, else the earliest base of a worker.
 
-After merge, ``chakra_converter PyTorch --input host_rank<R>_merged.json``
-produces one acyclic, connected chakra.et per rank.
+After merge, ``PyTorchConverter().convert("host_rank<R>_merged.json", out, False, passes=[StoragePass()])``
+produces one acyclic, connected chakra.et per rank with typed storage nodes. The ``chakra_converter``
+command line takes no passes, so its output has no typed storage nodes.
 """
 
 from __future__ import annotations
@@ -226,7 +227,7 @@ def merge_per_rank(output_dir: str, rank: int) -> str:  # noqa: C901 (one pass o
         raise FileNotFoundError(f"main trace missing: {main_path}")
 
     try:
-        main = json.loads(main_path.read_text())
+        main = json.loads(main_path.read_text(errors="replace"))
     except json.JSONDecodeError as exc:
         raise ValueError(f"main trace {main_path} is not valid JSON: {exc}") from exc
     main_nodes: list[dict] = main["nodes"]
@@ -329,7 +330,8 @@ def _load_workers(d: Path, rank: int, main: dict) -> list[_Worker]:
         if m is None:
             continue
         loader, iterator, wid = (int(m.group(i)) for i in (2, 3, 4))
-        text = path.read_text()
+        # A file cut inside a UTF-8 character must fail as JSON, not as text, to count as unfinished.
+        text = path.read_text(errors="replace")
         try:
             worker = json.loads(text)
         except json.JSONDecodeError:
@@ -548,7 +550,7 @@ def _kineto_base_time_ns(chrome: dict, chrome_path: Path) -> int:
 def _read_device_trace(chrome_path: Path) -> dict:
     """Read a kineto chrome trace. Raise ``ValueError`` with the file name when it is not valid JSON."""
     try:
-        return json.loads(chrome_path.read_text())
+        return json.loads(chrome_path.read_text(errors="replace"))
     except json.JSONDecodeError as exc:
         raise ValueError(f"device trace {chrome_path} is not valid JSON: {exc}") from exc
 

@@ -143,7 +143,9 @@ Full commands and environment variables: USER_GUIDE § Storage capture.
 
 1. For each node, call `node_attrs` on every pass (attrs append).
 2. Call `apply` on each pass in order (in-place node map; returned metadata
-   merges into global metadata, later pass wins on key clash).
+   merges into global metadata, later pass wins on key clash). A returned key
+   in `METADATA_KEYS` (`schema`, `pid`, `time`, `start_ts`, `finish_ts`) is
+   dropped: the trace keeps its own value.
 3. Then run the usual dependency walk.
 
 Empty `passes=()` preserves pre-pass convert behavior.
