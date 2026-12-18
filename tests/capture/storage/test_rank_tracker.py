@@ -104,6 +104,27 @@ def test_init_without_an_original_function_returns_none():
         assert rank_tracker._wrapped_init() is None
 
 
+def test_uninstall_leaves_a_user_wrapper_on_init_and_destroy():
+    rank_tracker.install_rank_tracker()
+    orig_init = rank_tracker._ORIG_INIT
+    orig_destroy = rank_tracker._ORIG_DESTROY
+
+    def user_init(*args, **kwargs):
+        return None
+
+    def user_destroy(*args, **kwargs):
+        return None
+
+    dist.init_process_group = user_init
+    dist.destroy_process_group = user_destroy
+    rank_tracker.uninstall_rank_tracker()
+    assert dist.init_process_group is user_init
+    assert dist.destroy_process_group is user_destroy
+    # Put the real callables back for later tests.
+    dist.init_process_group = orig_init
+    dist.destroy_process_group = orig_destroy
+
+
 def test_install_reads_the_rank_of_a_group_that_exists_already():
     with (
         patch.object(dist, "is_initialized", lambda: True),

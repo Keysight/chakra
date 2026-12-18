@@ -19,7 +19,7 @@ from typing import Callable
 
 from . import marks, posix_fallback
 from ._emit import install_window_hook, start_window, uninstall_window_hook
-from ._state import get_backend_hint, get_rank, get_target, set_trace_identity
+from ._state import get_backend_hint, get_target, process_rank, set_trace_identity
 from .batch_sync import (
     install as install_batch_sync,
 )
@@ -241,9 +241,9 @@ def _install_all(unconditional: bool, dataset_root: str | None, checkpoint_root:
 
 
 def _send_scope_marks(devs: list[int]) -> None:
-    rank = get_rank()
+    rank = process_rank()
     if rank is None:
-        rank = int(os.environ.get("RANK", "").strip() or 0)
+        rank = 0
     marks.scope("rank", rank=rank)
     for dev in devs:
         marks.scope("dev", dev=dev)

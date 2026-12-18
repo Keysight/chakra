@@ -11,6 +11,8 @@ of a worker, or a DCP writer thread, belongs to the same rank and worker.
 from __future__ import annotations
 
 import itertools as _itertools
+import os
+import sys
 import threading
 from contextlib import contextmanager
 from typing import Iterator
@@ -99,6 +101,48 @@ def set_rank(v: int | None) -> None:
 
 def get_rank() -> int | None:
     return _rank
+
+
+def process_rank() -> int | None:
+    """
+    Return the rank of this process.
+
+    Order: the default process group, else the rank that ``rank_tracker`` stored,
+    else ``RANK``, else None. A process group wins so a programmatic
+    ``init_process_group(rank=...)`` without ``RANK`` still stamps the right rank
+    on worker files and scope marks.
+    """
+    dist = sys.modules.get("torch.distributed")
+    if dist is not None:
+        try:
+            if dist.is_available() and dist.is_initialized():
+                return int(dist.get_rank())
+        except Exception:
+            pass
+    if _rank is not None:
+        return _rank
+    rank = os.environ.get("RANK", "").strip()
+    return int(rank) if rank else None
+
+
+def process_world_size() -> int | None:
+    """
+    Return the world size of this process.
+
+    Order: the default process group, else the size that ``rank_tracker`` stored,
+    else ``WORLD_SIZE``, else None.
+    """
+    dist = sys.modules.get("torch.distributed")
+    if dist is not None:
+        try:
+            if dist.is_available() and dist.is_initialized():
+                return int(dist.get_world_size())
+        except Exception:
+            pass
+    if _world_size is not None:
+        return _world_size
+    ws = os.environ.get("WORLD_SIZE", "").strip()
+    return int(ws) if ws else None
 
 
 def set_world_size(v: int | None) -> None:

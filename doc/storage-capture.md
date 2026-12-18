@@ -140,7 +140,9 @@ captured.
    waits until the workers have written their files.
 7. `disable_storage_capture()`, then `trace_merge.merge_all(output_dir)`. Use
    one output folder for each run. A worker that starts after the disable
-   records nothing.
+   records nothing. In a rank (a process group, or `RANK` set), `merge_all`
+   merges only that rank: another rank can still write its trace. A process
+   with no rank merges every rank in the folder.
 8. Convert the merged JSON with `passes=[StoragePass()]`.
 
 Full commands and environment variables: USER_GUIDE § Storage capture.

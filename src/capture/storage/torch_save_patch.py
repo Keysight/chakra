@@ -7,6 +7,7 @@ from __future__ import annotations
 import io
 import itertools
 import os
+import threading
 from typing import Any
 
 import torch
@@ -28,7 +29,19 @@ from ._state import (
 
 _ORIG_SAVE: Any = None
 _ORIG_LOAD: Any = None
+_BASE_SAVE: Any = None
+_BASE_LOAD: Any = None
+_save_depth = threading.local()
+_load_depth = threading.local()
 _INSTALLED = False
+
+
+def _depth_get(local: threading.local) -> int:
+    return getattr(local, "n", 0)
+
+
+def _depth_add(local: threading.local, delta: int) -> None:
+    local.n = _depth_get(local) + delta
 # Module-level counter so each torch.save call gets a unique checkpoint_id
 # even when multiple saves go to the same path. itertools.count is thread-safe
 # under CPython's GIL. Format: "torch_save:<pid>:N" so the source is grep-able. The pid keeps
@@ -106,12 +119,14 @@ def _seed_inode(path) -> bool:
     Create the file of a save to a path under a scoped root, and send its inode before the save writes.
 
     The page events of the first writes are gated on the inode scope. No O_TRUNC: torch truncates the
-    file itself. Return True when the mark was sent.
+    file itself. Mode ``0o666`` matches a normal create: the process umask clears world/group write.
+    A file that is already there keeps its mode. Return True when the mark was sent.
     """
     if not posix_fallback._in_scoped_root(path):
         return False
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+        # Same mode torch.save uses for a new path; umask applies. Not world-writable after umask.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o666)  # codeql[py/overly-permissive-file]
     except OSError:
         return False
     try:
@@ -122,8 +137,16 @@ def _seed_inode(path) -> bool:
 
 
 def _patched_save(obj, f, *args, **kwargs):
-    if not _INSTALLED or capture_suppressed():
-        return _ORIG_SAVE(obj, f, *args, **kwargs)
+    if not _INSTALLED or _depth_get(_save_depth):
+        return (_BASE_SAVE or _ORIG_SAVE)(obj, f, *args, **kwargs)
+    _depth_add(_save_depth, 1)
+    try:
+        return _patched_save_body(obj, f, *args, **kwargs)
+    finally:
+        _depth_add(_save_depth, -1)
+
+
+def _patched_save_body(obj, f, *args, **kwargs):
     if in_checkpoint():
         # torch.distributed.checkpoint calls torch.save once per write item into a
         # stream it already opened. Pass through: the writes the save issues on that
@@ -161,8 +184,16 @@ def _patched_save(obj, f, *args, **kwargs):
 
 
 def _patched_load(f, *args, **kwargs):
-    if not _INSTALLED or capture_suppressed():
-        return _ORIG_LOAD(f, *args, **kwargs)
+    if not _INSTALLED or _depth_get(_load_depth):
+        return (_BASE_LOAD or _ORIG_LOAD)(f, *args, **kwargs)
+    _depth_add(_load_depth, 1)
+    try:
+        return _patched_load_body(f, *args, **kwargs)
+    finally:
+        _depth_add(_load_depth, -1)
+
+
+def _patched_load_body(f, *args, **kwargs):
     if _is_path(f):
         # The load opens the file with capture suppressed: the open hooks send no inode mark.
         posix_fallback.scope_inode(f)
@@ -188,19 +219,25 @@ def install_torch_save_patch() -> bool:
 
     Return True when this call installed the patch, False when it was installed before.
     """
-    global _ORIG_SAVE, _ORIG_LOAD, _INSTALLED
+    global _ORIG_SAVE, _ORIG_LOAD, _BASE_SAVE, _BASE_LOAD, _INSTALLED
     if _INSTALLED:
         return False
-    _ORIG_SAVE = _hooks.patch(torch, "save", _patched_save, _ORIG_SAVE)
-    _ORIG_LOAD = _hooks.patch(torch, "load", _patched_load, _ORIG_LOAD)
+    _ORIG_SAVE, save_fresh = _hooks.patch(torch, "save", _patched_save, _ORIG_SAVE)
+    if save_fresh or _BASE_SAVE is None:
+        _BASE_SAVE = _ORIG_SAVE
+    _ORIG_LOAD, load_fresh = _hooks.patch(torch, "load", _patched_load, _ORIG_LOAD)
+    if load_fresh or _BASE_LOAD is None:
+        _BASE_LOAD = _ORIG_LOAD
     _INSTALLED = True
     return True
 
 
 def uninstall_torch_save_patch() -> None:
-    global _INSTALLED
+    global _INSTALLED, _BASE_SAVE, _BASE_LOAD
     if not _INSTALLED:
         return
-    _hooks.restore(torch, "save", _patched_save, _ORIG_SAVE)
-    _hooks.restore(torch, "load", _patched_load, _ORIG_LOAD)
+    if _hooks.restore(torch, "save", _patched_save, _ORIG_SAVE) != "left":
+        _BASE_SAVE = None
+    if _hooks.restore(torch, "load", _patched_load, _ORIG_LOAD) != "left":
+        _BASE_LOAD = None
     _INSTALLED = False

@@ -136,7 +136,8 @@ def test_merge_per_rank_keeps_workers_as_sibling_thread_roots(tmp_path):
         assert len(descendants) == 2, descendants
 
 
-def test_merge_all_handles_multi_rank(tmp_path):
+def test_merge_all_handles_multi_rank(tmp_path, monkeypatch):
+    monkeypatch.delenv("RANK", raising=False)  # a merge after the run, in a process of no rank
     for r in (0, 1):
         _empty_main(tmp_path / f"host_rank{r}.json")
         for w in (0, 1):
@@ -974,13 +975,24 @@ def test_merge_keeps_a_negative_parent_of_a_worker_node_as_it_is(tmp_path):
     assert [n["ctrl_deps"] for n in merged["nodes"] if n["name"] == _THREAD_NAME][1:] == [-1]
 
 
-def test_merge_all_merges_only_the_ranks_that_have_a_main_file(tmp_path):
+def test_merge_all_merges_only_the_ranks_that_have_a_main_file(tmp_path, monkeypatch):
+    monkeypatch.delenv("RANK", raising=False)
     _empty_main(tmp_path / "host_rank0.json")
     _empty_main(tmp_path / "host_rank2.json")
     _worker_with_events(tmp_path / "host_rank1_l0_i0_w0.json")  # rank 1 has a worker file and no main file
     paths = trace_merge.merge_all(str(tmp_path))
     assert [Path(p).name for p in paths] == ["host_rank0_merged.json", "host_rank2_merged.json"]
     assert not (tmp_path / "host_rank1_merged.json").exists()
+
+
+def test_merge_all_in_a_rank_merges_only_that_rank_while_another_rank_still_writes(tmp_path, monkeypatch):
+    for r in (0, 1, 2):
+        _empty_main(tmp_path / f"host_rank{r}.json")
+    still_written = tmp_path / "host_rank0.json"
+    still_written.write_text(still_written.read_text()[:60])
+    monkeypatch.setenv("RANK", "1")
+    assert [Path(p).name for p in trace_merge.merge_all(str(tmp_path))] == ["host_rank1_merged.json"]
+    assert [Path(p).name for p in trace_merge.merge_all(str(tmp_path), rank=2)] == ["host_rank2_merged.json"]
 
 
 def test_merge_raises_a_value_error_that_names_a_main_file_that_is_not_json(tmp_path):

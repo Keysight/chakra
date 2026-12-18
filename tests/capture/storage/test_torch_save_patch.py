@@ -295,3 +295,27 @@ def test_the_region_and_marker_of_a_failed_save_fold_in_the_merge(monkeypatch, c
     assert fold_checkpoint_totals(nodes) == 1
     (region,) = [n for n in nodes if n["name"].startswith("checkpoint|")]
     assert parse(region["name"])[1]["total_bytes"] == "-1"
+
+
+def test_a_save_under_the_checkpoint_root_gives_a_new_file_the_mode_of_a_save_without_capture(tmp_path):
+    import os
+    import stat
+
+    from chakra.src.capture.storage.enable import disable_storage_capture, enable_storage_capture
+
+    kept = tmp_path / "kept.pt"
+    kept.write_bytes(b"")
+    kept.chmod(0o640)
+    old_umask = os.umask(0o022)
+    try:
+        torch.save(1, tmp_path / "plain.pt")
+        enable_storage_capture(checkpoint_root=str(tmp_path))
+        try:
+            torch.save(1, tmp_path / "captured.pt")
+            torch.save(1, kept)
+        finally:
+            disable_storage_capture()
+    finally:
+        os.umask(old_umask)
+    modes = {p.name: stat.S_IMODE(p.stat().st_mode) for p in tmp_path.iterdir()}
+    assert modes == {"plain.pt": 0o644, "captured.pt": 0o644, "kept.pt": 0o640}

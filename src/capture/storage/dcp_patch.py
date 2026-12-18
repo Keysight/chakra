@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import itertools
 import os
+import threading
 from typing import Any
 
 import torch.distributed as dist
@@ -61,9 +62,13 @@ from torch.distributed.checkpoint import state_dict_saver
 from . import _hooks
 from ._emit import checkpoint_region, emit_checkpoint
 from ._patterns import file_uri
-from ._state import capture_suppressed
+from ._state import capture_suppressed, in_checkpoint
 
 _ORIG_DCP_SAVE: Any = None
+_ORIG_PACKAGE_SAVE: Any = None
+_BASE_DCP_SAVE: Any = None
+_BASE_PACKAGE_SAVE: Any = None
+_dcp_depth = threading.local()
 _INSTALLED = False
 # Module-level counter; ids are "dcp_save:<pid>:N". The pid keeps the ids of forked processes apart.
 _CHECKPOINT_COUNTER = itertools.count()
@@ -140,8 +145,33 @@ def _bytes_written(directory: str | None, rank: int, before: dict[str, tuple[int
 
 
 def _patched_dcp_save(*args, **kwargs):
-    if not _INSTALLED or capture_suppressed():
-        return _ORIG_DCP_SAVE(*args, **kwargs)
+    return _traced_save(_ORIG_DCP_SAVE, _BASE_DCP_SAVE, args, kwargs)
+
+
+def _patched_package_save(*args, **kwargs):
+    return _traced_save(_ORIG_PACKAGE_SAVE, _BASE_PACKAGE_SAVE, args, kwargs)
+
+
+def _traced_save(original, base, args, kwargs):
+    # A wrapper that another tool put on dcp.save can call state_dict_saver.save: that save is in the region.
+    depth = getattr(_dcp_depth, "n", 0)
+    if not _INSTALLED or depth:
+        return (base or original)(*args, **kwargs)
+    if capture_suppressed() or in_checkpoint():
+        # Nested/suppressed: still call original (may be a user wrapper) under the depth guard.
+        _dcp_depth.n = depth + 1
+        try:
+            return original(*args, **kwargs)
+        finally:
+            _dcp_depth.n = getattr(_dcp_depth, "n", 1) - 1
+    _dcp_depth.n = depth + 1
+    try:
+        return _traced_save_body(original, args, kwargs)
+    finally:
+        _dcp_depth.n = getattr(_dcp_depth, "n", 1) - 1
+
+
+def _traced_save_body(original, args, kwargs):
     directory = _target_dir(args, kwargs)
     uri = file_uri(directory) if directory is not None else "file:///<unknown>"
     cid = f"dcp_save:{os.getpid()}:{next(_CHECKPOINT_COUNTER)}"
@@ -154,7 +184,7 @@ def _patched_dcp_save(*args, **kwargs):
     total = -1
     try:
         with checkpoint_region(uri=uri, func="dcp.save", checkpoint_id=cid):
-            result = _ORIG_DCP_SAVE(*args, **kwargs)
+            result = original(*args, **kwargs)
         total = _bytes_written(directory, rank, before)
         return result
     finally:
@@ -172,20 +202,26 @@ def install_dcp_patch() -> bool:
 
     Return True when this call installed the patch, False when it was installed before.
     """
-    global _ORIG_DCP_SAVE, _INSTALLED
+    global _ORIG_DCP_SAVE, _ORIG_PACKAGE_SAVE, _BASE_DCP_SAVE, _BASE_PACKAGE_SAVE, _INSTALLED
     if _INSTALLED:
         return False
-    # Both names hold the same save: the hook calls the original of the module that defines it.
-    _ORIG_DCP_SAVE = _hooks.patch(state_dict_saver, "save", _patched_dcp_save, _ORIG_DCP_SAVE)
-    _hooks.patch(dcp, "save", _patched_dcp_save, _ORIG_DCP_SAVE)
+    # Each name keeps its own original: another tool can have wrapped the package attribute only.
+    _ORIG_DCP_SAVE, dcp_fresh = _hooks.patch(state_dict_saver, "save", _patched_dcp_save, _ORIG_DCP_SAVE)
+    if dcp_fresh or _BASE_DCP_SAVE is None:
+        _BASE_DCP_SAVE = _ORIG_DCP_SAVE
+    _ORIG_PACKAGE_SAVE, pkg_fresh = _hooks.patch(dcp, "save", _patched_package_save, _ORIG_PACKAGE_SAVE)
+    if pkg_fresh or _BASE_PACKAGE_SAVE is None:
+        _BASE_PACKAGE_SAVE = _ORIG_PACKAGE_SAVE
     _INSTALLED = True
     return True
 
 
 def uninstall_dcp_patch() -> None:
-    global _INSTALLED
+    global _INSTALLED, _BASE_DCP_SAVE, _BASE_PACKAGE_SAVE
     if not _INSTALLED:
         return
-    _hooks.restore(dcp, "save", _patched_dcp_save, _ORIG_DCP_SAVE)
-    _hooks.restore(state_dict_saver, "save", _patched_dcp_save, _ORIG_DCP_SAVE)
+    if _hooks.restore(dcp, "save", _patched_package_save, _ORIG_PACKAGE_SAVE) != "left":
+        _BASE_PACKAGE_SAVE = None
+    if _hooks.restore(state_dict_saver, "save", _patched_dcp_save, _ORIG_DCP_SAVE) != "left":
+        _BASE_DCP_SAVE = None
     _INSTALLED = False

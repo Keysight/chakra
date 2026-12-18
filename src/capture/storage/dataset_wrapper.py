@@ -19,7 +19,7 @@ from __future__ import annotations
 import contextlib
 import operator
 
-from torch.utils.data import Dataset, IterableDataset, StackDataset, Subset
+from torch.utils.data import Dataset, IterableDataset, StackDataset, Subset, get_worker_info
 
 from . import marks
 from ._emit import batch_region
@@ -61,9 +61,12 @@ class _WrappedDataset(Dataset):
                 idx = operator.index(idx)
         set_dataset_idx(idx)
         func = f"{type(self._inner).__name__}.{method}"
+        # A worker that the capture worker_init_fn did not start has only the worker info of torch.
         # -1 is the main process (a loader without workers).
-        wid = get_worker_id()
-        worker_id = -1 if wid is None else wid
+        worker_id = get_worker_id()
+        if worker_id is None:
+            info = get_worker_info()
+            worker_id = -1 if info is None else info.id
         marks.enter("getitem", idx, worker_id=worker_id)
         try:
             with batch_region(dl_kind="getitem", idx=idx, **fields, worker_id=worker_id, func=func):

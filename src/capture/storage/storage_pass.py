@@ -376,11 +376,19 @@ def _fold_unmerged_marks(node_map: Dict[int, Node], parents: Dict[int, int]) -> 
     """
     Fold the markers of a host trace that no merge folded, in place, as ``trace_merge`` folds them.
 
-    ``parents`` gives the ctrl parent of each node by id. A trace without such a marker is not changed.
+    ``parents`` gives the ctrl parent of each node by id (from ``node_attrs``). When a caller
+    runs ``apply`` without ``node_attrs``, fall back to each protobuf node's ``ctrl_deps``.
+    A trace without such a marker is not changed.
     """
     if not any(_is_unfolded_mark(n.name) for n in node_map.values()):
         return
-    nodes = [{"id": nid, "name": n.name, "ctrl_deps": parents.get(nid)} for nid, n in node_map.items()]
+
+    def _parent(nid: int, n: Node) -> int | None:
+        if nid in parents:
+            return parents[nid]
+        return n.ctrl_deps[0] if n.ctrl_deps else None
+
+    nodes = [{"id": nid, "name": n.name, "ctrl_deps": _parent(nid, n)} for nid, n in node_map.items()]
     fold_checkpoint_totals(nodes)
     fold_fs_op_results(nodes)
     names = {node["id"]: node["name"] for node in nodes}
@@ -464,5 +472,9 @@ class StoragePass:
         return contract_attr_protos(json_node)
 
     def apply(self, node_map: Dict[int, Node]) -> dict[str, str]:
-        _fold_unmerged_marks(node_map, self._parents)
-        return apply_storage_pass(node_map)
+        try:
+            _fold_unmerged_marks(node_map, self._parents)
+            return apply_storage_pass(node_map)
+        finally:
+            # A later direct apply() (or another convert) must not reuse parents from this pass.
+            self._parents.clear()

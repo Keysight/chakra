@@ -65,6 +65,7 @@ from __future__ import annotations
 import base64
 import json
 import multiprocessing
+import os
 import re
 import warnings
 from dataclasses import dataclass
@@ -869,13 +870,28 @@ def _pair_batch_sync_edges(
     return added
 
 
-def merge_all(output_dir: str) -> list[str]:
+def _process_rank() -> int | None:
+    """Return the rank of this process: of its default process group, else of ``RANK``. None for neither."""
+    from ._state import process_rank
+
+    return process_rank()
+
+
+def merge_all(output_dir: str, rank: int | None = None) -> list[str]:
     """
-    Run ``merge_per_rank`` for every rank that has a main host JSON in ``output_dir``.
+    Run ``merge_per_rank`` for the rank of this process, or for every rank in a process that has none.
+
+    The rank is `rank`, else the rank of the default process group, else ``RANK``. A rank that ends first
+    must not read the main host JSON of a rank that still writes it. A process with no rank (a merge after
+    the run) merges every rank that has a main host JSON in ``output_dir``.
 
     Returns the list of merged file paths. Raises ``FileNotFoundError`` when ``output_dir`` has no
     main host JSON ``host_rank<R>.json``: there is nothing to merge, and an empty list would hide it.
     """
+    if rank is None:
+        rank = _process_rank()
+    if rank is not None:
+        return [merge_per_rank(output_dir, rank)]
     d = Path(output_dir)
     ranks = sorted(
         {int(m.group(1)) for f in d.glob("host_rank*.json") for m in [_MAIN_RE.match(f.name)] if m is not None}

@@ -1330,7 +1330,6 @@ def test_an_fd_and_a_dir_fd_under_the_dataset_root_are_captured(monkeypatch, tmp
     fields = [(f["fs_op"], f["func"], f["pathname"], f.get("size_bytes")) for f in _storage_fields(captured)]
     assert fields == [
         ("open", "os.open", p.as_uri(), None),
-        ("open", "builtins.open", p.as_uri(), None),
         ("read", "read", p.as_uri(), "8"),
         ("close", "close", p.as_uri(), None),
         ("open", "os.open", p.as_uri(), None),
@@ -1556,6 +1555,7 @@ def test_reenable_keeps_a_later_open_hook_without_recursion(tmp_path):
         uninstall_posix_fallback()
         assert builtins.open is other
         install_posix_fallback(unconditional=True)
+        # Leave-in-place: the same wrapper stays on top; the hook under it must not recurse.
         assert builtins.open is other
         p = tmp_path / "x.bin"
         with open(p, "wb") as fh:
@@ -1577,3 +1577,175 @@ def test_a_close_of_a_closed_file_sends_nothing(monkeypatch, tmp_path, capture_r
     fh.close()
     assert fh.closed
     assert len(_op_fields(captured, "close")) == 1
+
+
+def test_os_read_and_close_of_an_fd_opened_in_a_region_are_captured_in_the_region(
+    monkeypatch, tmp_path, capture_record_function
+):
+    p = tmp_path / "a.bin"
+    p.write_bytes(b"01234567")
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback()
+    try:
+        set_dataset_idx(3)
+        try:
+            fd = _os.open(str(p), _os.O_RDONLY)
+            assert _os.read(fd, 4) == b"0123"
+        finally:
+            set_dataset_idx(None)
+        # Like a file that open() returned outside the roots: out of the region, the fd sends nothing.
+        assert _os.read(fd, 4) == b"4567"
+        set_dataset_idx(4)
+        try:
+            _os.close(fd)
+        finally:
+            set_dataset_idx(None)
+    finally:
+        uninstall_posix_fallback()
+    fields = [(f["fs_op"], f["func"], f.get("idx"), f.get("size_bytes")) for f in _storage_fields(captured)]
+    assert fields == [
+        ("open", "os.open", "3", None),
+        ("read", "os.read", "3", "4"),
+        ("close", "os.close", "4", None),
+    ]
+
+
+def test_os_read_write_and_close_are_captured_in_unconditional_mode(monkeypatch, tmp_path, capture_record_function):
+    p = tmp_path / "a.bin"
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(unconditional=True)
+    try:
+        fd = _os.open(str(p), _os.O_RDWR | _os.O_CREAT)
+        assert _os.write(fd, b"abc") == 3
+        _os.lseek(fd, 0, _os.SEEK_SET)
+        assert _os.read(fd, 3) == b"abc"
+        _os.close(fd)
+    finally:
+        uninstall_posix_fallback()
+    fields = [(f["fs_op"], f["func"], f.get("size_bytes")) for f in _storage_fields(captured)]
+    assert fields == [
+        ("open", "os.open", None),
+        ("write", "os.write", "3"),
+        ("read", "os.read", "3"),
+        ("close", "os.close", None),
+    ]
+
+
+def test_a_named_temporary_file_under_the_checkpoint_root_names_the_temporary_file(
+    monkeypatch, tmp_path, capture_record_function
+):
+    import tempfile
+
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(checkpoint_root=str(tmp_path))
+    try:
+        with tempfile.NamedTemporaryFile(dir=tmp_path, suffix=".tmp", delete=False) as fh:
+            fh.write(b"x" * 1000)
+            fh.flush()
+            _os.fsync(fh.fileno())
+    finally:
+        uninstall_posix_fallback()
+    uri = _os.path.realpath(fh.name)
+    fields = [(f["fs_op"], f["pathname"]) for f in _storage_fields(captured)]
+    assert fields == [(op, f"file://{uri}") for op in ("open", "write", "fsync", "close")]
+
+
+def test_an_fdopen_of_an_fd_that_os_open_opened_sends_one_open(monkeypatch, tmp_path, capture_record_function):
+    p = tmp_path / "s0.bin"
+    p.write_bytes(b"x" * 100)
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(dataset_root=str(tmp_path))
+    try:
+        with _os.fdopen(_os.open(p, _os.O_RDONLY), "rb") as fh:
+            assert fh.read() == b"x" * 100
+    finally:
+        uninstall_posix_fallback()
+    fields = [(f["fs_op"], f["func"], f["pathname"]) for f in _storage_fields(captured)]
+    assert fields == [
+        ("open", "os.open", p.as_uri()),
+        ("read", "read", p.as_uri()),
+        ("close", "close", p.as_uri()),
+    ]
+
+
+
+def test_os_read_on_fileno_of_open_under_root_is_captured(monkeypatch, tmp_path, capture_record_function):
+    p = tmp_path / "a.bin"
+    p.write_bytes(b"01234567")
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(dataset_root=str(tmp_path))
+    try:
+        with open(p, "rb") as fh:
+            assert _os.read(fh.fileno(), 4) == b"0123"
+            assert _os.pread(fh.fileno(), 4, 0) == b"0123"
+    finally:
+        uninstall_posix_fallback()
+    ops = [f["fs_op"] for f in _storage_fields(captured)]
+    assert "read" in ops
+    assert "pread" in ops
+    assert ops.count("read") >= 1
+
+
+def test_os_dup_of_a_traced_fd_keeps_read_write_close(monkeypatch, tmp_path, capture_record_function):
+    p = tmp_path / "a.bin"
+    p.write_bytes(b"01234567")
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(dataset_root=str(tmp_path))
+    try:
+        fd = _os.open(p, _os.O_RDWR)
+        dup = _os.dup(fd)
+        _os.close(fd)
+        assert _os.read(dup, 4) == b"0123"
+        assert _os.write(dup, b"zz") == 2
+        _os.close(dup)
+    finally:
+        uninstall_posix_fallback()
+    fields = [(f["fs_op"], f["func"], f.get("size_bytes")) for f in _storage_fields(captured)]
+    assert ("open", "os.open", None) in fields
+    assert ("read", "os.read", "4") in fields
+    assert ("write", "os.write", "2") in fields
+    assert fields.count(("close", "os.close", None)) == 2
+
+
+def test_io_open_user_wrapper_runs_while_capture_is_on(monkeypatch, tmp_path):
+    calls = []
+    real_io_open = io.open
+
+    def user_io_open(*args, **kwargs):
+        calls.append(str(args[0]))
+        return real_io_open(*args, **kwargs)
+
+    p = tmp_path / "t.txt"
+    p.write_text("hello")
+    io.open = user_io_open
+    try:
+        enable_storage_capture(dataset_root=str(tmp_path))
+        try:
+            with io.open(p, "r") as f:
+                assert f.read() == "hello"
+            from pathlib import Path
+
+            with Path(p).open("r") as f:
+                assert f.read() == "hello"
+        finally:
+            disable_storage_capture()
+    finally:
+        io.open = real_io_open
+    # Before enable Path.write_text may not go through io.open the same way; during enable both must hit user_io_open.
+    assert str(p) in calls or str(p.resolve()) in calls
+    assert sum(1 for c in calls if c.endswith("t.txt") or c.endswith(str(p))) >= 2
+
+
+def test_failed_install_does_not_leak_posix_config(monkeypatch, tmp_path):
+    real_pread = _os.pread
+    try:
+        delattr(_os, "pread")
+        with pytest.raises(AttributeError):
+            enable_storage_capture(unconditional=True, dataset_root=str(tmp_path))
+        assert posix_fallback._INSTALLED is False
+        assert posix_fallback._UNCONDITIONAL is False
+        assert posix_fallback._DATASET_ROOT is None
+    finally:
+        _os.pread = real_pread
+        posix_fallback._UNCONDITIONAL = False
+        posix_fallback._DATASET_ROOT = None

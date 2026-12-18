@@ -430,3 +430,38 @@ def test_a_helper_thread_in_a_worker_names_the_worker(monkeypatch):
     thread.join()
     (getitem,) = [n for n in captured if n.startswith("batch|dl_kind=getitem")]
     assert "|worker_id=0|" in getitem
+
+
+class _WorkerIds(Dataset):
+    def __len__(self):
+        return 4
+
+    def __getitem__(self, idx):
+        return _getitem_worker_ids[-1], torch.utils.data.get_worker_info().id
+
+
+_getitem_worker_ids: list[int] = []
+
+
+def test_a_getitem_in_a_worker_without_the_capture_worker_init_fn_has_the_id_of_its_worker(monkeypatch):
+    from chakra.src.capture.storage import marks
+
+    class _Listener(marks.Listener):
+        def on_enter(self, kind, ident, fields):
+            if kind == "getitem":
+                _getitem_worker_ids.append(fields["worker_id"])
+
+    listener = _Listener()
+    marks.subscribe(listener)
+    try:
+        loader = DataLoader(
+            wrap_dataset(_WorkerIds()),
+            batch_size=1,
+            num_workers=2,
+            multiprocessing_context="fork",
+            collate_fn=lambda b: b[0],
+        )
+        pairs = list(loader)
+    finally:
+        marks.unsubscribe(listener)
+    assert pairs == [(0, 0), (1, 1), (0, 0), (1, 1)]

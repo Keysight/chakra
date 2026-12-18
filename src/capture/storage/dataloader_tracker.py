@@ -78,7 +78,7 @@ from . import _emit, _hooks, marks
 from ._emit import emit_batch
 from ._state import (
     batch_position,
-    get_rank,
+    process_rank,
     set_batch_id,
     set_worker_capture_on,
     set_worker_id,
@@ -433,8 +433,8 @@ def install_dataloader_tracker() -> bool:
     global _ORIG_ITER, _ORIG_WORKER_LOOP, _INSTALLED
     if _INSTALLED:
         return False
-    _ORIG_ITER = _hooks.patch(DataLoader, "__iter__", _wrapped_iter, _ORIG_ITER)
-    _ORIG_WORKER_LOOP = _hooks.patch(_torch_worker_mod, "_worker_loop", _patched_worker_loop, _ORIG_WORKER_LOOP)
+    _ORIG_ITER, _ = _hooks.patch(DataLoader, "__iter__", _wrapped_iter, _ORIG_ITER)
+    _ORIG_WORKER_LOOP, _ = _hooks.patch(_torch_worker_mod, "_worker_loop", _patched_worker_loop, _ORIG_WORKER_LOOP)
     _INSTALLED = True
     return True
 
@@ -479,7 +479,8 @@ class _WorkerInitFn:
 
     def __init__(self, output_dir: str, rank: int = 0) -> None:
         self._output_dir = output_dir
-        self._rank = rank  # captured in main; see make_worker_init_fn
+        # Fallback when the worker cannot resolve a live process_rank (no group, no RANK).
+        self._rank = rank
 
     def __call__(self, worker_id: int) -> None:
         global _WORKER_PROFILE, _WORKER_DEVICE_PATH
@@ -487,7 +488,11 @@ class _WorkerInitFn:
             return
         out = Path(self._output_dir)
         out.mkdir(parents=True, exist_ok=True)
-        rank = self._rank
+        # Prefer a live process_rank so a DataLoader built before init_process_group
+        # still names host_rank<R>_… after the group is up (fork inherits the group).
+        rank = process_rank()
+        if rank is None:
+            rank = self._rank
         # Loader/iterator numbers come from the iter() that forked this worker.
         name = f"rank{rank}_l{batch_position.loader}_i{batch_position.iterator}_w{worker_id}.json"
         host_path = out / f"host_{name}"
@@ -535,12 +540,11 @@ def make_worker_init_fn(output_dir: str | None):
     """
     if output_dir is None:
         return None
-    # Capture the rank NOW, in the main process, where the rank_tracker
-    # set it. Fall back to torchrun's RANK env (inherited
-    # across fork) and finally 0 for single-rank runs.
-    rank = get_rank()
+    # Fallback rank for workers that cannot resolve process_rank at start
+    # (no process group yet, no RANK). Prefer live process_rank() in __call__.
+    rank = process_rank()
     if rank is None:
-        rank = int(os.environ.get("RANK", "").strip() or 0)
+        rank = 0
     return _WorkerInitFn(output_dir, rank)
 
 

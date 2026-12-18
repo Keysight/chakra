@@ -239,7 +239,7 @@ def test_install_twice_returns_false_and_uninstall_twice_restores_once():
     assert dcp_patch.install_dcp_patch() is True
     try:
         assert dcp_patch.install_dcp_patch() is False
-        assert dcp.save is dcp_patch._patched_dcp_save
+        assert dcp.save is dcp_patch._patched_package_save
     finally:
         dcp_patch.uninstall_dcp_patch()
     dcp_patch.uninstall_dcp_patch()
@@ -289,3 +289,25 @@ def test_the_region_and_marker_of_a_failed_dcp_save_fold_in_the_merge(captured, 
         dcp_patch._patched_dcp_save({"w": torch.ones(2)}, checkpoint_id=(tmp_path / "checkpoint").as_posix())
     nodes = [dict(node) for node in captured._nodes]
     assert fold_checkpoint_totals(nodes) == 1
+
+
+def test_a_wrapper_on_dcp_save_from_before_the_enable_runs_while_enabled_and_comes_back_after(captured, tmp_path):
+    original = dcp.save
+    calls = []
+
+    def third_party_wrapper(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    dcp.save = third_party_wrapper
+    try:
+        enable_storage_capture()
+        try:
+            dcp.save({"x": torch.ones(2)}, checkpoint_id=(tmp_path / "c").as_posix(), **_SINGLE_PROCESS)
+        finally:
+            disable_storage_capture()
+        assert calls == [True]
+        assert dcp.save is third_party_wrapper
+        assert len([f for f in _of_kind(captured.names(), "checkpoint", func="dcp.save") if "op_id" in f]) == 1
+    finally:
+        dcp.save = original

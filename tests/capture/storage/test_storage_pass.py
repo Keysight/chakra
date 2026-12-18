@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 
 import pytest
@@ -655,6 +656,48 @@ def test_storage_pass_methods_call_the_functions(make_node):
     m = _map(_node(1, "storage_op|storage_level=fs|fs_op=read|pathname=file:///x"))
     assert StoragePass().apply(m) == {"storage_schema": STORAGE_SCHEMA_VERSION}
     assert m[1].type == STORAGE_NODE
+
+
+def test_apply_without_node_attrs_folds_fs_result_via_protobuf_ctrl_deps():
+    """Direct apply() must use Node.ctrl_deps when node_attrs() was never called."""
+    span = Node(id=3, name="storage_op|storage_level=fs|fs_op=read|pathname=file:///d/x|offset=0")
+    span.ctrl_deps.append(2)
+    result = Node(id=4, name="storage_op|storage_level=fs|fs_op=result|size_bytes=128")
+    result.ctrl_deps.append(3)
+    node_map = {3: span, 4: result}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        StoragePass().apply(node_map)
+    assert [str(w.message) for w in caught] == []
+    assert sorted(node_map) == [3]
+    assert "size_bytes=128" in node_map[3].name
+    assert node_map[3].storage.fs.size_bytes == 128
+
+
+def test_apply_clears_parents_so_a_later_direct_apply_uses_ctrl_deps():
+    """Reusing StoragePass after node_attrs must not keep stale parents across apply()."""
+
+    class FakeJsonNode:
+        def __init__(self, nid: int, parent: int) -> None:
+            self.id = nid
+            self.parent = parent
+            self.attrs: dict = {}
+
+    storage_pass = StoragePass()
+    storage_pass.node_attrs(FakeJsonNode(2, parent=1))
+    storage_pass.apply({1: Node(id=1, name="root"), 2: Node(id=2, name="aten::add")})
+    assert storage_pass._parents == {}
+
+    n10 = Node(id=10, name="storage_op|storage_level=fs|fs_op=read|func=read|pathname=file:///a")
+    n2 = Node(id=2, name="storage_op|storage_level=fs|fs_op=result|size_bytes=4096")
+    n2.ctrl_deps.append(10)
+    node_map = {1: Node(id=1, name="root"), 10: n10, 2: n2}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        storage_pass.apply(node_map)
+    assert [str(w.message) for w in caught] == []
+    assert "size_bytes=4096" in node_map[10].name
+    assert node_map[10].storage.fs.size_bytes == 4096
 
 
 def _convert(data: dict, tmp_path: Path, name: str, **kwargs) -> tuple[dict, dict[int, Node]]:

@@ -40,11 +40,11 @@ from ._state import (
     capture_suppressed,
     checkpoint_scope,
     get_backend_hint,
-    get_rank,
     get_target,
     get_worker_id,
-    get_world_size,
     next_op_id,
+    process_rank,
+    process_world_size,
 )
 from .fs_op_result import RESULT_FS_OP
 
@@ -94,7 +94,7 @@ def install_window_hook() -> bool:
     global _ORIG_RUN_ON_PROFILER_START, _WINDOW_HOOK_INSTALLED
     if _WINDOW_HOOK_INSTALLED or not hasattr(torch.autograd.profiler, "_run_on_profiler_start"):
         return False
-    _ORIG_RUN_ON_PROFILER_START = _hooks.patch(
+    _ORIG_RUN_ON_PROFILER_START, _ = _hooks.patch(
         torch.autograd.profiler, "_run_on_profiler_start", _run_on_profiler_start, _ORIG_RUN_ON_PROFILER_START
     )
     _WINDOW_HOOK_INSTALLED = True
@@ -133,8 +133,8 @@ def _ensure_global_metadata_emitted() -> None:
         return
     bh = get_backend_hint()
     tg = get_target()
-    rank = get_rank()
-    ws = get_world_size()
+    rank = process_rank()
+    ws = process_world_size()
     wid = get_worker_id()
     fields: dict[str, str | int | bool] = {}
     if bh is not None:
