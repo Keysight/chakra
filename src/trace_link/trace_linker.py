@@ -910,7 +910,7 @@ class TraceLinker:
         for gpu_op in kineto_gpu_ops:
             gpu_op.parent_host_op_id = host_op.id
 
-    def construct_et_plus_data(
+    def construct_et_plus_data(  # noqa: C901 (one pass that maps each dependency field to the new IDs)
         self,
         chakra_host_trace_data: Dict,
         host_op_id_to_kineto_ops_map: Dict[int, List[KinetoOperator]],
@@ -974,6 +974,8 @@ class TraceLinker:
                     op["sync_dep"] = sync_dep_mapping[key]
             if "ctrl_deps" in op:
                 op["ctrl_deps"] = self.id_assigner.assign_or_retrieve_id(op["ctrl_deps"])
+            if op.get("inter_thread_dep") is not None:
+                op["inter_thread_dep"] = self.id_assigner.lookup_new_id(op["inter_thread_dep"])
         self.add_stream_wait_dep(gpu_ops)
 
         return pytorch_et_data
@@ -1004,6 +1006,11 @@ class TraceLinker:
         """
         Process a single operator in the Chakra host trace, assign a unique ID, and process any dependent operators.
 
+        An ``inter_thread_dep`` that the input operator has (the storage capture merge sets one on each
+        DataLoader batch) wins over the one of ``host_op_id_to_inter_thread_dep_map``: chakra_converter reads
+        one for each node. It stays an original ID here, as ``ctrl_deps`` does: ``construct_et_plus_data``
+        maps both when every operator has its new ID, also an operator later in the trace.
+
         Args:
             op (Dict): The operator to be processed.
             host_op_id_to_kineto_ops_map (Dict[int, List[KinetoOperator]]): Map from Chakra host op IDs to Kineto GPU
@@ -1026,10 +1033,8 @@ class TraceLinker:
             op["inclusive_dur"] = host_op_id_to_inclusive_dur_map[orig_op_id]
             op["exclusive_dur"] = host_op_id_to_exclusive_dur_map[orig_op_id]
             op["ts"] = host_op_id_to_timestamp_map[orig_op_id]
-            if orig_op_id in host_op_id_to_inter_thread_dep_map:
-                op["inter_thread_dep"] = self.id_assigner.lookup_new_id(host_op_id_to_inter_thread_dep_map[orig_op_id])
-            else:
-                op["inter_thread_dep"] = None
+            if op.get("inter_thread_dep") is None:
+                op["inter_thread_dep"] = host_op_id_to_inter_thread_dep_map.get(orig_op_id)
 
         # Process and append dependent GPU operators
         if orig_op_id in host_op_id_to_kineto_ops_map:
