@@ -11,6 +11,7 @@ from typing import Any
 
 import torch
 
+from . import _hooks, posix_fallback
 from ._emit import (
     checkpoint_region,
     emit_checkpoint,
@@ -100,8 +101,28 @@ def _load_size(f) -> int:
     return end - start
 
 
+def _seed_inode(path) -> bool:
+    """
+    Create the file of a save to a path under a scoped root, and send its inode before the save writes.
+
+    The page events of the first writes are gated on the inode scope. No O_TRUNC: torch truncates the
+    file itself. Return True when the mark was sent.
+    """
+    if not posix_fallback._in_scoped_root(path):
+        return False
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+    except OSError:
+        return False
+    try:
+        posix_fallback._maybe_scope_inode(path, fd)
+    finally:
+        os.close(fd)
+    return True
+
+
 def _patched_save(obj, f, *args, **kwargs):
-    if capture_suppressed():
+    if not _INSTALLED or capture_suppressed():
         return _ORIG_SAVE(obj, f, *args, **kwargs)
     if in_checkpoint():
         # torch.distributed.checkpoint calls torch.save once per write item into a
@@ -125,7 +146,11 @@ def _patched_save(obj, f, *args, **kwargs):
             ),
         ):
             with suppress_capture():
+                # torch opens a path in C: the open hooks do not see it.
+                seeded = _is_path(f) and _seed_inode(f)
                 result = _ORIG_SAVE(obj, f, *args, **kwargs)
+            if _is_path(f) and not seeded:
+                posix_fallback.scope_inode(f)
             size = _saved_size(f, start)
             emit_fs_op_result(size)
             return result
@@ -136,8 +161,11 @@ def _patched_save(obj, f, *args, **kwargs):
 
 
 def _patched_load(f, *args, **kwargs):
-    if capture_suppressed():
+    if not _INSTALLED or capture_suppressed():
         return _ORIG_LOAD(f, *args, **kwargs)
+    if _is_path(f):
+        # The load opens the file with capture suppressed: the open hooks send no inode mark.
+        posix_fallback.scope_inode(f)
     fields: dict[str, object] = {
         "storage_level": "fs",
         "fs_op": "read",
@@ -163,10 +191,8 @@ def install_torch_save_patch() -> bool:
     global _ORIG_SAVE, _ORIG_LOAD, _INSTALLED
     if _INSTALLED:
         return False
-    _ORIG_SAVE = torch.save
-    _ORIG_LOAD = torch.load
-    torch.save = _patched_save  # type: ignore[assignment]
-    torch.load = _patched_load  # type: ignore[assignment]
+    _ORIG_SAVE = _hooks.patch(torch, "save", _patched_save, _ORIG_SAVE)
+    _ORIG_LOAD = _hooks.patch(torch, "load", _patched_load, _ORIG_LOAD)
     _INSTALLED = True
     return True
 
@@ -175,6 +201,6 @@ def uninstall_torch_save_patch() -> None:
     global _INSTALLED
     if not _INSTALLED:
         return
-    torch.save = _ORIG_SAVE  # type: ignore[assignment]
-    torch.load = _ORIG_LOAD  # type: ignore[assignment]
+    _hooks.restore(torch, "save", _patched_save, _ORIG_SAVE)
+    _hooks.restore(torch, "load", _patched_load, _ORIG_LOAD)
     _INSTALLED = False

@@ -32,15 +32,25 @@ def _wrapped_init(*args, **kwargs):
 
 
 def _wrapped_destroy(*args, **kwargs):
+    """
+    Run the original destroy, then read the rank of the default group again.
+
+    A destroy of a subgroup leaves the default group, and its rank, in place.
+    """
     try:
-        set_rank(None)
-        set_world_size(None)
-    except BaseException:
-        # The original destroy still runs, and its result replaces the error.
-        if not _ORIG_DESTROY:
-            raise
-    if _ORIG_DESTROY:
-        return _ORIG_DESTROY(*args, **kwargs)
+        return _ORIG_DESTROY(*args, **kwargs) if _ORIG_DESTROY else None
+    finally:
+        try:
+            if dist.is_initialized():
+                set_rank(dist.get_rank())
+                set_world_size(dist.get_world_size())
+            else:
+                set_rank(None)
+                set_world_size(None)
+        except BaseException:
+            # The result of the original destroy replaces the error.
+            if not _ORIG_DESTROY:
+                raise
 
 
 def install_rank_tracker() -> None:

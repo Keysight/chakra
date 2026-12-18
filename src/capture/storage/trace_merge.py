@@ -44,8 +44,8 @@ The worker files and records that the merge keeps:
     - A worker file whose trace does not overlap the trace of main in time is from
       another run (an earlier run in the same folder). It is skipped with a warning.
     - A worker file that is not valid JSON is not finished, and the merge raises
-      ``RuntimeError``. When its worker still runs (a persistent worker before
-      ``finalize_worker_traces``), call that function first. Else the worker died and
+      ``RuntimeError``. When its worker still runs (before ``finalize_worker_traces``),
+      call that function first. Else the worker died and
       its records are lost: delete the file to merge without it.
     - A top-level worker op that ran outside the profiled window of main goes with
       its subtree, unless it holds a batch that main consumed in the window.
@@ -227,7 +227,7 @@ def merge_per_rank(output_dir: str, rank: int) -> str:  # noqa: C901 (one pass o
         raise FileNotFoundError(f"main trace missing: {main_path}")
 
     try:
-        main = json.loads(main_path.read_text(errors="replace"))
+        main = json.loads(main_path.read_text(encoding="utf-8", errors="replace"))
     except json.JSONDecodeError as exc:
         raise ValueError(f"main trace {main_path} is not valid JSON: {exc}") from exc
     main_nodes: list[dict] = main["nodes"]
@@ -331,7 +331,7 @@ def _load_workers(d: Path, rank: int, main: dict) -> list[_Worker]:
             continue
         loader, iterator, wid = (int(m.group(i)) for i in (2, 3, 4))
         # A file cut inside a UTF-8 character must fail as JSON, not as text, to count as unfinished.
-        text = path.read_text(errors="replace")
+        text = path.read_text(encoding="utf-8", errors="replace")
         try:
             worker = json.loads(text)
         except json.JSONDecodeError:
@@ -348,7 +348,7 @@ def _load_workers(d: Path, rank: int, main: dict) -> list[_Worker]:
     if running:
         raise RuntimeError(
             f"the worker files {', '.join(running)} in {d} are not finished, and their workers still run. "
-            "A persistent DataLoader worker writes the end of its files only when it stops. Call "
+            "A DataLoader worker writes the end of its files only when it stops, also after the epoch ends. Call "
             "finalize_worker_traces(loader) for each loader after the profiler stops and before the merge."
         )
     if dead:
@@ -550,7 +550,7 @@ def _kineto_base_time_ns(chrome: dict, chrome_path: Path) -> int:
 def _read_device_trace(chrome_path: Path) -> dict:
     """Read a kineto chrome trace. Raise ``ValueError`` with the file name when it is not valid JSON."""
     try:
-        return json.loads(chrome_path.read_text(errors="replace"))
+        return json.loads(chrome_path.read_text(encoding="utf-8", errors="replace"))
     except json.JSONDecodeError as exc:
         raise ValueError(f"device trace {chrome_path} is not valid JSON: {exc}") from exc
 

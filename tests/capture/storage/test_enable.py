@@ -602,6 +602,29 @@ def test_enable_with_a_dataset_root_that_does_not_exist_warns_and_does_not_creat
         disable_storage_capture()
 
 
+def test_enable_with_a_dataset_root_warns_that_a_file_opened_before_is_not_captured(tmp_path):
+    (tmp_path / "a.bin").write_bytes(b"x")
+    with open(tmp_path / "a.bin", "rb"):
+        try:
+            with pytest.warns(RuntimeWarning, match="opened before enable_storage_capture.* is not captured"):
+                enable_storage_capture(dataset_root=str(tmp_path))
+        finally:
+            disable_storage_capture()
+
+
+def test_enable_with_a_dataset_root_and_no_file_open_under_it_does_not_warn(tmp_path):
+    import warnings
+
+    (tmp_path / "a.bin").write_bytes(b"x")
+    open(tmp_path / "a.bin", "rb").close()
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="A file opened before", category=RuntimeWarning)
+            enable_storage_capture(dataset_root=str(tmp_path), checkpoint_root=str(tmp_path / "ckpt"))
+    finally:
+        disable_storage_capture()
+
+
 def test_enable_does_not_create_a_checkpoint_root_that_does_not_exist(tmp_path):
     import warnings
 

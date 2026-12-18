@@ -410,6 +410,19 @@ def test_finalize_waits_for_a_worker_that_writes_its_files_longer_than_the_datal
 
 
 @pytest.mark.integration
+def test_finalize_waits_for_a_non_persistent_worker_that_writes_its_files_after_the_epoch(tmp_path):
+    """The epoch end stops waiting for worker 0 after 5 s. Finalize must still wait: the loader keeps no iterator."""
+    seen = _run_scenario("slow_flush_non_persistent", tmp_path)
+
+    assert seen["error"] is None
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    _assert_worker_files_parse(tmp_path)
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    assert _process_ids(nodes) == {_MAIN_PROCESS, 0, 1}
+
+
+@pytest.mark.integration
 def test_getitem_error_in_a_worker_reaches_main(tmp_path):
     seen = _run_scenario("getitem_error", tmp_path)
 
@@ -667,6 +680,26 @@ def test_two_loaders_in_one_process_keep_their_own_edges(tmp_path):
     assert not set(edges.values()) & eval_ids
 
 
+@pytest.mark.integration
+def test_a_loader_that_the_dataset_iterates_in_a_worker_leaves_the_edges_of_the_outer_loader(tmp_path):
+    seen = _run_scenario("nested_loader", tmp_path)
+
+    assert seen["error"] is None
+    assert seen["not_restored"] == []
+    assert sorted(seen["items"]) == sorted(list(range(_NUM_ITEMS)) * 2)
+    assert seen["merge_error"] is None
+    # The loaders of the two workers do not share keys.
+    assert seen["merge_warnings"] == []
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    keys = [(iterator, seq) for iterator in range(2) for seq in range(_NUM_BATCHES)]
+    consumes = _by_key(nodes, "consume")
+    produces = _by_key(nodes, "produce")
+    assert sorted(consumes) == sorted(produces) == keys
+    for key, consume in consumes.items():
+        _assert_data_edge(nodes, consume, produces[key])
+        assert _worker_id(produces[key]) == key[1] % 2
+
+
 _PROFILER_WARNING = "forked while the profiler was active"
 
 
@@ -734,8 +767,10 @@ def test_workers_of_the_first_iter_in_the_profiler_record_nothing_and_warn(tmp_p
 
 
 @pytest.mark.integration
-def test_two_loaders_with_workers_keep_their_own_worker_files(tmp_path):
-    seen = _run_scenario("two_worker_loaders", tmp_path)
+# In the second scenario the workers of loader 0 iterate a loader of their own, which must not take the number 1.
+@pytest.mark.parametrize("scenario", ["two_worker_loaders", "nested_loader_two_worker_loaders"])
+def test_two_loaders_with_workers_keep_their_own_worker_files(scenario, tmp_path):
+    seen = _run_scenario(scenario, tmp_path)
 
     assert seen["error"] is None
     assert seen["not_restored"] == []
@@ -773,6 +808,57 @@ def test_spawn_workers_record_nothing_and_warn(tmp_path):
     assert seen["merge_warnings"] == []
     nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
     _assert_no_worker_data(nodes, 0)
+
+
+@pytest.mark.integration
+def test_spawn_workers_record_nothing_and_warn_also_when_the_main_module_enables_the_capture(tmp_path):
+    done = _run_child("spawn_workers_enable_at_import", tmp_path)
+    seen = _capture_child.last_json_line(done.stdout)
+
+    assert seen["error"] is None
+    assert sorted(seen["items"]) == list(range(_NUM_ITEMS))
+    assert done.stderr.count("supports only the fork start method") == _capture_child.NUM_WORKERS
+    assert [name for name in seen["files"] if "_w" in name] == []
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    _assert_no_worker_data(_load(tmp_path / "host_rank0_merged.json")["nodes"], 0)
+
+
+@pytest.mark.integration
+def test_a_loader_that_main_iterated_before_the_fork_gets_a_number_of_its_own_in_each_worker(tmp_path):
+    seen = _run_scenario("held_loader", tmp_path)
+
+    assert seen["error"] is None
+    assert seen["not_restored"] == []
+    assert sorted(seen["items"]) == sorted(list(range(_NUM_ITEMS)) * 2)
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    # Main gave the held loader the number 0 and the outer loader 1. Each worker numbers the held loader itself.
+    inner_loaders = {(_worker_id(node), int(m["loader"])) for node, m in _marks_with_nodes(nodes, "consume")}
+    assert {loader for wid, loader in inner_loaders if wid == _MAIN_PROCESS} == {1}
+    worker_loaders = {wid: {loader for w, loader in inner_loaders if w == wid} for wid in (0, 1)}
+    assert all(len(loaders) == 1 and loaders.isdisjoint({0, 1}) for loaders in worker_loaders.values())
+    assert worker_loaders[0] != worker_loaders[1]
+    produces = _by_key(nodes, "produce", 1)
+    for key, consume in _by_key(nodes, "consume", 1).items():
+        _assert_data_edge(nodes, consume, produces[key])
+
+
+@pytest.mark.integration
+def test_a_reenable_while_persistent_workers_live_gives_the_loader_no_wrong_edge(tmp_path):
+    """The workers read one epoch while the capture was disabled: their iterator numbers differ from those of main."""
+    seen = _run_scenario("reenable_with_live_workers", tmp_path)
+
+    assert seen["error"] is None
+    assert sorted(seen["items"]) == sorted(list(range(_NUM_ITEMS)) * 2)
+    assert seen["merge_error"] is None
+    assert seen["merge_warnings"] == []
+    nodes = _load(tmp_path / "host_rank0_merged.json")["nodes"]
+    consumes = _marks_with_nodes(nodes, "consume")
+    assert len(consumes) == 2 * _NUM_BATCHES
+    marks = [node for kind in ("iter", "consume", "produce") for node, _ in _marks_with_nodes(nodes, kind)]
+    assert [node["name"] for node in marks if "inter_thread_dep" in node] == []
 
 
 # The converter removes the process root and the worker_proc nodes (they have no data dependency). It keeps the

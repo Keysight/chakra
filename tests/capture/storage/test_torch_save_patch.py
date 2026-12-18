@@ -4,7 +4,7 @@ import io
 
 import pytest
 import torch
-from chakra.src.capture.storage import torch_save_patch
+from chakra.src.capture.storage import marks, torch_save_patch
 from chakra.src.capture.storage._patterns import parse
 from chakra.src.capture.storage._state import set_dataset_idx, suppress_capture
 from chakra.src.capture.storage.checkpoint_total import fold_checkpoint_totals
@@ -146,6 +146,29 @@ def test_the_writes_of_a_save_add_up_to_the_bytes_on_disk(monkeypatch, capture_r
     save({"x": torch.zeros(100)}, target)
     writes = [f for kind, f in _folded(captured) if kind == "storage_op" and f["fs_op"] == "write"]
     assert sum(int(f["size_bytes"]) for f in writes) == target.stat().st_size
+
+
+@pytest.mark.usefixtures("patched_with_posix_hook")
+def test_a_save_under_the_checkpoint_root_sends_the_inode_of_its_file_before_it_writes(monkeypatch, tmp_path):
+    events = []
+
+    class _Recorder(marks.Listener):
+        def on_scope(self, kind, fields):
+            if kind == "inode":
+                events.append(("inode", fields["dev"], fields["ino"]))
+
+    real_save = torch_save_patch._ORIG_SAVE
+
+    def _spy_save(*args, **kwargs):
+        events.append(("save",))
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(marks, "_listeners", (_Recorder(),))
+    monkeypatch.setattr(torch_save_patch, "_ORIG_SAVE", _spy_save)
+    target = tmp_path / "ckpt.pt"
+    torch.save({"x": torch.zeros(4)}, target.as_posix())
+    st = target.stat()
+    assert events == [("inode", st.st_dev, st.st_ino), ("save",)]
 
 
 def _save_to_open_file(obj, path):

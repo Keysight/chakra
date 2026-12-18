@@ -16,7 +16,10 @@ first index of the batch as ``idx`` and the batch size as ``count``.
 
 from __future__ import annotations
 
-from torch.utils.data import Dataset, IterableDataset
+import contextlib
+import operator
+
+from torch.utils.data import Dataset, IterableDataset, StackDataset, Subset
 
 from . import marks
 from ._emit import batch_region
@@ -52,6 +55,10 @@ class _WrappedDataset(Dataset):
         # A wrapped dataset can hold another one (Subset of a wrapped dataset): only the outer sample gets a region.
         if capture_suppressed() or not enable._ENABLED or get_dataset_idx() is not None:
             return call()
+        # A sampler can give an integer that is not an int (a 0-d tensor): the trace gets the int. A bool stays a key.
+        if not isinstance(idx, bool):
+            with contextlib.suppress(TypeError):
+                idx = operator.index(idx)
         set_dataset_idx(idx)
         func = f"{type(self._inner).__name__}.{method}"
         # -1 is the main process (a loader without workers).
@@ -73,15 +80,32 @@ class _WrappedBatchedDataset(_WrappedDataset):
         return self._fetch(indices[0], lambda: self._inner.__getitems__(indices), "__getitems__", count=len(indices))
 
 
+def _fetches_batches(ds: Dataset) -> bool:
+    """
+    Return True when `ds` has its own __getitems__. A Subset or a StackDataset has one when a dataset in it has.
+
+    A subclass of Subset or StackDataset can define its own __getitems__, so only the classes themselves look inside.
+    """
+    if type(ds) is Subset:
+        return _fetches_batches(ds.dataset)
+    if type(ds) is StackDataset:
+        datasets = ds.datasets.values() if isinstance(ds.datasets, dict) else ds.datasets
+        return any(_fetches_batches(d) for d in datasets)
+    return callable(getattr(ds, "__getitems__", None))
+
+
 def wrap_dataset(ds: Dataset) -> Dataset:
     """
     Return a wrapper around `ds` that announces each __getitem__ to the trace while the capture is enabled.
 
     The wrapper gives the other attributes of `ds`, and sets the public ones on `ds`. It has a
-    __getitems__ when `ds` has one. An IterableDataset has no __getitem__: it comes back as it is.
+    __getitems__ when `ds` has one. A Subset and a StackDataset always have one, which calls __getitem__
+    for each index when no dataset in them has one: their wrapper then has none, so that each sample gets
+    its own region. A subclass of them keeps its __getitems__. An IterableDataset has no __getitem__, and
+    a wrapped dataset has its wrapper: each comes back as it is.
     """
-    if isinstance(ds, IterableDataset):
+    if isinstance(ds, (IterableDataset, _WrappedDataset)):
         return ds
-    if callable(getattr(ds, "__getitems__", None)):
+    if _fetches_batches(ds):
         return _WrappedBatchedDataset(ds)
     return _WrappedDataset(ds)

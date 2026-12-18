@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import functools
 import os
+import sys
 import warnings
 from pathlib import Path
 from typing import Callable
@@ -122,12 +123,17 @@ def enable_storage_capture(
 
     `dataset_root`: absolute path of the dataset directory. When set, files
     opened under it have their inode sent to the mark listeners as an "inode" scope mark,
-    and the backing block device is seeded once here. Defaults to the
+    and the backing block device is seeded once here. Every open/read/write/close of a file
+    under it is also captured, outside a dataset region and with `unconditional` False.
+    A dataset that opens its files in `__init__` needs this root (or `unconditional`):
+    without it, the reads of its `__getitem__` are not captured. Defaults to the
     CHAKRA_CAPTURE_STORAGE_DATASET_ROOT environment variable when not passed.
     A dataset root that does not exist gives a RuntimeWarning, because it is often a typo. Enable creates no directory.
+    A file opened before the enable is not captured: a file under a root that is open at the enable gives
+    a RuntimeWarning that says so.
 
-    `checkpoint_root`: absolute path of the checkpoint directory, used for capture scope
-    like `dataset_root`. Defaults to the CHAKRA_CAPTURE_STORAGE_CHECKPOINT_ROOT environment
+    `checkpoint_root`: absolute path of the checkpoint directory, used for the scope marks and
+    the capture of its files like `dataset_root`. Defaults to the CHAKRA_CAPTURE_STORAGE_CHECKPOINT_ROOT environment
     variable when not passed. It need not exist yet: the block devices of its nearest existing
     parent are seeded. Enable creates no directory.
 
@@ -155,6 +161,14 @@ def enable_storage_capture(
             RuntimeWarning,
             stacklevel=2,
         )
+    roots = [root for root in (dataset_root, checkpoint_root) if root]
+    if roots and _has_open_fd_under(roots):
+        warnings.warn(
+            "A file opened before enable_storage_capture() is not captured, also under dataset_root or "
+            "checkpoint_root. Open the files of the dataset again after the enable (create the dataset after it).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     identity_before = (get_backend_hint(), get_target())
     set_trace_identity(backend_hint, target)
@@ -167,6 +181,22 @@ def enable_storage_capture(
         raise
     start_window()
     _ENABLED = True
+
+
+def _has_open_fd_under(roots: list[str]) -> bool:
+    """Return True when this process has an fd open on a file under one of `roots`, by real path."""
+    fd_dir = "/dev/fd" if sys.platform == "darwin" else "/proc/self/fd"
+    try:
+        fds = [int(name) for name in os.listdir(fd_dir) if name.isdigit()]
+    except OSError:
+        return False
+    real_roots = tuple(os.path.realpath(root) for root in roots)
+    for fd in fds:
+        path = posix_fallback._fd_path(fd)
+        # A socket or pipe has no absolute path (Linux names it "socket:[...]").
+        if path is not None and os.path.isabs(path) and posix_fallback._under(os.path.realpath(path), real_roots):
+            return True
+    return False
 
 
 def _nearest_existing(path: str) -> str:

@@ -37,6 +37,7 @@ import torch.utils.data._utils.fetch as _fetch_mod
 from torch.profiler import record_function
 from torch.utils.data import get_worker_info
 
+from . import _hooks
 from ._patterns import KIND_BATCH, encode
 from ._state import batch_position
 
@@ -91,12 +92,16 @@ def _produce_marker() -> str:
 
 
 def _patched_map_fetch(self, possibly_batched_index):
+    if not _INSTALLED:
+        return _ORIG_MAP_FETCH(self, possibly_batched_index)
     _maybe_wrap_fetcher_dataset(self)
     with record_function(_produce_marker()):
         return _ORIG_MAP_FETCH(self, possibly_batched_index)
 
 
 def _patched_iter_fetch(self, possibly_batched_index):
+    if not _INSTALLED:
+        return _ORIG_ITER_FETCH(self, possibly_batched_index)
     _maybe_wrap_fetcher_dataset(self)
     with record_function(_produce_marker()):
         return _ORIG_ITER_FETCH(self, possibly_batched_index)
@@ -111,10 +116,8 @@ def install() -> bool:
     global _INSTALLED, _ORIG_MAP_FETCH, _ORIG_ITER_FETCH
     if _INSTALLED:
         return False
-    _ORIG_MAP_FETCH = _fetch_mod._MapDatasetFetcher.fetch
-    _ORIG_ITER_FETCH = _fetch_mod._IterableDatasetFetcher.fetch
-    _fetch_mod._MapDatasetFetcher.fetch = _patched_map_fetch
-    _fetch_mod._IterableDatasetFetcher.fetch = _patched_iter_fetch
+    _ORIG_MAP_FETCH = _hooks.patch(_fetch_mod._MapDatasetFetcher, "fetch", _patched_map_fetch, _ORIG_MAP_FETCH)
+    _ORIG_ITER_FETCH = _hooks.patch(_fetch_mod._IterableDatasetFetcher, "fetch", _patched_iter_fetch, _ORIG_ITER_FETCH)
     _INSTALLED = True
     return True
 
@@ -124,6 +127,6 @@ def uninstall() -> None:
     global _INSTALLED
     if not _INSTALLED:
         return
-    _fetch_mod._MapDatasetFetcher.fetch = _ORIG_MAP_FETCH
-    _fetch_mod._IterableDatasetFetcher.fetch = _ORIG_ITER_FETCH
+    _hooks.restore(_fetch_mod._MapDatasetFetcher, "fetch", _patched_map_fetch, _ORIG_MAP_FETCH)
+    _hooks.restore(_fetch_mod._IterableDatasetFetcher, "fetch", _patched_iter_fetch, _ORIG_ITER_FETCH)
     _INSTALLED = False

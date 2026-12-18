@@ -37,6 +37,48 @@ def test_open_outside_dataset_emits_nothing(monkeypatch, tmp_path, capture_recor
     assert captured == []
 
 
+def test_a_file_opened_outside_a_region_and_the_roots_is_the_plain_file(monkeypatch, tmp_path, capture_record_function):
+    p = tmp_path / "packed.bin"
+    p.write_bytes(b"0123456789abcdef")
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback()
+    try:
+        with open(p, "rb") as fh, open(tmp_path / "log.txt", "w") as log:
+            assert isinstance(fh, io.BufferedReader)
+            assert isinstance(log, io.TextIOWrapper)
+            assert not log.write_through
+            # Without a dataset_root, a file opened before the region sends nothing in it.
+            set_dataset_idx(3)
+            try:
+                assert fh.read(4) == b"0123"
+            finally:
+                set_dataset_idx(None)
+    finally:
+        uninstall_posix_fallback()
+    assert captured == []
+
+
+def test_a_file_under_the_dataset_root_opened_outside_a_region_sends_its_reads_in_the_region_with_its_index(
+    monkeypatch, tmp_path, capture_record_function
+):
+    # A packed dataset opens its file once in __init__ and reads each sample in __getitem__.
+    p = tmp_path / "packed.bin"
+    p.write_bytes(b"0123456789abcdef")
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(dataset_root=str(tmp_path))
+    try:
+        with open(p, "rb") as fh:
+            set_dataset_idx(3)
+            try:
+                assert fh.read(4) == b"0123"
+            finally:
+                set_dataset_idx(None)
+    finally:
+        uninstall_posix_fallback()
+    reads = [(f.get("idx"), f["offset"], f["size_bytes"]) for f in _op_fields(captured, "read")]
+    assert reads == [("3", "0", "4")]
+
+
 def test_open_inside_dataset_emits_storage_op(monkeypatch, tmp_path, capture_record_function):
     p = tmp_path / "f.txt"
     p.write_text("hello")
@@ -579,6 +621,28 @@ def test_os_open_under_dataset_root_seeds_inode(monkeypatch, tmp_path):
         uninstall_posix_fallback()
     st = _os.stat(p)
     assert calls == [(st.st_dev, st.st_ino)], calls
+
+
+def test_torch_save_under_the_checkpoint_root_and_torch_load_under_the_dataset_root_seed_their_inodes(
+    monkeypatch, tmp_path
+):
+    data, ckpt = tmp_path / "data", tmp_path / "ckpt"
+    data.mkdir()
+    ckpt.mkdir()
+    torch.save({"a": 1}, data / "in.pt")
+    calls = _record_scope_inode_calls(monkeypatch)
+    enable_storage_capture(dataset_root=str(data), checkpoint_root=str(ckpt))
+    try:
+        torch.save({"a": 1}, ckpt / "out.pt")
+        torch.save({"a": 1}, ckpt / "out_file.pt", _use_new_zipfile_serialization=False)
+        assert torch.load(data / "in.pt") == {"a": 1}
+        with open(data / "in.pt", "rb") as fh:
+            fh.read()
+    finally:
+        disable_storage_capture()
+    inodes = [(st.st_dev, st.st_ino) for st in map(_os.stat, (ckpt / "out.pt", ckpt / "out_file.pt", data / "in.pt"))]
+    assert set(calls) == set(inodes)
+    assert calls[-1] == inodes[-1]  # the plain open still seeds its file
 
 
 def test_scope_inode_seeded_even_outside_dataset_region(monkeypatch, tmp_path):
@@ -1270,7 +1334,86 @@ def test_an_fd_and_a_dir_fd_under_the_dataset_root_are_captured(monkeypatch, tmp
         ("read", "read", p.as_uri(), "8"),
         ("close", "close", p.as_uri(), None),
         ("open", "os.open", p.as_uri(), None),
+        ("close", "os.close", p.as_uri(), None),
     ]
+
+
+def test_os_read_write_and_close_of_an_fd_under_the_dataset_root_are_captured(
+    monkeypatch, tmp_path, capture_record_function
+):
+    data = tmp_path / "data"
+    data.mkdir()
+    p = data / "a.bin"
+    p.write_bytes(b"01234567")
+    outside = tmp_path / "outside.bin"
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(dataset_root=str(data))
+    try:
+        fd = _os.open(str(p), _os.O_RDWR)
+        assert _os.read(fd, 3) == b"012"
+        assert _os.write(fd, b"xy") == 2
+        _os.close(fd)
+        other = _os.open(str(outside), _os.O_WRONLY | _os.O_CREAT)
+        _os.write(other, b"z")
+        _os.close(other)
+    finally:
+        uninstall_posix_fallback()
+    fields = [
+        (f["fs_op"], f["func"], f.get("offset"), f.get("size_bytes"), f["pathname"]) for f in _storage_fields(captured)
+    ]
+    assert fields == [
+        ("open", "os.open", None, None, p.as_uri()),
+        ("read", "os.read", "0", "3", p.as_uri()),
+        ("write", "os.write", "3", "2", p.as_uri()),
+        ("close", "os.close", None, None, p.as_uri()),
+    ]
+
+
+def test_an_fd_number_that_a_file_outside_the_root_reuses_is_not_captured(
+    monkeypatch, tmp_path, capture_record_function
+):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "a.bin").write_bytes(b"0123")
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"4567")
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(dataset_root=str(data))
+    try:
+        fd = _os.open(str(data / "a.bin"), _os.O_RDONLY)
+        with _os.fdopen(fd, "rb"):  # closes the fd without os.close
+            pass
+        reused = _os.open(str(outside), _os.O_RDONLY)
+        assert _os.read(reused, 4) == b"4567"
+        _os.close(reused)
+    finally:
+        uninstall_posix_fallback()
+    os_calls = [(f["fs_op"], f["func"]) for f in _storage_fields(captured) if f["func"].startswith("os.")]
+    assert os_calls == [("open", "os.open")]
+
+
+def test_a_file_under_a_symlinked_dataset_root_has_one_pathname_for_each_call(
+    monkeypatch, tmp_path, capture_record_function
+):
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "a.bin").write_bytes(b"0123")
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    captured = capture_record_function(monkeypatch)
+    install_posix_fallback(dataset_root=str(link))
+    try:
+        with open(link / "a.bin", "rb") as fh:
+            fh.read()
+            _os.fsync(fh.fileno())
+        fd = _os.open(str(link / "a.bin"), _os.O_RDONLY)
+        _os.read(fd, 4)
+        _os.fsync(fd)
+        _os.close(fd)
+    finally:
+        uninstall_posix_fallback()
+    pathnames = {f["pathname"] for f in _storage_fields(captured)}
+    assert pathnames == {(real / "a.bin").resolve().as_uri()}
 
 
 @pytest.mark.parametrize(
@@ -1293,3 +1436,144 @@ def test_text_writes_send_the_bytes_that_reach_the_file(
         write(fh)
     sizes = [int(f["size_bytes"]) for f in _op_fields(captured, "write")]
     assert sum(sizes) == p.stat().st_size
+
+
+@pytest.mark.parametrize(
+    ("before", "open_kwargs", "text"),
+    [
+        (b"x", {"encoding": "utf-8", "newline": "\r\n"}, "a\nb\nc\n"),
+        (b"", {"encoding": "utf-16"}, "abc"),
+        (b"", {"encoding": "utf-8-sig"}, "abc"),
+        (b"x", {"encoding": "ascii", "errors": "xmlcharrefreplace"}, "caf\u00e9"),
+    ],
+    ids=["CRLF", "utf-16 BOM", "utf-8-sig BOM", "xmlcharrefreplace"],
+)
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_text_appends_send_the_bytes_that_reach_the_file(
+    monkeypatch, tmp_path, capture_record_function, before, open_kwargs, text
+):
+    p = tmp_path / "log.txt"
+    p.write_bytes(before)
+    captured = capture_record_function(monkeypatch)
+    with open(p, "a", **open_kwargs) as fh:
+        fh.write(text)
+    sizes = [int(f["size_bytes"]) for f in _op_fields(captured, "write")]
+    assert sum(sizes) == p.stat().st_size - len(before)
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_a_text_append_after_a_seek_sends_the_bytes_it_appended(monkeypatch, tmp_path, capture_record_function):
+    p = tmp_path / "log.txt"
+    p.write_text("A" * 1000)
+    captured = capture_record_function(monkeypatch)
+    with open(p, "a+", buffering=1) as fh:
+        fh.seek(0)
+        assert fh.read(10) == "A" * 10
+        fh.seek(0)
+        fh.write("hello\n")
+    assert p.stat().st_size == 1006
+    assert [f["size_bytes"] for f in _op_fields(captured, "write")] == ["6"]
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_text_writes_on_an_append_fd_opened_with_mode_w_send_the_bytes_they_wrote(
+    monkeypatch, tmp_path, capture_record_function
+):
+    p = tmp_path / "log.txt"
+    p.write_bytes(b"x" * 5000)
+    captured = capture_record_function(monkeypatch)
+    with _os.fdopen(_os.open(p, _os.O_WRONLY | _os.O_APPEND | _os.O_CREAT), "w") as fh:
+        fh.write("a" * 10000)
+        fh.write("b" * 10000)
+    assert p.stat().st_size == 25000
+    assert [f["size_bytes"] for f in _op_fields(captured, "write")] == ["10000", "10000"]
+
+
+def _append_after_a_read(path, buffering):
+    fh = open(path, "a+b", buffering=buffering)  # noqa: SIM115 (the test closes it in a with block)
+    fh.seek(0)
+    assert fh.read(2) == b"01"
+    return fh
+
+
+@pytest.mark.parametrize(
+    "open_append",
+    [
+        lambda p: _append_after_a_read(p, -1),
+        lambda p: _append_after_a_read(p, 0),
+        lambda p: _os.fdopen(_os.open(p, _os.O_WRONLY | _os.O_APPEND), "wb"),
+    ],
+    ids=["a+b after a read", "unbuffered a+b after a read", "fdopen of an append fd"],
+)
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_a_binary_append_sends_the_end_of_the_file_as_its_offset(
+    monkeypatch, tmp_path, capture_record_function, open_append
+):
+    p = tmp_path / "f.bin"
+    p.write_bytes(b"0123456789")
+    captured = capture_record_function(monkeypatch)
+    with open_append(p) as fh:
+        fh.write(b"XY")
+        fh.write(b"Z")
+    assert p.read_bytes() == b"0123456789XYZ"
+    assert [(f["offset"], f["size_bytes"]) for f in _op_fields(captured, "write")] == [("10", "2"), ("12", "1")]
+
+
+@pytest.mark.parametrize(
+    ("owner", "name"),
+    [(builtins, "open"), (io, "open"), (_os, "open"), (_os, "fsync"), (_os, "pread"), (_os, "pwrite")],
+)
+def test_uninstall_keeps_a_hook_that_was_installed_over_its_own(owner, name, patched_symbols):
+    before = patched_symbols()
+    install_posix_fallback()
+    ours = getattr(owner, name)
+
+    def other(*args, **kwargs):
+        return ours(*args, **kwargs)
+
+    setattr(owner, name, other)
+    try:
+        uninstall_posix_fallback()
+        assert getattr(owner, name) is other
+        setattr(owner, name, before[f"{owner.__name__}.{name}"])
+        assert patched_symbols() == before
+    finally:
+        setattr(owner, name, before[f"{owner.__name__}.{name}"])
+        uninstall_posix_fallback()
+
+
+def test_reenable_keeps_a_later_open_hook_without_recursion(tmp_path):
+    """Enable, wrap open, disable, enable again: open must not recurse through the wrapper."""
+    before = builtins.open
+    install_posix_fallback(unconditional=True)
+    ours = builtins.open
+
+    def other(*args, **kwargs):
+        return ours(*args, **kwargs)
+
+    builtins.open = other
+    try:
+        uninstall_posix_fallback()
+        assert builtins.open is other
+        install_posix_fallback(unconditional=True)
+        assert builtins.open is other
+        p = tmp_path / "x.bin"
+        with open(p, "wb") as fh:
+            fh.write(b"ok")
+        assert p.read_bytes() == b"ok"
+    finally:
+        builtins.open = before
+        uninstall_posix_fallback()
+
+
+@pytest.mark.usefixtures("installed_in_dataset")
+def test_a_close_of_a_closed_file_sends_nothing(monkeypatch, tmp_path, capture_record_function):
+    p = tmp_path / "c.bin"
+    p.write_bytes(b"abc")
+    captured = capture_record_function(monkeypatch)
+    with open(p, "rb") as fh:
+        fh.read()
+        fh.close()
+    fh.close()
+    assert fh.closed
+    assert len(_op_fields(captured, "close")) == 1

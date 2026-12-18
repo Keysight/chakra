@@ -11,6 +11,7 @@ reparenting without spinning up real workers.
 from __future__ import annotations
 
 import base64
+import io
 import json
 import multiprocessing
 import time
@@ -1551,3 +1552,21 @@ def test_the_lowest_thread_root_of_a_worker_is_its_primary_thread_whatever_the_f
     assert handoff_root["ctrl_deps"] == primary["id"]
     assert by_name["handoff_op"]["inter_thread_dep"] == read["id"]
     assert by_name["handoff_op"]["sync_dep"] == [read["id"]]
+
+
+def test_merge_reads_utf8_files_whatever_the_locale(tmp_path, monkeypatch):
+    """The observer writes UTF-8. A Latin-1 locale must not change the names that the merge reads."""
+    main = tmp_path / "host_rank0.json"
+    _empty_main(main)
+    _rewrite(main, lambda doc: doc["nodes"].append(_node(3, "main_é日本", 2)))
+    worker = tmp_path / "host_rank0_l0_i0_w0.json"
+    _worker_with_events(worker, n_events=0)
+    _rewrite(worker, lambda doc: doc["nodes"].append(_node(3, "worker_☃", 2)))
+    for path in (main, worker):
+        path.write_bytes(json.dumps(json.loads(path.read_bytes()), ensure_ascii=False).encode("utf-8"))
+    # Path.read_text takes its default encoding from io.text_encoding: here a Latin-1 locale.
+    monkeypatch.setattr(io, "text_encoding", lambda encoding, _stacklevel=2: encoding or "latin-1")
+
+    names = {n["name"] for n in _merged(tmp_path)["nodes"]}
+
+    assert {"main_é日本", "worker_☃"} <= names

@@ -138,21 +138,25 @@ def _set_attr_value(attr: AttributeProto, raw: str) -> None:
     """
     Type-coerce a string value into an AttributeProto value field.
 
-    True/False -> bool_val
+    True/False -> bool_val, except for ``idx``: a sample key "True" is a string
     Non-negative integers -> uint64_val
     Negative integers -> int64_val
     Anything else -> string_val (incl. URIs, op names, backend hints)
+
+    Only the canonical text of an integer (``str(int(raw)) == raw``) becomes an integer, so the
+    distinct keys "007" and "7", or "1_000" and "1000", stay distinct.
     """
-    if raw in ("True", "False"):
+    if raw in ("True", "False") and attr.name != "idx":
         attr.bool_val = raw == "True"
         return
     try:
         i = int(raw)
-        if i < 0:
-            attr.int64_val = i
-        else:
-            attr.uint64_val = i
-        return
+        if str(i) == raw:
+            if i < 0:
+                attr.int64_val = i
+            else:
+                attr.uint64_val = i
+            return
     except ValueError:
         pass
     attr.string_val = raw
@@ -354,14 +358,18 @@ def _lifted_worker_id(global_worker_ids: list[str | None], node_map: Dict[int, N
 
 
 def _is_unfolded_mark(name: str) -> bool:
-    """Return True for an fs result marker or a checkpoint ``total_bytes`` marker, which the merge folds."""
+    """
+    Return True for an fs result marker or a checkpoint ``total_bytes`` marker, which the merge folds.
+
+    A ``checkpoint|`` node without ``checkpoint_id`` is a ``record_function`` of the workload: it is not a marker.
+    """
     parsed = _parse(name)
     if parsed is None:
         return False
     kind, fields = parsed
     if kind == _KIND_STORAGE:
         return fields.get("fs_op") == RESULT_FS_OP
-    return kind == _KIND_CHECKPOINT and "total_bytes" in fields and "op_id" not in fields
+    return kind == _KIND_CHECKPOINT and {"checkpoint_id", "total_bytes"} <= fields.keys() and "op_id" not in fields
 
 
 def _fold_unmerged_marks(node_map: Dict[int, Node], parents: Dict[int, int]) -> None:

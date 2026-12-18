@@ -61,7 +61,8 @@ def test_destroy_process_group_clears_rank_state():
     ):
         rank_tracker._wrapped_init(backend="gloo")
         assert get_rank() == 0
-        rank_tracker._wrapped_destroy()
+        with patch.object(dist, "is_initialized", lambda: False):
+            rank_tracker._wrapped_destroy()
         assert get_rank() is None
         assert get_world_size() is None
 
@@ -158,6 +159,20 @@ def test_a_real_single_process_group_sets_and_clears_the_rank(tmp_path):
             dist.destroy_process_group()
         assert (get_rank(), get_world_size()) == (None, None)
         assert not dist.is_initialized()
+    finally:
+        if dist.is_initialized():
+            rank_tracker._ORIG_DESTROY()
+
+
+def test_destroying_a_subgroup_keeps_the_rank_of_the_default_group(tmp_path):
+    rank_tracker.install_rank_tracker()
+    try:
+        dist.init_process_group(backend="gloo", rank=0, world_size=1, init_method=f"file://{tmp_path / 'rendezvous'}")
+        dist.destroy_process_group(dist.new_group([0]))
+        assert dist.is_initialized()
+        assert (get_rank(), get_world_size()) == (0, 1)
+        dist.destroy_process_group()
+        assert (get_rank(), get_world_size()) == (None, None)
     finally:
         if dist.is_initialized():
             rank_tracker._ORIG_DESTROY()

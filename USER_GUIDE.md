@@ -118,7 +118,7 @@ Storage capture records dataset reads and checkpoint writes into the PyTorch hos
 **Enable in the training process**
 
 1. Install `mlc-chakra[capture]` (or `uv sync` in this repo, which includes the `capture` group).
-2. Before the profiler and the training loop, call `enable_storage_capture`. Pass the dataset and checkpoint roots when you want block-device scope marks for an external listener (for example kaitrace):
+2. Before the profiler and the training loop, call `enable_storage_capture`. The dataset and checkpoint roots have two roles. They give block-device scope marks to an external listener (for example kaitrace). They also capture every POSIX open, read, write and close of a file under a root, also outside a `__getitem__` and with `unconditional=False`. A dataset that opens its files in `__init__` needs a root (or `unconditional=True`): without one, the reads of its `__getitem__` are not captured.
 ```python
 from chakra.src.capture.storage.enable import enable_storage_capture, disable_storage_capture
 from chakra.src.capture.storage.dataset_wrapper import wrap_dataset
@@ -149,8 +149,8 @@ The merged trace keeps the worker records of the profiled window. A worker op th
 
 | Variable | Role |
 |---|---|
-| `CHAKRA_CAPTURE_STORAGE_DATASET_ROOT` | Absolute dataset directory for inode / device scope |
-| `CHAKRA_CAPTURE_STORAGE_CHECKPOINT_ROOT` | Absolute checkpoint directory for device scope |
+| `CHAKRA_CAPTURE_STORAGE_DATASET_ROOT` | Absolute dataset directory for inode / device scope, and for the capture of every file operation under it |
+| `CHAKRA_CAPTURE_STORAGE_CHECKPOINT_ROOT` | Absolute checkpoint directory for device scope, and for the capture of every file operation under it |
 | `CHAKRA_CAPTURE_STORAGE_WRAP_FETCHER_DATASET` | Set to wrap the DataLoader fetcher dataset when the workload cannot call `wrap_dataset` itself |
 
 Limits: PyTorch 2.4 or later; DataLoader workers must use `fork`. An end-to-end example is `tests/capture/storage/test_storage_capture_demo_e2e.py`.

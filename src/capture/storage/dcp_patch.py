@@ -58,6 +58,7 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint import state_dict_saver
 
+from . import _hooks
 from ._emit import checkpoint_region, emit_checkpoint
 from ._patterns import file_uri
 from ._state import capture_suppressed
@@ -102,40 +103,59 @@ def _shard_rank(kwargs) -> int:
     return dist.get_rank(kwargs.get("process_group"))
 
 
-def _bytes_written(directory: str | None, rank: int) -> int:
+def _rank_files(directory: str, rank: int) -> dict[str, tuple[int, int, int]]:
+    """
+    Return (size, inode, mtime_ns) of each file of ``rank`` in the checkpoint directory, by name.
+
+    The files of a rank are its shards, and the ``.metadata`` of the coordinator. Raise ``OSError``
+    when the directory cannot be read.
+    """
+    prefix = f"__{rank}_"
+    files = {}
+    for name in os.listdir(directory):
+        is_shard = name.startswith(prefix) and name.endswith(_SHARD_SUFFIX)
+        is_metadata = name == _METADATA_NAME and rank == _COORDINATOR_RANK
+        if is_shard or is_metadata:
+            st = os.stat(os.path.join(directory, name))
+            files[name] = (st.st_size, st.st_ino, st.st_mtime_ns)
+    return files
+
+
+def _bytes_written(directory: str | None, rank: int, before: dict[str, tuple[int, int, int]]) -> int:
     """
     Bytes THIS rank wrote into the checkpoint directory, or -1 if unknown.
 
     Per-rank rather than per-checkpoint: the marker rides in a per-rank trace,
     so summing the whole directory would report every rank's traffic on each of
-    them.
+    them. ``before`` is the ``_rank_files`` of the directory before the save: a file
+    that the save did not create or change is of an earlier save, and does not count.
     """
     if directory is None:
         return -1
-    prefix = f"__{rank}_"
-    total = 0
     try:
-        for name in os.listdir(directory):
-            is_shard = name.startswith(prefix) and name.endswith(_SHARD_SUFFIX)
-            is_metadata = name == _METADATA_NAME and rank == _COORDINATOR_RANK
-            if is_shard or is_metadata:
-                total += os.path.getsize(os.path.join(directory, name))
+        after = _rank_files(directory, rank)
     except OSError:
         return -1
-    return total
+    return sum(stat[0] for name, stat in after.items() if before.get(name) != stat)
 
 
 def _patched_dcp_save(*args, **kwargs):
-    if capture_suppressed():
+    if not _INSTALLED or capture_suppressed():
         return _ORIG_DCP_SAVE(*args, **kwargs)
     directory = _target_dir(args, kwargs)
     uri = file_uri(directory) if directory is not None else "file:///<unknown>"
     cid = f"dcp_save:{os.getpid()}:{next(_CHECKPOINT_COUNTER)}"
+    rank = _shard_rank(kwargs)
+    try:
+        # A directory that is not there yet has no files of an earlier save.
+        before = _rank_files(directory, rank) if directory is not None else {}
+    except OSError:
+        before = {}
     total = -1
     try:
         with checkpoint_region(uri=uri, func="dcp.save", checkpoint_id=cid):
             result = _ORIG_DCP_SAVE(*args, **kwargs)
-        total = _bytes_written(directory, _shard_rank(kwargs))
+        total = _bytes_written(directory, rank, before)
         return result
     finally:
         # Post-write metadata marker (zero-duration), like the torch.save hook's. A failed save
@@ -155,9 +175,9 @@ def install_dcp_patch() -> bool:
     global _ORIG_DCP_SAVE, _INSTALLED
     if _INSTALLED:
         return False
-    _ORIG_DCP_SAVE = state_dict_saver.save
-    dcp.save = _patched_dcp_save  # type: ignore[assignment]
-    state_dict_saver.save = _patched_dcp_save  # type: ignore[assignment]
+    # Both names hold the same save: the hook calls the original of the module that defines it.
+    _ORIG_DCP_SAVE = _hooks.patch(state_dict_saver, "save", _patched_dcp_save, _ORIG_DCP_SAVE)
+    _hooks.patch(dcp, "save", _patched_dcp_save, _ORIG_DCP_SAVE)
     _INSTALLED = True
     return True
 
@@ -166,6 +186,6 @@ def uninstall_dcp_patch() -> None:
     global _INSTALLED
     if not _INSTALLED:
         return
-    dcp.save = _ORIG_DCP_SAVE  # type: ignore[assignment]
-    state_dict_saver.save = _ORIG_DCP_SAVE  # type: ignore[assignment]
+    _hooks.restore(dcp, "save", _patched_dcp_save, _ORIG_DCP_SAVE)
+    _hooks.restore(state_dict_saver, "save", _patched_dcp_save, _ORIG_DCP_SAVE)
     _INSTALLED = False

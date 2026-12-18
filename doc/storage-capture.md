@@ -102,6 +102,14 @@ first, with the fold functions of the merge.
 `dataset_root` or `checkpoint_root` is set, so the tracer knows which block
 devices belong to the workload. Chakra itself does not consume those marks.
 
+The roots also gate the POSIX capture. Every `open`, `read`, `write` and
+`close` of a file under a root is captured, also outside a dataset region
+and with `unconditional=False`. A file outside the roots is captured only
+in a region (`wrap_dataset`, a checkpoint save) or with `unconditional=True`.
+So a dataset that opens its files in `__init__` needs a root (or
+`unconditional=True`): without one, the reads of its `__getitem__` are not
+captured.
+
 ## Enable / disable contract
 
 - `enable_storage_capture(...)` installs hooks. A failure mid-install rolls

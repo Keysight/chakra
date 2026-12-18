@@ -33,7 +33,7 @@ profiler starts and to use ``persistent_workers=True``. The workers must be crea
 observer is registered. A worker that forks after the observer is registered, but before the profiler
 records (for example in the wait step of a profiler schedule), is not detected and can damage the main
 trace file. A ``spawn`` or ``forkserver`` worker also
-records no storage data, and warns: the worker-loop patch is not active in its process.
+records no storage data, and warns: it does not inherit the state of main, also when it enables the capture itself.
 
 A multi-process loader with ``in_order=False`` returns batches in the order they arrive. Its
 ``consume`` marker takes the ``seq`` of the one task that ``next()`` removed from the task table of
@@ -45,8 +45,8 @@ its trace files. A worker that forks after the capture is disabled runs the torc
 file, so it cannot overwrite the files of the profiled workers.
 
 Limit: the capture can be disabled and enabled again while persistent workers of a loader
-are alive. Main and the workers then no longer count the same iterators, so the batches
-of that loader get no data-return edge.
+are alive. Main and the workers then no longer count the same iterators. Main gives that
+loader a new number, so the batches of that loader get no data-return or prefetch edge.
 
 The worker_loop monkey-patch must be installed in the parent process
 BEFORE DataLoader spawns its Process objects, because the workers'
@@ -56,9 +56,11 @@ time (pre-fork).
 
 from __future__ import annotations
 
+import multiprocessing
 import os
 import signal
 import warnings
+import weakref
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Iterator
@@ -70,9 +72,9 @@ from torch.profiler.profiler import (
     _disable_execution_trace_observer,
     _remove_execution_trace_observer,
 )
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, get_worker_info
 
-from . import _emit, marks
+from . import _emit, _hooks, marks
 from ._emit import emit_batch
 from ._state import (
     batch_position,
@@ -116,12 +118,17 @@ def _current_epoch(loader: DataLoader) -> int:
 
 
 def _loader_number(loader: DataLoader) -> int:
-    """Return the number of the loader in this process. The first call on a loader gives it the next number."""
-    number = getattr(loader, "_chakra_capture_loader_number", None)
+    """
+    Return the number of the loader in this process. The first call on a loader gives it the next number.
+
+    A worker inherits the loaders of main with the numbers of main: it keeps its own numbers in another attribute.
+    """
+    attribute = "_chakra_capture_loader_number" if get_worker_info() is None else "_chakra_capture_worker_loader_number"
+    number = getattr(loader, attribute, None)
     if number is None:
         number = batch_position.loader_count
         batch_position.loader_count += 1
-        loader._chakra_capture_loader_number = number
+        setattr(loader, attribute, number)
     return number
 
 
@@ -140,6 +147,17 @@ def _wrapped_iter(self: DataLoader):  # noqa: C901 (the methods of the nested it
     # the first). Set both numbers BEFORE the original __iter__ runs. Torch forks the workers
     # inside it, and a forked worker inherits them. A persistent worker adds 1 to the iterator
     # number on each resume (see _IndexQueueSpy), which matches this count.
+    if not _INSTALLED:
+        # A later wrapper kept the hook in place after the disable: the batches send nothing.
+        return _ORIG_ITER(self)
+    if self._iterator is None:
+        # This iter() makes new workers (or none): they take the numbers below.
+        self._chakra_capture_workers_generation = _GENERATION
+    elif getattr(self, "_chakra_capture_workers_generation", None) != _GENERATION:
+        # The persistent workers are from before a disable. They counted the iter() calls that main did not
+        # see while disabled. The loader takes a new number, so its marks pair with no mark of those workers.
+        self._chakra_capture_loader_number = None
+        self._chakra_capture_workers_generation = _GENERATION
     loader_number = _loader_number(self)
     iterator_number = getattr(self, "_chakra_capture_iterator_count", -1) + 1
     self._chakra_capture_iterator_count = iterator_number
@@ -147,6 +165,10 @@ def _wrapped_iter(self: DataLoader):  # noqa: C901 (the methods of the nested it
     batch_position.iterator = iterator_number
     generation = _GENERATION
     base = _ORIG_ITER(self)
+    workers = getattr(base, "_workers", None)
+    if workers is not None:
+        # finalize_worker_traces waits for these workers: a loader without persistent workers keeps no iterator.
+        self._chakra_capture_last_workers = (weakref.ref(base), list(workers))
 
     class _BatchedIter:
         def __init__(self, inner, loader):
@@ -232,26 +254,35 @@ class _IndexQueueSpy:
     (stop), a ``_ResumeIteration`` (a persistent worker starts a new iterator), or a
     tuple ``(task index, batch indexes)``. ``get`` returns the item as it is. Every
     other attribute goes to the real queue.
+
+    The wrapper keeps the loader and iterator numbers of its worker, and sets them again on each
+    resume and task: a dataset that iterates a loader inside a fetch sets the numbers of that loader.
     """
 
-    __slots__ = ("_queue",)
+    __slots__ = ("_queue", "_loader", "_iterator")
 
     def __init__(self, queue: Any) -> None:
         self._queue = queue
+        self._loader = batch_position.loader
+        self._iterator = batch_position.iterator
 
     def get(self, *args: Any, **kwargs: Any) -> Any:
         item = self._queue.get(*args, **kwargs)
         if isinstance(item, _torch_worker_mod._ResumeIteration):
-            batch_position.iterator += 1
+            self._iterator += 1
         elif isinstance(item, tuple):
             batch_position.task = item[0]
+        else:
+            return item
+        batch_position.loader = self._loader
+        batch_position.iterator = self._iterator
         return item
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._queue, name)
 
 
-def _patched_worker_loop(*args, **kwargs):
+def _patched_worker_loop(*args, **kwargs):  # noqa: C901 (one branch for each kind of worker)
     """
     Run the original worker loop, then finalize the worker's profile state.
 
@@ -288,22 +319,28 @@ def _patched_worker_loop(*args, **kwargs):
 
     Before the loop runs, the index queue argument (the third positional argument
     ``index_queue``, or the keyword) is replaced by an ``_IndexQueueSpy``, and the worker
-    capture is turned on, so that ``_WorkerInitFn`` starts a profile.
+    capture is turned on, so that ``_WorkerInitFn`` starts a profile. The loader count moves to
+    the range of the worker (see ``BatchPosition``): a loader that the dataset iterates in the
+    worker must not take the number of a loader that main numbers later.
 
     Two workers record nothing. Both warn once and leave the worker capture off:
 
-    - A worker in a ``spawn`` or ``forkserver`` child. The module is new there and has no
-      original loop. It runs the torch loop, which is the original in that child.
+    - A worker in a ``spawn`` or ``forkserver`` child. The module is new there. It runs the original loop,
+      or the torch loop when the child did not enable the capture. A child enables it when it imports a main
+      module that enables it at module level: the numbers of main did not come to that child.
     - A worker that forked while the main profiler was active. It inherited the main trace
       observer. It disables that observer (never removes it), or it writes into the main host file.
     """
-    if _ORIG_WORKER_LOOP is None:
+    if _ORIG_WORKER_LOOP is None or _spawned():
         warnings.warn(
             "The storage capture supports only the fork start method: this worker records no storage data.",
             RuntimeWarning,
             stacklevel=2,
         )
-        return _torch_worker_mod._worker_loop(*args, **kwargs)
+        return (_ORIG_WORKER_LOOP or _torch_worker_mod._worker_loop)(*args, **kwargs)
+    if not _INSTALLED:
+        # A later wrapper kept the hook in place after the disable: the worker records nothing.
+        return _ORIG_WORKER_LOOP(*args, **kwargs)
     if _emit._profiler_active():
         with suppress(Exception):
             _disable_execution_trace_observer()
@@ -315,6 +352,8 @@ def _patched_worker_loop(*args, **kwargs):
         )
     else:
         set_worker_capture_on(True)
+        # The pids of the live workers differ: the numbers of the loaders of a worker are its own.
+        batch_position.loader_count = os.getpid() << 32
         if len(args) > 2:
             args = (*args[:2], _IndexQueueSpy(args[2]), *args[3:])
         elif "index_queue" in kwargs:
@@ -353,6 +392,21 @@ def _patched_worker_loop(*args, **kwargs):
                     _remove_execution_trace_observer()
 
 
+def _spawned() -> bool:
+    """
+    Return True when the ``spawn`` or ``forkserver`` start method started this process.
+
+    The Process of a context names its start method. The Process of the default context names none: the
+    default start method of the parent started it, and the child has the same default. Do not read the
+    default first: a ``fork`` worker inherits the default of main, which a ``spawn`` loader can have set.
+    """
+    process = multiprocessing.current_process()
+    if not hasattr(process, "_start_method"):
+        return False  # the main process
+    method = process._start_method or multiprocessing.get_start_method(allow_none=True)  # type: ignore[attr-defined]
+    return method in ("spawn", "forkserver")
+
+
 @contextmanager
 def _sigterm_ignored(active: bool) -> Iterator[None]:
     """Ignore SIGTERM in the block when ``active``. Outside the main thread, which alone sets handlers, do nothing."""
@@ -379,10 +433,8 @@ def install_dataloader_tracker() -> bool:
     global _ORIG_ITER, _ORIG_WORKER_LOOP, _INSTALLED
     if _INSTALLED:
         return False
-    _ORIG_ITER = DataLoader.__iter__
-    _ORIG_WORKER_LOOP = _torch_worker_mod._worker_loop
-    DataLoader.__iter__ = _wrapped_iter  # type: ignore[assignment]
-    _torch_worker_mod._worker_loop = _patched_worker_loop  # type: ignore[assignment]
+    _ORIG_ITER = _hooks.patch(DataLoader, "__iter__", _wrapped_iter, _ORIG_ITER)
+    _ORIG_WORKER_LOOP = _hooks.patch(_torch_worker_mod, "_worker_loop", _patched_worker_loop, _ORIG_WORKER_LOOP)
     _INSTALLED = True
     return True
 
@@ -391,8 +443,8 @@ def uninstall_dataloader_tracker() -> None:
     global _INSTALLED, _GENERATION
     if not _INSTALLED:
         return
-    DataLoader.__iter__ = _ORIG_ITER  # type: ignore[assignment]
-    _torch_worker_mod._worker_loop = _ORIG_WORKER_LOOP  # type: ignore[assignment]
+    _hooks.restore(DataLoader, "__iter__", _wrapped_iter, _ORIG_ITER)
+    _hooks.restore(_torch_worker_mod, "_worker_loop", _patched_worker_loop, _ORIG_WORKER_LOOP)
     _INSTALLED = False
     _GENERATION += 1
 
@@ -494,19 +546,27 @@ def make_worker_init_fn(output_dir: str | None):
 
 def finalize_worker_traces(loader: DataLoader) -> None:
     """
-    Stop the persistent workers of ``loader``, and wait until they finish their trace files.
+    Stop the workers of ``loader``, and wait until they finish their trace files.
 
     A worker writes the end of its host file, and its device file, only when it stops. A persistent
     worker stops only with its loader: call this after the profiler stops and before ``merge_all``.
     The wait has no time limit: the time to write the files grows with the records of the worker.
     The next ``iter(loader)`` starts new workers. A loader without persistent workers stops its
-    workers at the end of each epoch. Delete its iterator to stop them earlier.
+    workers at the end of each epoch, but a worker can still write its files after the epoch: call this
+    for that loader too. It stops and waits for the workers of the last ``iter(loader)`` while the capture was on.
     """
+    workers = []
     iterator = loader._iterator
     if iterator is not None:
-        workers = list(iterator._workers)
+        workers += iterator._workers
         iterator._shutdown_workers()
         loader._iterator = None
-        # The shutdown waits 5 s for each worker, then sends SIGTERM, which a worker ignores while it writes.
-        for worker in workers:
-            worker.join()
+    last_iterator, last_workers = getattr(loader, "_chakra_capture_last_workers", None) or (lambda: None, [])
+    loader._chakra_capture_last_workers = None
+    last = last_iterator()
+    if last is not None:
+        last._shutdown_workers()
+    workers += last_workers
+    # The shutdown waits 5 s for each worker, then sends SIGTERM, which a worker ignores while it writes.
+    for worker in workers:
+        worker.join()

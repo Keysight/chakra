@@ -31,6 +31,12 @@ def no_active_profiler(monkeypatch):
     monkeypatch.setattr(dt._emit, "_profiler_active", lambda: False)
 
 
+@pytest.fixture
+def tracker_installed(monkeypatch):
+    """Call the hooks as the installed tracker runs them: a hook that is not installed passes each call through."""
+    monkeypatch.setattr(dt, "_INSTALLED", True)
+
+
 class _Toy(Dataset):
     def __len__(self):
         return 8
@@ -313,7 +319,7 @@ def test_install_swaps_worker_loop():
     assert _w._worker_loop is orig, "uninstall did not restore _worker_loop"
 
 
-@pytest.mark.usefixtures("no_active_profiler")
+@pytest.mark.usefixtures("no_active_profiler", "tracker_installed")
 def test_patched_worker_loop_calls_finalizers_in_order(monkeypatch):
     """The patched worker_loop's finally block runs:
       1. prof.stop_trace() (kineto finalize)
@@ -355,7 +361,7 @@ def test_patched_worker_loop_calls_finalizers_in_order(monkeypatch):
     assert len(remove_calls) == 1
 
 
-@pytest.mark.usefixtures("no_active_profiler")
+@pytest.mark.usefixtures("no_active_profiler", "tracker_installed")
 def test_patched_worker_loop_finalizers_run_even_on_exception(monkeypatch):
     """If the original _worker_loop raises, finalizers must still run."""
     from unittest.mock import MagicMock
@@ -435,7 +441,7 @@ def _finalize_with(monkeypatch, fake_prof):
     return calls
 
 
-@pytest.mark.usefixtures("no_active_profiler")
+@pytest.mark.usefixtures("no_active_profiler", "tracker_installed")
 def test_a_failing_stop_trace_warns_and_the_export_still_runs(monkeypatch):
     from unittest.mock import MagicMock
 
@@ -450,7 +456,7 @@ def test_a_failing_stop_trace_warns_and_the_export_still_runs(monkeypatch):
     assert calls == ["disable", "remove"]
 
 
-@pytest.mark.usefixtures("no_active_profiler")
+@pytest.mark.usefixtures("no_active_profiler", "tracker_installed")
 def test_a_failing_export_warns_and_the_observer_is_still_removed(monkeypatch):
     from unittest.mock import MagicMock
 
@@ -465,7 +471,7 @@ def test_a_failing_export_warns_and_the_observer_is_still_removed(monkeypatch):
     assert calls == ["disable", "remove"]
 
 
-@pytest.mark.usefixtures("no_active_profiler")
+@pytest.mark.usefixtures("no_active_profiler", "tracker_installed")
 def test_the_worker_loop_finishes_the_other_steps_when_stop_trace_and_export_fail(monkeypatch):
     from unittest.mock import MagicMock
 
@@ -483,7 +489,7 @@ def test_the_worker_loop_finishes_the_other_steps_when_stop_trace_and_export_fai
     assert calls == ["disable", "remove"]
 
 
-@pytest.mark.usefixtures("no_active_profiler")
+@pytest.mark.usefixtures("no_active_profiler", "tracker_installed")
 def test_the_worker_loop_removes_the_observer_when_disable_fails(monkeypatch):
     from unittest.mock import MagicMock
 
@@ -552,6 +558,24 @@ def test_the_queue_wrapper_ignores_the_stop_signal():
     assert (batch_position.iterator, batch_position.task) == (3, 4)
 
 
+def test_a_loader_that_the_dataset_iterates_in_a_worker_does_not_change_the_numbers_of_the_next_task(monkeypatch):
+    # The worker forked in iter() of loader 2, iterator 1. Its dataset iterates a loader of its own in each fetch.
+    _Marks(monkeypatch)
+    batch_position.loader, batch_position.iterator, batch_position.loader_count = 2, 1, 3
+    resume = torch_worker._ResumeIteration(0)
+    wrapper = dt._IndexQueueSpy(_FakeQueue((0, [0]), (1, [1]), resume, (0, [0])))
+    seen = []
+    install_dataloader_tracker()
+    try:
+        for _ in range(4):
+            if isinstance(wrapper.get(), tuple):
+                seen.append((batch_position.loader, batch_position.iterator, batch_position.task))
+            list(DataLoader(_Toy(), batch_size=4, num_workers=0))
+    finally:
+        uninstall_dataloader_tracker()
+    assert seen == [(2, 1, 0), (2, 1, 1), (2, 2, 0)]
+
+
 def test_the_queue_wrapper_passes_the_arguments_the_errors_and_the_attributes_on():
     real = _FakeQueue(queue.Empty(), (1, [0]))
     wrapper = dt._IndexQueueSpy(real)
@@ -576,7 +600,7 @@ def _spy_on_worker_loop(monkeypatch):
     return seen
 
 
-@pytest.mark.usefixtures("no_active_profiler")
+@pytest.mark.usefixtures("no_active_profiler", "tracker_installed")
 def test_the_worker_loop_gets_the_wrapped_queue_as_a_positional_argument(monkeypatch):
     seen = _spy_on_worker_loop(monkeypatch)
     real = _FakeQueue((2, [0]))
@@ -589,7 +613,7 @@ def test_the_worker_loop_gets_the_wrapped_queue_as_a_positional_argument(monkeyp
     assert kwargs == {}
 
 
-@pytest.mark.usefixtures("no_active_profiler")
+@pytest.mark.usefixtures("no_active_profiler", "tracker_installed")
 def test_the_worker_loop_gets_the_wrapped_queue_as_a_keyword_argument(monkeypatch):
     seen = _spy_on_worker_loop(monkeypatch)
     real = _FakeQueue((2, [0]))
@@ -660,6 +684,7 @@ def test_two_iterators_and_two_loaders_without_workers_keep_their_own_numbers(mo
     ]
 
 
+@pytest.mark.usefixtures("tracker_installed")
 def test_two_loaders_get_the_numbers_0_and_1_and_a_second_iter_keeps_the_number(monkeypatch):
     monkeypatch.setattr(dt, "_ORIG_ITER", lambda loader: _NoRcvd())
     loader_a = DataLoader(_Toy(), batch_size=4, num_workers=0)
@@ -710,6 +735,7 @@ def _consumes(monkeypatch, inner, nexts):
     return [c["seq"] for c in calls if c["dl_kind"] == "consume"]
 
 
+@pytest.mark.usefixtures("tracker_installed")
 def test_the_consume_seq_is_the_task_index_the_inner_iterator_returned(monkeypatch):
     # After task 0 and task 1 the index is 1 and 2. An iterable dataset that ended in one worker
     # skips a task, so the third batch is task 3 (index 4 after it).
@@ -743,6 +769,7 @@ def _unordered_consumes(monkeypatch, inner, nexts):
     return [c for c in calls if c["dl_kind"] == "consume"]
 
 
+@pytest.mark.usefixtures("tracker_installed")
 def test_the_consume_of_a_loader_that_is_not_in_order_has_the_task_it_returned_and_its_order(monkeypatch):
     consumes = _unordered_consumes(monkeypatch, _UnorderedInner([0, 1, 2, 3], [[2], [0]]), nexts=2)
     assert consumes == [
@@ -751,12 +778,14 @@ def test_the_consume_of_a_loader_that_is_not_in_order_has_the_task_it_returned_a
     ]
 
 
+@pytest.mark.usefixtures("tracker_installed")
 def test_the_consume_of_a_loader_that_is_not_in_order_has_no_seq_when_next_removes_two_tasks(monkeypatch):
     # The task of an iterable dataset that ended in a worker stays in the table until a later next() removes it.
     consumes = _unordered_consumes(monkeypatch, _UnorderedInner([0, 1, 2], [[0, 1]]), nexts=1)
     assert consumes == [{"dl_kind": "consume", "loader": 0, "iterator": 0}]
 
 
+@pytest.mark.usefixtures("tracker_installed")
 def test_the_consume_of_a_loader_without_workers_has_a_seq_even_when_it_is_not_in_order(monkeypatch):
     loader = DataLoader(_Toy(), batch_size=4, num_workers=0)
     loader.in_order = False
@@ -767,11 +796,13 @@ def test_the_consume_of_a_loader_without_workers_has_a_seq_even_when_it_is_not_i
     assert [c["seq"] for c in calls if c["dl_kind"] == "consume"] == [0]
 
 
+@pytest.mark.usefixtures("tracker_installed")
 def test_the_consume_seq_falls_back_to_the_batch_count_without_a_task_index(monkeypatch):
     assert _consumes(monkeypatch, _NoRcvd(), nexts=3) == [0, 1, 2]
     assert _consumes(monkeypatch, _NotANumber(), nexts=2) == [0, 1]
 
 
+@pytest.mark.usefixtures("tracker_installed")
 def test_the_loader_and_iterator_numbers_are_set_before_the_original_iter_runs(monkeypatch):
     # Torch forks the workers inside the original __iter__. A worker gets the numbers at that moment.
     seen = []

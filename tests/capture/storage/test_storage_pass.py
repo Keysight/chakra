@@ -798,6 +798,34 @@ def test_a_host_trace_without_the_merge_gets_the_storage_nodes_of_the_merge(make
     assert len(typed(with_merge)) == 3
 
 
+def test_a_merged_trace_with_a_workload_checkpoint_total_bytes_region_converts(make_trace_data, make_node, tmp_path):
+    from chakra.src.capture.storage.trace_merge import merge_per_rank
+
+    data = _unmerged_trace(make_trace_data, make_node)
+    # record_function("checkpoint|total_bytes=42") of the workload: no checkpoint_id, so not a marker of the capture.
+    data["nodes"].insert(-1, make_node(9, "checkpoint|total_bytes=42", 2))
+    (tmp_path / "host_rank0.json").write_text(json.dumps(data))
+    with pytest.warns(UserWarning, match="device_rank0.json is missing"):
+        merged = json.loads(Path(merge_per_rank(str(tmp_path), 0)).read_text())
+    _, nodes = _convert(merged, tmp_path, "merged.et", passes=[StoragePass()])
+    assert _attrs(nodes[5])["total_bytes"] == 1748
+    assert nodes[9].name == "checkpoint|total_bytes=42"
+
+
+def test_distinct_sample_keys_stay_distinct_attributes():
+    keys = ["007", "7", "1_000", "1000", "True", "-0", " 5"]
+    m = _map(*(_node(i, encode("batch", dl_kind="getitem", idx=k)) for i, k in enumerate(keys)))
+    apply_storage_pass(m)
+    assert [_attrs(m[i])["idx"] for i in range(len(keys))] == ["007", 7, "1_000", 1000, "True", "-0", " 5"]
+
+
+def test_a_flag_field_stays_a_bool_and_a_canonical_negative_stays_an_int():
+    m = _map(_node(1, "storage_op|storage_level=fs|fs_op=read|sync=True|size_bytes=-1"))
+    apply_storage_pass(m)
+    assert _attrs(m[1])["sync"] is True
+    assert _attrs(m[1])["size_bytes"] == -1
+
+
 def test_a_path_with_a_pipe_and_a_percent_reaches_the_node_as_the_real_path():
     path = "/tmp/a|b%7Cc%25d.bin"
     name = encode("storage_op", storage_level="fs", fs_op="read", pathname=f"file://{path}")

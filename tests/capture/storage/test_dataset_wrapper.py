@@ -62,6 +62,15 @@ def test_wrap_emits_canonical_getitem_region(monkeypatch):
     assert any("func=_Toy.__getitem__" in n for n in captured), captured
 
 
+def test_a_dataset_wrapped_twice_names_its_own_class(monkeypatch):
+    captured = _captured_record_function_names(monkeypatch)
+    ds = wrap_dataset(wrap_dataset(_Toy()))
+    assert int(ds[3].item()) == 3
+    getitems = [n for n in captured if "dl_kind=getitem" in n]
+    assert len(getitems) == 1, captured
+    assert "func=_Toy.__getitem__" in getitems[0], captured
+
+
 def test_a_wrapped_dataset_sends_nothing_after_the_capture_is_disabled(monkeypatch, recorder):
     captured = _captured_record_function_names(monkeypatch)
     monkeypatch.setattr(enable, "_ENABLED", False)
@@ -268,6 +277,108 @@ def test_a_subset_of_a_wrapped_dataset_wrapped_again_sends_one_region_for_each_s
     getitems = [n for n in captured if n.startswith("batch|dl_kind=getitem")]
     assert len(getitems) == 1 and "|idx=1|" in getitems[0] and "func=Subset.__getitem__" in getitems[0], getitems
     assert [ident for event, kind, ident in recorder.seen if (event, kind) == ("enter", "getitem")] == [1]
+
+
+class _ProbeIdx(_Toy):
+    """Record the dataset index that each sample is read under."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen: list = []
+
+    def __getitem__(self, idx):
+        from chakra.src.capture.storage._state import get_dataset_idx
+
+        self.seen.append((idx, get_dataset_idx()))
+        return torch.tensor([idx])
+
+
+def test_each_sample_of_a_subset_is_read_under_its_own_index(monkeypatch):
+    from torch.utils.data import Subset
+
+    _captured_record_function_names(monkeypatch)
+    inner = _ProbeIdx()
+    # random_split gives a Subset of a Subset: the subset index of each sample is its place in the outer subset.
+    loader = DataLoader(wrap_dataset(Subset(Subset(inner, [9, 8, 7, 6]), [3, 2, 1])), batch_size=3, num_workers=0)
+    assert next(iter(loader)).flatten().tolist() == [6, 7, 8]
+    assert inner.seen == [(6, 0), (7, 1), (8, 2)]
+
+
+def test_a_subset_of_a_dataset_with_getitems_keeps_one_region_for_the_batch(monkeypatch):
+    from torch.utils.data import Subset
+
+    captured = _captured_record_function_names(monkeypatch)
+    loader = DataLoader(wrap_dataset(Subset(_Batched(), [4, 5])), batch_size=2, num_workers=0)
+    assert next(iter(loader)).flatten().tolist() == [104, 105]
+    getitems = [n for n in captured if n.startswith("batch|dl_kind=getitem")]
+    assert len(getitems) == 1 and "|idx=0|" in getitems[0] and "|count=2|" in getitems[0], getitems
+
+
+def test_each_sample_of_a_stack_dataset_is_read_under_its_own_index(monkeypatch):
+    from torch.utils.data import StackDataset, Subset
+
+    _captured_record_function_names(monkeypatch)
+    first, second = _ProbeIdx(), _ProbeIdx()
+    stack = StackDataset(a=Subset(first, [0, 1]), b=Subset(second, [5, 6]))
+    batch = next(iter(DataLoader(wrap_dataset(stack), batch_size=2, num_workers=0)))
+    assert batch["a"].flatten().tolist() == [0, 1]
+    assert batch["b"].flatten().tolist() == [5, 6]
+    assert first.seen == [(0, 0), (1, 1)]
+    assert second.seen == [(5, 0), (6, 1)]
+
+
+def test_a_stack_dataset_with_a_dataset_with_getitems_keeps_one_region_for_the_batch(monkeypatch):
+    from torch.utils.data import StackDataset
+
+    captured = _captured_record_function_names(monkeypatch)
+    loader = DataLoader(wrap_dataset(StackDataset(_Toy(), _Batched())), batch_size=2, num_workers=0)
+    toy, batched = next(iter(loader))
+    assert (toy.flatten().tolist(), batched.flatten().tolist()) == ([0, 1], [100, 101])
+    getitems = [n for n in captured if n.startswith("batch|dl_kind=getitem")]
+    assert len(getitems) == 1 and "|idx=0|" in getitems[0] and "|count=2|" in getitems[0], getitems
+
+
+class _SortedScaledSubset(torch.utils.data.Subset):
+    """A Subset subclass with its own __getitems__: it fetches the batch in sorted order and scales it."""
+
+    def __getitems__(self, indices):
+        return [self.dataset[self.indices[i]] * 10 for i in sorted(indices)]
+
+
+class _ScaledStack(torch.utils.data.StackDataset):
+    def __getitems__(self, indices):
+        return [tuple(t * 10 for t in self[i]) for i in indices]
+
+
+def _first_tensors(loader):
+    return [(batch[0] if isinstance(batch, list) else batch).flatten().tolist() for batch in loader]
+
+
+@pytest.mark.parametrize(
+    "make",
+    [lambda: _SortedScaledSubset(_Toy(), [5, 4, 3, 2, 1, 0]), lambda: _ScaledStack(_Toy(), _Toy())],
+    ids=["Subset subclass", "StackDataset subclass"],
+)
+def test_the_getitems_of_a_subset_or_stack_dataset_subclass_gives_the_batches(monkeypatch, make):
+    captured = _captured_record_function_names(monkeypatch)
+    plain = _first_tensors(DataLoader(make(), batch_size=3))
+    assert _first_tensors(DataLoader(wrap_dataset(make()), batch_size=3)) == plain
+    # One region for each batch, with the size of the batch.
+    getitems = [n for n in captured if n.startswith("batch|dl_kind=getitem")]
+    assert [int(n.split("|count=")[1].split("|")[0]) for n in getitems] == [len(b) for b in plain], getitems
+
+
+def test_a_tensor_index_from_the_sampler_is_sent_as_an_integer(monkeypatch, recorder):
+    captured = _captured_record_function_names(monkeypatch)
+    inner = _ProbeIdx()
+    # SubsetRandomSampler over a tensor gives 0-d tensors.
+    loader = DataLoader(wrap_dataset(inner), batch_size=2, sampler=[torch.tensor(3), torch.tensor(4)])
+    assert next(iter(loader)).flatten().tolist() == [3, 4]
+    getitems = [n for n in captured if n.startswith("batch|dl_kind=getitem")]
+    assert ["|idx=3|" in getitems[0], "|idx=4|" in getitems[1]] == [True, True], getitems
+    entered = [ident for event, kind, ident in recorder.seen if (event, kind) == ("enter", "getitem")]
+    assert [(type(i), i) for i in entered] == [(int, 3), (int, 4)]
+    assert [type(dataset_idx) for _, dataset_idx in inner.seen] == [int, int]
 
 
 def test_an_attribute_set_on_the_wrapper_reaches_the_dataset():

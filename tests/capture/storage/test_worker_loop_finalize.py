@@ -11,6 +11,7 @@ process's own dump, which fails to parse with "Extra data". So the
 finalize is gated on the worker having registered its own profile.
 """
 
+import multiprocessing
 import signal
 
 import chakra.src.capture.storage.dataloader_tracker as dlt
@@ -23,8 +24,19 @@ def _wire(monkeypatch):
     monkeypatch.setattr(dlt, "_disable_execution_trace_observer", lambda: calls.append("disable"))
     monkeypatch.setattr(dlt, "_remove_execution_trace_observer", lambda: calls.append("remove"))
     monkeypatch.setattr(dlt, "_ORIG_WORKER_LOOP", lambda *a, **k: "ret")
+    monkeypatch.setattr(dlt, "_INSTALLED", True)  # the loop of a worker that forked while the tracker was installed
     monkeypatch.setattr(dlt._emit, "_profiler_active", lambda: False)  # a test of an active profiler patches it again
     return calls
+
+
+def test_a_worker_that_forked_after_the_disable_runs_the_original_loop_and_records_nothing(monkeypatch):
+    """A later wrapper kept the hook in place after the disable: the hook only passes the call through."""
+    _wire(monkeypatch)
+    monkeypatch.setattr(dlt, "_INSTALLED", False)
+    seen = []
+    monkeypatch.setattr(dlt, "_ORIG_WORKER_LOOP", lambda *a, **k: seen.append((a, _state.worker_capture_on())) or "ret")
+    assert dlt._patched_worker_loop("dataset", "index_queue") == "ret"
+    assert seen == [(("dataset", "index_queue"), False)]
 
 
 def test_inherited_observer_not_finalized(monkeypatch):
@@ -134,3 +146,42 @@ def test_spawned_worker_runs_the_torch_loop_and_leaves_its_capture_off(monkeypat
     assert len(caught) == 1
     assert seen == [(("dataset", "index_queue"), {"key": 1}, False)]  # the arguments are as they came
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("process_context", "global_method"),
+    [("spawn", "fork"), ("forkserver", "fork"), (None, "spawn"), (None, "forkserver")],
+    ids=["spawn context", "forkserver context", "spawn default", "forkserver default"],
+)
+def test_a_spawned_worker_whose_main_module_enabled_the_capture_records_nothing(
+    monkeypatch, process_context, global_method
+):
+    """A spawned child that imports an enable at module level has an original loop. It must still record nothing."""
+    calls = _wire(monkeypatch)
+    monkeypatch.setattr(dlt, "_WORKER_PROFILE", None)
+    seen = []
+    monkeypatch.setattr(dlt, "_ORIG_WORKER_LOOP", lambda *a, **k: seen.append((a, k, _state.worker_capture_on())))
+    # In that child the torch module holds the patched loop: a call of it would not end.
+    monkeypatch.setattr(dlt._torch_worker_mod, "_worker_loop", dlt._patched_worker_loop)
+    process = (multiprocessing if process_context is None else multiprocessing.get_context(process_context)).Process()
+    monkeypatch.setattr(multiprocessing, "current_process", lambda: process)
+    monkeypatch.setattr(multiprocessing, "get_start_method", lambda **_: global_method)
+    with pytest.warns(RuntimeWarning, match="only the fork start method") as caught:
+        dlt._patched_worker_loop("dataset", "index_queue")
+    assert len(caught) == 1
+    assert seen == [(("dataset", "index_queue"), {}, False)]  # the queue is as it came: no spy
+    assert calls == []
+
+
+def test_a_fork_worker_records_also_when_the_default_start_method_is_spawn(monkeypatch, recwarn):
+    """macOS: a spawn loader fixes the default start method of main, and a fork loader inherits it."""
+    _wire(monkeypatch)
+    monkeypatch.setattr(dlt, "_WORKER_PROFILE", None)
+    capture_on_in_loop = []
+    monkeypatch.setattr(dlt, "_ORIG_WORKER_LOOP", lambda *a, **k: capture_on_in_loop.append(_state.worker_capture_on()))
+    process = multiprocessing.get_context("fork").Process()
+    monkeypatch.setattr(multiprocessing, "current_process", lambda: process)
+    monkeypatch.setattr(multiprocessing, "get_start_method", lambda **_: "spawn")
+    dlt._patched_worker_loop()
+    assert capture_on_in_loop == [True]
+    assert not recwarn.list

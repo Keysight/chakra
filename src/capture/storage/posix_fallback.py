@@ -25,8 +25,8 @@ goes straight to os.open. The os.open hook emits an fs_op=open
 marker with the resolved path so the chakra graph still records the
 syscall; the resulting integer fd isn't proxied (no _TracedFile wrap
 possible since fds aren't objects we can intercept method calls on).
-For read tracking on fd-based access, the chakra wrap_dataset region
-around __getitem__ still scopes the BLKIO that fires during os.read.
+An fd that os.open opened under a scoped root is kept in a table instead:
+its os.read / os.write / os.close also emit storage_op markers.
 """
 
 from __future__ import annotations
@@ -36,9 +36,10 @@ import contextlib
 import fcntl
 import io
 import os
+import stat
 from typing import Any
 
-from . import marks
+from . import _hooks, marks
 from ._emit import emit_fs_op_result, storage_op_call
 from ._patterns import file_uri
 from ._state import (
@@ -76,6 +77,14 @@ def _tell(f) -> int | None:
         return None
 
 
+def _fd_append(f) -> bool:
+    """Return True when the fd of a file has O_APPEND, also when its mode has no "a" (``os.fdopen``)."""
+    try:
+        return bool(fcntl.fcntl(f.fileno(), fcntl.F_GETFL) & os.O_APPEND)
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def _data_len(data) -> int:
     """Byte count of a read()'s return value (None from a non-blocking read)."""
     return len(data) if data is not None else 0
@@ -88,7 +97,13 @@ _ORIG_OS_FSYNC: Any = None
 _ORIG_OS_FDATASYNC: Any = None
 _ORIG_OS_PREAD: Any = None
 _ORIG_OS_PWRITE: Any = None
+_ORIG_OS_READ: Any = None
+_ORIG_OS_WRITE: Any = None
+_ORIG_OS_CLOSE: Any = None
 _INSTALLED = False
+# (pathname, st_dev, st_ino) of each fd that os.open opened under a scoped root, by fd number.
+# The inode tells a reused fd number apart: an fd closed without os.close (os.fdopen) stays in the table.
+_ROOT_FDS: dict[int, tuple[str, int, int]] = {}
 # When True, the posix hook emits on every open()/read()/write()/close(),
 # not just inside a dataset_idx region. Required for non-dataset-wrapped
 # workloads (e.g. NeMo-driven mlperf) where the interesting I/O happens
@@ -141,14 +156,15 @@ def _mode_flags(mode) -> int | None:
 
 def _uri_for(file) -> str:
     """
-    Resolve a path into a file:// URI.
+    Resolve a path into the file:// URI of its real path.
 
     Accepts str, bytes, and os.PathLike (which covers pathlib.Path). Falls
     back to a synthetic placeholder for anything else, such as None for an
-    fd whose path is unknown.
+    fd whose path is unknown. A file named through a symlink gets the URI of
+    its real path, as the path of its fd does.
     """
     if isinstance(file, (str, bytes, os.PathLike)):
-        return file_uri(file)
+        return file_uri(os.path.realpath(file))
     return "file:///<fd>"
 
 
@@ -179,14 +195,19 @@ class _TracedFile:
     The subclass for each io kind defines only the read methods of that kind, and is
     registered with its io class: ``hasattr`` and ``isinstance`` give the answers of the
     wrapped file. A file can stay open after ``disable_storage_capture()``: it then sends nothing.
+
+    open() returns the plain file when ``_should_emit`` is false: the proxy breaks ``isinstance`` with a
+    concrete io class. A file under a root sends each call. Any other proxy sends the calls made in a region.
+    A dataset that opens its file in ``__init__`` sends the reads of each ``__getitem__`` only under a root.
     """
 
-    __slots__ = ("_inner", "_uri", "__weakref__")
+    __slots__ = ("_inner", "_uri", "_in_root", "__weakref__")
 
-    def __init__(self, inner, uri: str):
+    def __init__(self, inner, uri: str, in_root: bool):
         # Use object.__setattr__ to bypass our own __setattr__ proxy.
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "_uri", uri)
+        object.__setattr__(self, "_in_root", in_root)
 
     def __enter__(self):
         self._inner.__enter__()
@@ -202,7 +223,7 @@ class _TracedFile:
         return self
 
     def _tracing(self) -> bool:
-        return _INSTALLED and not capture_suppressed()
+        return _INSTALLED and not capture_suppressed() and (self._in_root or _in_region())
 
     def _byte_len(self, data) -> int:
         """
@@ -269,11 +290,24 @@ class _TracedFile:
             raise StopIteration
         return line
 
+    def _file_size(self) -> int | None:
+        """Return the size of the file after a flush, or None when it is not a regular file."""
+        try:
+            self._inner.flush()
+            st = os.fstat(self._inner.fileno())
+            return st.st_size if stat.S_ISREG(st.st_mode) else None
+        except (OSError, ValueError, AttributeError):
+            return None
+
     def _write(self, func: str, call, size_of, *, suppress: bool = True):
         """Run one write call of the wrapped file, traced while the capture is on."""
         if not self._tracing():
             return call()
-        fields = self._fields(op="write", func=func, offset=self._position())
+        offset = self._position()
+        if offset is not None and _fd_append(self._inner):
+            # The write goes to the end of the file, not to the position.
+            offset = self._file_size()
+        fields = self._fields(op="write", func=func, offset=offset)
         return _traced_call(fields, call, size_of, suppress=suppress)
 
     def write(self, b):
@@ -297,7 +331,8 @@ class _TracedFile:
         )
 
     def close(self):
-        if not self._tracing():
+        # A close of a closed file does nothing, so it sends nothing.
+        if not self._tracing() or self._inner.closed:
             return self._inner.close()
         return _traced_call(self._fields(op="close", func="close"), self._inner.close)
 
@@ -314,14 +349,17 @@ class _TracedTextFile(_TracedFile):
 
     The encoding, the newline translation and a first BOM decide the bytes of a text. A text
     file keeps small writes back from its byte buffer, so a writable one is set to ``write_through``:
-    each write then passes its bytes to the buffer, and no more often to the disk. A buffer that
-    cannot tell (a pipe) gives the bytes of the text in the encoding of the file.
+    each write then passes its bytes to the buffer, and no more often to the disk. A file whose fd
+    has O_APPEND sends how much the file grew, and so each write flushes it: its write first jumps to the end
+    of the file, and the buffer moves by that jump too. Another process that appends to the same file
+    in that time adds its bytes. A file that cannot tell (a pipe) gives the bytes of the text in the
+    encoding of the file.
     """
 
     __slots__ = ()
 
-    def __init__(self, inner, uri: str):
-        super().__init__(inner, uri)
+    def __init__(self, inner, uri: str, in_root: bool):
+        super().__init__(inner, uri, in_root)
         if inner.writable():
             inner.reconfigure(write_through=True)
 
@@ -331,15 +369,17 @@ class _TracedTextFile(_TracedFile):
         except (OSError, ValueError, AttributeError):
             return None
 
-    def _buffer_moved(self, start: int) -> int:
-        end = self._buffer_position()
-        return end - start if end is not None else -1
-
     def _write(self, func: str, call, size_of, *, suppress: bool = True):
-        start = self._buffer_position() if self._tracing() else None
+        position = self._file_size if _fd_append(self._inner) else self._buffer_position
+        start = position() if self._tracing() else None
         if start is None:
             return super()._write(func, call, size_of, suppress=suppress)
-        return super()._write(func, call, lambda _: self._buffer_moved(start), suppress=suppress)
+
+        def _moved(_):
+            end = position()
+            return end - start if end is not None else -1
+
+        return super()._write(func, call, _moved, suppress=suppress)
 
 
 class _TracedBufferedFile(_TracedFile):
@@ -370,15 +410,15 @@ io.BufferedIOBase.register(_TracedBufferedFile)
 io.RawIOBase.register(_TracedRawFile)
 
 
-def _traced_file(inner, uri: str) -> _TracedFile:
+def _traced_file(inner, uri: str, in_root: bool) -> _TracedFile:
     """Wrap a file that open() returned in the proxy of its io kind."""
     if isinstance(inner, io.TextIOBase):
-        return _TracedTextFile(inner, uri)
+        return _TracedTextFile(inner, uri, in_root)
     if isinstance(inner, io.BufferedIOBase):
-        return _TracedBufferedFile(inner, uri)
+        return _TracedBufferedFile(inner, uri, in_root)
     if isinstance(inner, io.RawIOBase):
-        return _TracedRawFile(inner, uri)
-    return _TracedFile(inner, uri)
+        return _TracedRawFile(inner, uri, in_root)
+    return _TracedFile(inner, uri, in_root)
 
 
 def _maybe_scope_inode(file, fd_obj) -> None:
@@ -387,8 +427,8 @@ def _maybe_scope_inode(file, fd_obj) -> None:
 
     If `file` resolves to a path under a scoped root, send the opened file's
     (st_dev, st_ino) to the mark listeners as an "inode" scope mark.
-    fd_obj is the just-opened object: a file object (has .fileno()) or an int
-    fd. Best-effort and silent on any failure — scoping is an optimization,
+    fd_obj is the just-opened object: a file object (has .fileno()), an int
+    fd, or a path. Best-effort and silent on any failure — scoping is an optimization,
     never a correctness dependency.
 
     A checkpoint file must be seeded on the open that CREATES it: the page
@@ -398,13 +438,22 @@ def _maybe_scope_inode(file, fd_obj) -> None:
     try:
         if not _in_scoped_root(file):
             return
-        fd = fd_obj if isinstance(fd_obj, int) else fd_obj.fileno()
-        st = os.fstat(fd)
+        st = os.stat(fd_obj if isinstance(fd_obj, (int, str, bytes, os.PathLike)) else fd_obj.fileno())
         with suppress_capture():
             marks.scope("inode", dev=st.st_dev, ino=st.st_ino)
     except Exception:
         # Runs after the open already succeeded: nothing here may break the open.
         pass
+
+
+def scope_inode(path) -> None:
+    """
+    Send the inode of the file at `path` to the mark listeners, if it is under a scoped root.
+
+    For a hook that opens the file with capture suppressed, or in C (torch.save to a path): the open hooks
+    do not see that open.
+    """
+    _maybe_scope_inode(path, path)
 
 
 def _under(path: str, roots: tuple[str, ...]) -> bool:
@@ -442,15 +491,22 @@ def _should_emit(file) -> bool:
     the others. Outside a region and outside the roots, framework noise (.py imports, shared
     libs, site-packages) is skipped.
     """
-    return in_checkpoint() or _UNCONDITIONAL or get_dataset_idx() is not None or _in_scoped_root(file)
+    return _in_region() or _in_scoped_root(file)
+
+
+def _in_region() -> bool:
+    """Return True when ``_should_emit`` holds for any file: in a checkpoint, in a dataset region, or unconditional."""
+    return in_checkpoint() or _UNCONDITIONAL or get_dataset_idx() is not None
 
 
 def _patched_open(file, *args, **kwargs):
-    if capture_suppressed():
+    if not _INSTALLED or capture_suppressed():
         return _ORIG_OPEN(file, *args, **kwargs)
     didx = get_dataset_idx()
     path = _open_path(file)
-    if not _should_emit(path):
+    # The path of an open file does not change: its proxy keeps this result for each later call.
+    in_root = _in_scoped_root(path)
+    if not (in_root or _in_region()):
         with suppress_capture():
             inner = _ORIG_OPEN(file, *args, **kwargs)
         _maybe_scope_inode(path, inner)
@@ -469,16 +525,17 @@ def _patched_open(file, *args, **kwargs):
         fields["idx"] = didx
     inner = _traced_call(fields, lambda: _ORIG_OPEN(file, *args, **kwargs))
     _maybe_scope_inode(path, inner)
-    return _traced_file(inner, uri)
+    return _traced_file(inner, uri, in_root)
 
 
 def _patched_os_open(path, flags, *args, **kwargs):
     """Emit a typed fs_op=open event for low-level os.open() calls."""
-    if capture_suppressed():
+    if not _INSTALLED or capture_suppressed():
         return _ORIG_OS_OPEN(path, flags, *args, **kwargs)
     didx = get_dataset_idx()
     target = _open_path(path, kwargs.get("dir_fd"))
-    if not _should_emit(target):
+    in_root = _in_scoped_root(target)
+    if not (in_root or _in_region()):
         with suppress_capture():
             fd = _ORIG_OS_OPEN(path, flags, *args, **kwargs)
         _maybe_scope_inode(target, fd)
@@ -495,6 +552,12 @@ def _patched_os_open(path, flags, *args, **kwargs):
         fields["idx"] = didx
     fd = _traced_call(fields, lambda: _ORIG_OS_OPEN(path, flags, *args, **kwargs))
     _maybe_scope_inode(target, fd)
+    if in_root:
+        try:
+            st = os.fstat(fd)
+            _ROOT_FDS[fd] = (uri, st.st_dev, st.st_ino)
+        except OSError:
+            pass
     return fd
 
 
@@ -566,19 +629,19 @@ def _fd_op_fields(op: str, func: str, fd, **extra) -> dict[str, object] | None:
 
 
 def _patched_os_fsync(fd):
-    if capture_suppressed():
+    if not _INSTALLED or capture_suppressed():
         return _ORIG_OS_FSYNC(fd)
     return _traced_call(_fd_op_fields("fsync", "os.fsync", fd), lambda: _ORIG_OS_FSYNC(fd))
 
 
 def _patched_os_fdatasync(fd):
-    if capture_suppressed():
+    if not _INSTALLED or capture_suppressed():
         return _ORIG_OS_FDATASYNC(fd)
     return _traced_call(_fd_op_fields("fdatasync", "os.fdatasync", fd), lambda: _ORIG_OS_FDATASYNC(fd))
 
 
 def _patched_os_pread(fd, n, offset):
-    if capture_suppressed():
+    if not _INSTALLED or capture_suppressed():
         return _ORIG_OS_PREAD(fd, n, offset)
     return _traced_call(
         _fd_op_fields("pread", "os.pread", fd, offset=offset), lambda: _ORIG_OS_PREAD(fd, n, offset), len
@@ -586,11 +649,68 @@ def _patched_os_pread(fd, n, offset):
 
 
 def _patched_os_pwrite(fd, data, offset):
-    if capture_suppressed():
+    if not _INSTALLED or capture_suppressed():
         return _ORIG_OS_PWRITE(fd, data, offset)
     return _traced_call(
         _fd_op_fields("pwrite", "os.pwrite", fd, offset=offset), lambda: _ORIG_OS_PWRITE(fd, data, offset), int
     )
+
+
+def _root_fd_fields(op: str, func: str, fd, *, append_offset: bool = False) -> dict[str, object] | None:
+    """
+    Return span fields for an os call on an fd that os.open opened under a scoped root, or None.
+
+    The offset is the position of the fd, or the size of the file for a write to an fd with O_APPEND.
+    """
+    entry = _ROOT_FDS.get(fd) if isinstance(fd, int) else None
+    if entry is None:
+        return None
+    uri, dev, ino = entry
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        return None
+    if (st.st_dev, st.st_ino) != (dev, ino):
+        _ROOT_FDS.pop(fd, None)
+        return None
+    fields: dict[str, object] = {"storage_level": "fs", "fs_op": op, "func": func, "pathname": uri, "fd": fd}
+    if op != "close":
+        try:
+            appends = append_offset and bool(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_APPEND)
+            fields["offset"] = st.st_size if appends else os.lseek(fd, 0, os.SEEK_CUR)
+        except OSError:
+            pass
+    didx = get_dataset_idx()
+    if didx is not None:
+        fields["idx"] = didx
+    return fields
+
+
+def _patched_os_read(fd, n):
+    fields = _root_fd_fields("read", "os.read", fd) if _INSTALLED and not capture_suppressed() else None
+    if fields is None:
+        return _ORIG_OS_READ(fd, n)
+    return _traced_call(fields, lambda: _ORIG_OS_READ(fd, n), len)
+
+
+def _patched_os_write(fd, data):
+    fields = (
+        _root_fd_fields("write", "os.write", fd, append_offset=True)
+        if _INSTALLED and not capture_suppressed()
+        else None
+    )
+    if fields is None:
+        return _ORIG_OS_WRITE(fd, data)
+    return _traced_call(fields, lambda: _ORIG_OS_WRITE(fd, data), int)
+
+
+def _patched_os_close(fd):
+    fields = _root_fd_fields("close", "os.close", fd) if _INSTALLED and not capture_suppressed() else None
+    if isinstance(fd, int):
+        _ROOT_FDS.pop(fd, None)
+    if fields is None:
+        return _ORIG_OS_CLOSE(fd)
+    return _traced_call(fields, lambda: _ORIG_OS_CLOSE(fd))
 
 
 def install_posix_fallback(
@@ -605,28 +725,25 @@ def install_posix_fallback(
     global _ORIG_OPEN, _ORIG_IO_OPEN, _ORIG_OS_OPEN, _INSTALLED, _UNCONDITIONAL
     global _DATASET_ROOT, _CHECKPOINT_ROOT
     global _ORIG_OS_FSYNC, _ORIG_OS_FDATASYNC, _ORIG_OS_PREAD, _ORIG_OS_PWRITE
+    global _ORIG_OS_READ, _ORIG_OS_WRITE, _ORIG_OS_CLOSE
     _UNCONDITIONAL = unconditional
     _DATASET_ROOT = os.path.realpath(os.fsdecode(dataset_root)) if dataset_root else None
     _CHECKPOINT_ROOT = os.path.realpath(os.fsdecode(checkpoint_root)) if checkpoint_root else None
     if _INSTALLED:
         return False
-    # Read every original first, so a missing symbol patches nothing.
-    _ORIG_OPEN = builtins.open
-    _ORIG_IO_OPEN = io.open
-    _ORIG_OS_OPEN = os.open
-    _ORIG_OS_FSYNC = os.fsync
-    fdatasync = getattr(os, "fdatasync", None)
-    _ORIG_OS_FDATASYNC = fdatasync  # None where the symbol is missing, so an earlier value cannot come back
-    _ORIG_OS_PREAD = os.pread
-    _ORIG_OS_PWRITE = os.pwrite
-    builtins.open = _patched_open  # type: ignore[assignment]
-    io.open = _patched_open  # type: ignore[assignment]
-    os.open = _patched_os_open  # type: ignore[assignment]
-    os.fsync = _patched_os_fsync  # type: ignore[assignment]
-    if fdatasync is not None:
-        os.fdatasync = _patched_os_fdatasync  # type: ignore[assignment]
-    os.pread = _patched_os_pread  # type: ignore[assignment]
-    os.pwrite = _patched_os_pwrite  # type: ignore[assignment]
+    # Resolve every symbol first so a missing one patches nothing.
+    _ = (os.pread, os.pwrite, os.read, os.write, os.close)
+    _ORIG_OPEN = _hooks.patch(builtins, "open", _patched_open, _ORIG_OPEN)
+    _ORIG_IO_OPEN = _hooks.patch(io, "open", _patched_open, _ORIG_IO_OPEN)
+    _ORIG_OS_OPEN = _hooks.patch(os, "open", _patched_os_open, _ORIG_OS_OPEN)
+    _ORIG_OS_FSYNC = _hooks.patch(os, "fsync", _patched_os_fsync, _ORIG_OS_FSYNC)
+    if hasattr(os, "fdatasync"):
+        _ORIG_OS_FDATASYNC = _hooks.patch(os, "fdatasync", _patched_os_fdatasync, _ORIG_OS_FDATASYNC)
+    _ORIG_OS_PREAD = _hooks.patch(os, "pread", _patched_os_pread, _ORIG_OS_PREAD)
+    _ORIG_OS_PWRITE = _hooks.patch(os, "pwrite", _patched_os_pwrite, _ORIG_OS_PWRITE)
+    _ORIG_OS_READ = _hooks.patch(os, "read", _patched_os_read, _ORIG_OS_READ)
+    _ORIG_OS_WRITE = _hooks.patch(os, "write", _patched_os_write, _ORIG_OS_WRITE)
+    _ORIG_OS_CLOSE = _hooks.patch(os, "close", _patched_os_close, _ORIG_OS_CLOSE)
     _INSTALLED = True
     return True
 
@@ -635,14 +752,17 @@ def uninstall_posix_fallback() -> None:
     global _INSTALLED, _UNCONDITIONAL, _DATASET_ROOT, _CHECKPOINT_ROOT
     if not _INSTALLED:
         return
-    builtins.open = _ORIG_OPEN  # type: ignore[assignment]
-    io.open = _ORIG_IO_OPEN  # type: ignore[assignment]
-    os.open = _ORIG_OS_OPEN  # type: ignore[assignment]
-    os.fsync = _ORIG_OS_FSYNC  # type: ignore[assignment]
-    if _ORIG_OS_FDATASYNC is not None:
-        os.fdatasync = _ORIG_OS_FDATASYNC  # type: ignore[assignment]
-    os.pread = _ORIG_OS_PREAD  # type: ignore[assignment]
-    os.pwrite = _ORIG_OS_PWRITE  # type: ignore[assignment]
+    _hooks.restore(builtins, "open", _patched_open, _ORIG_OPEN)
+    _hooks.restore(io, "open", _patched_open, _ORIG_IO_OPEN)
+    _hooks.restore(os, "open", _patched_os_open, _ORIG_OS_OPEN)
+    _hooks.restore(os, "fsync", _patched_os_fsync, _ORIG_OS_FSYNC)
+    _hooks.restore(os, "fdatasync", _patched_os_fdatasync, _ORIG_OS_FDATASYNC)
+    _hooks.restore(os, "pread", _patched_os_pread, _ORIG_OS_PREAD)
+    _hooks.restore(os, "pwrite", _patched_os_pwrite, _ORIG_OS_PWRITE)
+    _hooks.restore(os, "read", _patched_os_read, _ORIG_OS_READ)
+    _hooks.restore(os, "write", _patched_os_write, _ORIG_OS_WRITE)
+    _hooks.restore(os, "close", _patched_os_close, _ORIG_OS_CLOSE)
+    _ROOT_FDS.clear()
     _INSTALLED = False
     _UNCONDITIONAL = False
     _DATASET_ROOT = None

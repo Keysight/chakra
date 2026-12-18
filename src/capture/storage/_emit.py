@@ -28,7 +28,7 @@ from typing import Any, Iterator
 import torch
 from torch.profiler import record_function
 
-from . import marks
+from . import _hooks, marks
 from ._patterns import (
     KIND_BATCH,
     KIND_CHECKPOINT,
@@ -51,6 +51,7 @@ from .fs_op_result import RESULT_FS_OP
 _window = 0
 _metadata_claim = threading.Lock()
 _ORIG_RUN_ON_PROFILER_START: Any = None
+_WINDOW_HOOK_INSTALLED = False
 
 
 def _profiler_active() -> bool:
@@ -78,7 +79,8 @@ def current_window() -> int:
 
 
 def _run_on_profiler_start() -> None:
-    start_window()
+    if _WINDOW_HOOK_INSTALLED:
+        start_window()
     _ORIG_RUN_ON_PROFILER_START()
 
 
@@ -89,23 +91,24 @@ def install_window_hook() -> bool:
     Return True when this call installed the hook. A torch version without
     ``torch.autograd.profiler._run_on_profiler_start`` gets one window for each enable.
     """
-    global _ORIG_RUN_ON_PROFILER_START
-    if _ORIG_RUN_ON_PROFILER_START is not None:
+    global _ORIG_RUN_ON_PROFILER_START, _WINDOW_HOOK_INSTALLED
+    if _WINDOW_HOOK_INSTALLED or not hasattr(torch.autograd.profiler, "_run_on_profiler_start"):
         return False
-    original = getattr(torch.autograd.profiler, "_run_on_profiler_start", None)
-    if original is None:
-        return False
-    _ORIG_RUN_ON_PROFILER_START = original
-    torch.autograd.profiler._run_on_profiler_start = _run_on_profiler_start
+    _ORIG_RUN_ON_PROFILER_START = _hooks.patch(
+        torch.autograd.profiler, "_run_on_profiler_start", _run_on_profiler_start, _ORIG_RUN_ON_PROFILER_START
+    )
+    _WINDOW_HOOK_INSTALLED = True
     return True
 
 
 def uninstall_window_hook() -> None:
-    global _ORIG_RUN_ON_PROFILER_START
-    if _ORIG_RUN_ON_PROFILER_START is None:
+    global _WINDOW_HOOK_INSTALLED
+    if not _WINDOW_HOOK_INSTALLED:
         return
-    torch.autograd.profiler._run_on_profiler_start = _ORIG_RUN_ON_PROFILER_START
-    _ORIG_RUN_ON_PROFILER_START = None
+    _hooks.restore(
+        torch.autograd.profiler, "_run_on_profiler_start", _run_on_profiler_start, _ORIG_RUN_ON_PROFILER_START
+    )
+    _WINDOW_HOOK_INSTALLED = False
 
 
 def _ensure_global_metadata_emitted() -> None:

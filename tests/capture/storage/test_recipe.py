@@ -66,6 +66,11 @@ def test_prefetch_factor_set_when_workers():
     assert recipe["prefetch_factor"] == 4
 
 
+def test_a_dataset_wrapped_twice_names_its_own_type():
+    loader = DataLoader(wrap_dataset(wrap_dataset(_FakeDataset())), batch_size=8)
+    assert build_recipe(loader)["dataset_type"] == "_FakeDataset"
+
+
 def test_recipe_json_compact_pipe_free_and_roundtrips():
     raw = recipe_json(_make_loader(num_workers=0))
     assert "|" not in raw  # _patterns.encode forbids '|' in a value

@@ -114,7 +114,7 @@ def _dynamic_import_roots(tree):
 
 
 def test_public_modules_are_found():
-    assert len(_PUBLIC_MODULES) == 17
+    assert len(_PUBLIC_MODULES) == 18
 
 
 @pytest.mark.parametrize("name", _PUBLIC_MODULES)

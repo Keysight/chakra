@@ -41,7 +41,7 @@ from chakra.src.capture.storage.enable import disable_storage_capture, enable_st
 from chakra.src.capture.storage.rank_tracker import install_rank_tracker, uninstall_rank_tracker
 from torch.distributed.checkpoint import state_dict_saver
 from torch.profiler import ExecutionTraceObserver, ProfilerActivity
-from torch.utils.data import DataLoader, Dataset, DistributedSampler, IterableDataset, get_worker_info
+from torch.utils.data import DataLoader, Dataset, DistributedSampler, IterableDataset, TensorDataset, get_worker_info
 from torch.utils.data._utils import fetch, worker
 
 NUM_ITEMS = 8
@@ -123,6 +123,30 @@ class DyingDataset(ItemDataset):
         return super().__getitem__(idx)
 
 
+class NestedLoaderDataset(ItemDataset):
+    """Iterate a loader without workers inside each item, as an episodic dataset draws its samples."""
+
+    def __getitem__(self, idx: int) -> torch.Tensor:
+        item = super().__getitem__(idx)
+        for _ in DataLoader(TensorDataset(torch.arange(4)), batch_size=BATCH_SIZE):
+            pass
+        return item
+
+
+class HeldLoaderDataset(ItemDataset):
+    """Iterate one loader without workers, which the dataset holds, inside each item. Main iterates it first."""
+
+    def __init__(self, out: Path) -> None:
+        super().__init__(out)
+        self.inner = DataLoader(TensorDataset(torch.arange(4)), batch_size=BATCH_SIZE)
+
+    def __getitem__(self, idx: int) -> torch.Tensor:
+        item = super().__getitem__(idx)
+        for _ in self.inner:
+            pass
+        return item
+
+
 class ShardedIterable(IterableDataset):
     """Give each worker its own items, so that no item is produced twice."""
 
@@ -176,6 +200,9 @@ def _symbols() -> dict[str, object]:
         "os.fsync": os.fsync,
         "os.pread": os.pread,
         "os.pwrite": os.pwrite,
+        "os.read": os.read,
+        "os.write": os.write,
+        "os.close": os.close,
         "torch.save": torch.save,
         "torch.load": torch.load,
         "dcp.save": dcp.save,
@@ -248,6 +275,7 @@ def _capture(
     pass_after_disable: bool = False,
     slow_flush: bool = False,
     wait_before_profiler: float = 0.0,
+    after_enable: Callable[[], object] = lambda: None,
 ) -> dict[str, Any]:
     """Run the capture flow for one process. Return what it observed.
 
@@ -266,6 +294,7 @@ def _capture(
     took to stop is in ``stop_seconds``.
     ``wait_before_profiler`` is the wait after the first ``iter()``, before the main observer starts: the
     workers make the first batches before the profiled window.
+    ``after_enable`` runs right after the enable, before the loader is made.
     """
     rank = _rank()
     observed: dict[str, Any] = {
@@ -287,6 +316,7 @@ def _capture(
     before = _symbols()
     enable_storage_capture(backend_hint="local_tmpfs")
     try:
+        after_enable()
         loader = DataLoader(
             wrap_dataset(dataset) if wrap else dataset,
             batch_size=BATCH_SIZE,
@@ -323,11 +353,7 @@ def _capture(
             observed["early_merge_error"] = early["merge_error"]
         # Make the workers exit now, so that each one finalizes its files before the merge.
         stop_start = time.monotonic()
-        if persistent:
-            finalize_worker_traces(loader)
-        else:
-            assert it is not None, "a scenario has at least one epoch"
-            it._shutdown_workers()
+        finalize_worker_traces(loader)
         observed["stop_seconds"] = time.monotonic() - stop_start
     finally:
         disable_storage_capture()
@@ -397,11 +423,11 @@ def _two_loaders(out: Path) -> dict[str, Any]:
     return observed
 
 
-def _two_worker_loaders(out: Path) -> dict[str, Any]:
+def _two_worker_loaders(out: Path, first: Dataset | None = None) -> dict[str, Any]:
     """Run two persistent loaders with 2 workers each. Call ``iter()`` on both before the main observer.
 
-    Both loaders read the same items. The loader numbers are 0 and 1. Main then reads the first
-    loader to its end, and then the second one, inside the profiler.
+    Both loaders read the same items: the first one from ``first`` when given. The loader numbers are 0
+    and 1. Main then reads the first loader to its end, and then the second one, inside the profiler.
     """
     rank = _rank()
     observed: dict[str, Any] = {
@@ -421,14 +447,14 @@ def _two_worker_loaders(out: Path) -> dict[str, Any]:
     try:
         loaders = [
             DataLoader(
-                wrap_dataset(ItemDataset(out)),
+                wrap_dataset(dataset),
                 batch_size=BATCH_SIZE,
                 num_workers=NUM_WORKERS,
                 multiprocessing_context="fork",
                 persistent_workers=True,
                 worker_init_fn=make_worker_init_fn(str(out)),
             )
-            for _ in range(2)
+            for dataset in (ItemDataset(out) if first is None else first, ItemDataset(out))
         ]
         # Pre-spawn the workers of both loaders BEFORE the main observer is registered.
         first_it, second_it = (iter(loader) for loader in loaders)
@@ -448,6 +474,40 @@ def _two_worker_loaders(out: Path) -> dict[str, Any]:
     observed["not_restored"] = sorted(name for name, symbol in before.items() if after[name] is not symbol)
     observed["second_items"] = second_seen["items"]
     observed["error"] = observed["error"] or second_seen["error"]
+    return observed
+
+
+def _reenable_with_live_workers(out: Path) -> dict[str, Any]:
+    """Read one epoch, disable, read one epoch, enable, and read two epochs in the profiler. The workers persist."""
+    rank = _rank()
+    observed: dict[str, Any] = {"items": [], "batches": 0, "error": None, "merge_error": None, "merged": None}
+    _write_items(out)
+    unprofiled: dict[str, Any] = {"items": [], "batches": 0, "error": None}
+    enable_storage_capture(backend_hint="local_tmpfs")
+    try:
+        loader = DataLoader(
+            wrap_dataset(ItemDataset(out)),
+            batch_size=BATCH_SIZE,
+            num_workers=NUM_WORKERS,
+            multiprocessing_context="fork",
+            persistent_workers=True,
+            worker_init_fn=make_worker_init_fn(str(out)),
+        )
+        _consume(iter(loader), unprofiled)
+        disable_storage_capture()
+        _consume(iter(loader), unprofiled)
+        enable_storage_capture(backend_hint="local_tmpfs")
+        et = ExecutionTraceObserver()
+        et.register_callback(str(out / f"host_rank{rank}.json"))
+        prof = torch.profiler.profile(activities=[ProfilerActivity.CPU], execution_trace_observer=et)
+        with prof:
+            for _ in range(2):
+                _consume(iter(loader), observed)
+        prof.export_chrome_trace(str(out / f"device_rank{rank}.json"))
+        finalize_worker_traces(loader)
+    finally:
+        disable_storage_capture()
+    observed["error"] = observed["error"] or unprofiled["error"]
     return observed
 
 
@@ -473,6 +533,11 @@ def _ddp_capture(out: Path) -> dict[str, Any]:
     return observed
 
 
+def _held_loader(out: Path) -> dict[str, Any]:
+    dataset = HeldLoaderDataset(out)
+    return _capture(out, dataset, persistent=True, epochs=2, after_enable=lambda: list(dataset.inner))
+
+
 _SCENARIOS: dict[str, Callable[[Path], dict[str, Any]]] = {
     "normal": lambda out: _capture(out, ItemDataset(out)),
     "early_stop": lambda out: _capture(out, ItemDataset(out), stop_after=1),
@@ -489,6 +554,8 @@ _SCENARIOS: dict[str, Callable[[Path], dict[str, Any]]] = {
     "out_of_order": lambda out: _capture(out, ItemDataset(out), in_order=False, wait_before_profiler=1.0),
     "two_loaders": _two_loaders,
     "two_worker_loaders": _two_worker_loaders,
+    "nested_loader_two_worker_loaders": lambda out: _two_worker_loaders(out, NestedLoaderDataset(out)),
+    "nested_loader": lambda out: _capture(out, NestedLoaderDataset(out), persistent=True, epochs=2),
     # The second epoch forks new workers inside the profiler.
     "nonpersistent_two_epochs": lambda out: _capture(out, ItemDataset(out), epochs=2),
     # One full epoch before the profiler starts, then one epoch inside it.
@@ -497,10 +564,25 @@ _SCENARIOS: dict[str, Callable[[Path], dict[str, Any]]] = {
     # A last pass over the loader after the capture is disabled forks new workers.
     "pass_after_disable": lambda out: _capture(out, ItemDataset(out), persistent=True, pass_after_disable=True),
     "slow_flush": lambda out: _capture(out, ItemDataset(out), persistent=True, slow_flush=True),
+    # The epoch ends, and the shutdown of torch stops waiting while worker 0 still writes its files.
+    "slow_flush_non_persistent": lambda out: _capture(out, ItemDataset(out), slow_flush=True),
     "first_iter_inside_profiler": lambda out: _capture(out, ItemDataset(out), first_iter_in_profiler=True),
     "spawn_workers": lambda out: _capture(out, ItemDataset(out), start_method="spawn"),
+    # A spawned worker imports this module again, and the import enables the capture there.
+    "spawn_workers_enable_at_import": lambda out: _capture(
+        out, ItemDataset(out), start_method="spawn", after_enable=lambda: os.environ.update({_ENABLE_AT_IMPORT: "1"})
+    ),
+    # Main iterates the loader that the dataset holds before the fork: it numbers that loader.
+    "held_loader": _held_loader,
+    "reenable_with_live_workers": _reenable_with_live_workers,
     "ddp": _ddp_capture,
 }
+
+# Set in the environment of a scenario: a spawned child that imports this module enables the capture, as a
+# workload with the enable at module level does.
+_ENABLE_AT_IMPORT = "CHAKRA_TEST_ENABLE_AT_IMPORT"
+if os.environ.get(_ENABLE_AT_IMPORT):
+    enable_storage_capture(backend_hint="local_tmpfs")
 
 
 def _run(scenario: str, out: Path, init_method: str | None) -> dict[str, Any]:

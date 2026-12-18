@@ -131,6 +131,25 @@ def test_a_save_without_a_process_group_counts_the_rank_0_files_whatever_the_ran
     assert int(marker["total_bytes"]) > 0
 
 
+def test_a_save_into_a_used_directory_counts_only_the_files_it_wrote(captured, tmp_path):
+    checkpoint_dir = tmp_path / "checkpoint"
+    big = {f"t{i}": torch.zeros(250_000) for i in range(4)}
+    dcp.save(big, storage_writer=dcp.FileSystemWriter(checkpoint_dir, thread_count=4), **_SINGLE_PROCESS)
+    assert (checkpoint_dir / "__0_1.distcp").exists()
+    enable_storage_capture()
+    try:
+        dcp.save(
+            {"t0": torch.zeros(10)},
+            storage_writer=dcp.FileSystemWriter(checkpoint_dir, thread_count=1),
+            **_SINGLE_PROCESS,
+        )
+    finally:
+        disable_storage_capture()
+    (marker,) = [f for f in _of_kind(captured.names(), "checkpoint", func="dcp.save") if "total_bytes" in f]
+    written = (checkpoint_dir / "__0_0.distcp").stat().st_size + (checkpoint_dir / ".metadata").stat().st_size
+    assert int(marker["total_bytes"]) == written
+
+
 def test_shard_writes_are_inside_the_checkpoint_region_when_no_root_is_set(captured, tmp_path):
     checkpoint_dir = tmp_path / "checkpoint"
     enable_storage_capture()
@@ -189,8 +208,8 @@ def test_a_save_with_a_positional_storage_writer_names_its_directory_and_counts_
 
 
 def test_the_bytes_written_are_unknown_without_a_directory_or_when_it_is_missing(tmp_path):
-    assert dcp_patch._bytes_written(None, 0) == -1
-    assert dcp_patch._bytes_written(str(tmp_path / "missing"), 0) == -1
+    assert dcp_patch._bytes_written(None, 0, {}) == -1
+    assert dcp_patch._bytes_written(str(tmp_path / "missing"), 0, {}) == -1
 
 
 def test_the_bytes_written_count_only_the_shards_of_this_rank_and_the_metadata_of_the_coordinator(tmp_path):
@@ -199,8 +218,8 @@ def test_the_bytes_written_count_only_the_shards_of_this_rank_and_the_metadata_o
     (tmp_path / "__0_0.other").write_bytes(b"c" * 40)
     (tmp_path / ".metadata").write_bytes(b"d" * 5)
     (tmp_path / "unrelated").write_bytes(b"e" * 80)
-    assert dcp_patch._bytes_written(str(tmp_path), 0) == 15
-    assert dcp_patch._bytes_written(str(tmp_path), 1) == 20
+    assert dcp_patch._bytes_written(str(tmp_path), 0, {}) == 15
+    assert dcp_patch._bytes_written(str(tmp_path), 1, {}) == 20
 
 
 def test_a_suppressed_dcp_save_writes_the_checkpoint_and_sends_nothing(captured, tmp_path):
@@ -236,6 +255,7 @@ def failing_dcp_save(monkeypatch):
         raise error
 
     monkeypatch.setattr(dcp_patch, "_ORIG_DCP_SAVE", _failing_save)
+    monkeypatch.setattr(dcp_patch, "_INSTALLED", True)
     return error
 
 

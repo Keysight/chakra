@@ -175,8 +175,10 @@ class BatchPosition:
     Main sets all three before each ``next()`` of a loader without workers. Main also sets
     the loader number and the iterator number before ``iter()``: torch forks the workers
     inside ``iter()``, and a forked worker inherits them. A worker serves one loader for
-    its whole life, so it keeps the loader number. ``loader_count`` is the count of loaders
-    that called ``iter()`` in this process. Not thread-local.
+    its whole life: its index queue wrapper sets that loader number again on each task, after a loader
+    that the dataset iterates inside a fetch set its own. ``loader_count`` is the number that the next
+    loader to call ``iter()`` in this process gets. Main counts from 0. A worker counts from its pid
+    times 2**32, so that its loaders take no number of main or of another worker. Not thread-local.
     """
 
     __slots__ = ("loader", "iterator", "task", "loader_count")
