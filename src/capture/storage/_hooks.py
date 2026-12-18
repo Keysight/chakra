@@ -33,7 +33,7 @@ _MAX_SEEN = 64
 
 
 def _value_reaches_hook(contents: Any, hook: Any, _seen: set[int], _depth: int) -> bool:
-    """True when ``contents`` is ``hook`` or a structure that still reaches it."""
+    """Return True when ``contents`` is ``hook`` or a structure that still reaches it."""
     if contents is hook:
         return True
     if contents is None or _depth > _MAX_DEPTH or len(_seen) > _MAX_SEEN:
@@ -45,15 +45,15 @@ def _value_reaches_hook(contents: Any, hook: Any, _seen: set[int], _depth: int) 
     if callable(contents):
         return _calls_hook(contents, hook, _seen=_seen, _depth=_depth + 1)
     # Nested plain object (``self.state.orig``).
-    if not isinstance(contents, type) and (
-        hasattr(contents, "__dict__") or hasattr(type(contents), "__slots__")
-    ):
+    if not isinstance(contents, type) and (hasattr(contents, "__dict__") or hasattr(type(contents), "__slots__")):
         return _instance_attrs_reach_hook(contents, hook, _seen, _depth + 1)
     return False
 
 
-def _instance_attrs_reach_hook(obj: Any, hook: Any, _seen: set[int], _depth: int = 0) -> bool:
-    """True when an instance or class attribute still reaches ``hook``."""
+def _instance_attrs_reach_hook(  # noqa: C901 (one walk over instance, slots, and class attrs)
+    obj: Any, hook: Any, _seen: set[int], _depth: int = 0
+) -> bool:
+    """Return True when an instance or class attribute still reaches ``hook``."""
     if obj is None or isinstance(obj, type) or _depth > _MAX_DEPTH or len(_seen) > _MAX_SEEN:
         return False
     values: list[Any] = []
@@ -78,13 +78,10 @@ def _instance_attrs_reach_hook(obj: Any, hook: Any, _seen: set[int], _depth: int
             if name.startswith("__"):
                 continue
             values.append(value)
-    for contents in values:
-        if _value_reaches_hook(contents, hook, _seen, _depth + 1):
-            return True
-    return False
+    return any(_value_reaches_hook(contents, hook, _seen, _depth + 1) for contents in values)
 
 
-def _calls_hook(
+def _calls_hook(  # noqa: C901 (one walk over each wrapper shape that can hold the hook)
     obj: Any,
     hook: Any,
     *,
@@ -140,9 +137,14 @@ def _calls_hook(
 
     # Bound method: ``Holder(hook).invoke`` keeps the hook on the instance, not in a closure.
     has_self, self_obj = _own("__self__")
-    if has_self and self_obj is not None and self_obj is not obj and (
-        _instance_attrs_reach_hook(self_obj, hook, _seen, _depth + 1)
-        or _calls_hook(self_obj, hook, _seen=_seen, _depth=_depth + 1)
+    if (
+        has_self
+        and self_obj is not None
+        and self_obj is not obj
+        and (
+            _instance_attrs_reach_hook(self_obj, hook, _seen, _depth + 1)
+            or _calls_hook(self_obj, hook, _seen=_seen, _depth=_depth + 1)
+        )
     ):
         return True
     has_func, func = _own("__func__")
@@ -184,9 +186,7 @@ def _calls_hook(
                     return True
 
     # Callable instance that keeps the hook in an attribute (``self.fn = hook``).
-    if callable(obj) and not has_code and _instance_attrs_reach_hook(obj, hook, _seen, _depth + 1):
-        return True
-    return False
+    return bool(callable(obj) and not has_code and _instance_attrs_reach_hook(obj, hook, _seen, _depth + 1))
 
 
 def patch(owner: Any, name: str, hook: Any, original: Any) -> tuple[Any, bool]:

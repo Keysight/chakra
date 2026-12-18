@@ -331,11 +331,11 @@ def test_enable_survives_wrapper_globals_that_fabricate_attributes():
     expected = unittest.mock.call
 
     def rpc_logged_save(obj, f, *a, **k):
-        notify
+        _ = notify  # keep the name in co_names for the _calls_hook globals walk
         return real(obj, f, *a, **k)
 
     def mock_call_save(obj, f, *a, **k):
-        expected
+        _ = expected  # keep the name in co_names for the _calls_hook globals walk
         return real(obj, f, *a, **k)
 
     for wrapper in (rpc_logged_save, mock_call_save):

@@ -120,6 +120,8 @@ def _open_depth_value() -> int:
 
 def _open_depth_add(delta: int) -> None:
     _open_depth.n = _open_depth_value() + delta
+
+
 # (pathname, st_dev, st_ino, in_root) of each fd whose os.open was traced, by fd number. As for a file
 # proxy, the calls on an fd under a root are captured, and on any other fd only in a region.
 # The inode tells a reused fd number apart: an fd closed without os.close (os.fdopen) stays in the table.
@@ -799,7 +801,6 @@ def _patched_os_close(fd):
     if fields is None:
         return _ORIG_OS_CLOSE(fd)
     return _traced_call(fields, lambda: _ORIG_OS_CLOSE(fd))
-
 
 
 def _patched_os_dup(fd):

@@ -1668,7 +1668,6 @@ def test_an_fdopen_of_an_fd_that_os_open_opened_sends_one_open(monkeypatch, tmp_
     ]
 
 
-
 def test_os_read_on_fileno_of_open_under_root_is_captured(monkeypatch, tmp_path, capture_record_function):
     p = tmp_path / "a.bin"
     p.write_bytes(b"01234567")

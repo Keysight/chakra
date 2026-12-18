@@ -117,7 +117,9 @@ def install() -> bool:
     if _INSTALLED:
         return False
     _ORIG_MAP_FETCH, _ = _hooks.patch(_fetch_mod._MapDatasetFetcher, "fetch", _patched_map_fetch, _ORIG_MAP_FETCH)
-    _ORIG_ITER_FETCH, _ = _hooks.patch(_fetch_mod._IterableDatasetFetcher, "fetch", _patched_iter_fetch, _ORIG_ITER_FETCH)
+    _ORIG_ITER_FETCH, _ = _hooks.patch(
+        _fetch_mod._IterableDatasetFetcher, "fetch", _patched_iter_fetch, _ORIG_ITER_FETCH
+    )
     _INSTALLED = True
     return True
 

@@ -21,7 +21,6 @@ from ._emit import (
 )
 from ._patterns import file_uri
 from ._state import (
-    capture_suppressed,
     get_dataset_idx,
     in_checkpoint,
     suppress_capture,
@@ -42,6 +41,8 @@ def _depth_get(local: threading.local) -> int:
 
 def _depth_add(local: threading.local, delta: int) -> None:
     local.n = _depth_get(local) + delta
+
+
 # Module-level counter so each torch.save call gets a unique checkpoint_id
 # even when multiple saves go to the same path. itertools.count is thread-safe
 # under CPython's GIL. Format: "torch_save:<pid>:N" so the source is grep-able. The pid keeps
